@@ -6,7 +6,7 @@
 //! test, as a proxy that inspects HTTPS does.
 
 use predicates::prelude::*;
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -36,11 +36,12 @@ impl InspectingProxy {
             .distinguished_name
             .push(DnType::CommonName, "track test proxy CA");
         let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::from_params(&ca_params, &ca_key);
 
         let server_key = KeyPair::generate().unwrap();
         let server = CertificateParams::new(vec!["127.0.0.1".to_string()])
             .unwrap()
-            .signed_by(&server_key, &ca, &ca_key)
+            .signed_by(&server_key, &issuer)
             .unwrap();
         let server_config = Arc::new(
             rustls::ServerConfig::builder_with_provider(Arc::new(
