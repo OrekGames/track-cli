@@ -1,44 +1,46 @@
 ---
+// Bodies are trusted, hand-written HTML so commands can use <code>.
 const features = [
   {
     icon: "🔌",
     title: "Unified Interface",
-    body: "One command set that works the same against any supported project management tool or wiki.",
+    body: "One command set for every supported service: the same command names, whichever one you use. <code>track doctor</code> checks what each service you have configured can do.",
   },
   {
     icon: "📚",
     title: "Markdown Wiki Publishing",
-    body: "Publish Markdown files to YouTrack Knowledge Base or Jira/Confluence without hand-writing wiki storage markup.",
+    body: "Publish Markdown files as wiki pages in the YouTrack Knowledge Base, Confluence (through your Jira connection), or GitHub and GitLab wikis. For Confluence, track converts Markdown to storage format for you.",
   },
   {
     icon: "⚡",
     title: "Batch & Bulk Operations",
-    body: "Update, delete, or complete many issues at once, plus declarative bulk apply.",
+    body: "Update, complete, or delete many issues in one command (GitHub can close issues but not delete them), or describe a batch of changes in a plan file and run it with <code>track apply</code>.",
   },
   {
     icon: "📄",
     title: "Transparent Pagination",
-    body: "The --all flag auto-paginates to fetch every result, no manual offsets.",
+    body: "The <code>--all</code> flag pages through results for you, with no manual offsets. It stops at 1000 results by default without a warning; set <code>TRACK_MAX_RESULTS</code> to raise the limit.",
   },
   {
     icon: "🤖",
-    title: "Rich context",
-    body: "Context aggregation, workflow hints, query templates, and JSON output give humans and automation a clear picture of issues and docs before they act.",
+    title: "Rich Context",
+    body: "<code>track context</code> gathers projects, custom fields, users, query templates, and workflow hints in one call, and JSON output gives humans and automation a clear picture before they act.",
   },
   {
     icon: "🧰",
-    title: "Text or JSON",
-    body: "Human-readable text by default, machine-readable JSON for scripting.",
+    title: "Text, JSON, or Agent Output",
+    body: "Readable text by default, <code>-o json</code> or <code>-o jsonl</code> for scripts (trim fields with <code>--select</code>), and <code>-o agent</code> for compact output in AI agent sessions. <code>TRACK_OUTPUT</code> sets the default.",
   },
 ];
 ---
 
 <section class="section" id="features">
   <div class="container">
-    <h2>One workflow for issues and docs, everywhere</h2>
+    <h2>One workflow for issues and docs</h2>
     <p class="section-sub">
-      Learn a single command set and use it against any supported project
-      management tool or wiki — simple, consistent interface.
+      Learn one command set and use it with any supported project management
+      or issue tracking tool: <code>track</code> handles each service's API for
+      you.
     </p>
     <div class="feature-grid">
       {
@@ -46,7 +48,7 @@ const features = [
           <div class="feature-card">
             <div class="icon">{f.icon}</div>
             <h3>{f.title}</h3>
-            <p>{f.body}</p>
+            <p set:html={f.body} />
           </div>
         ))
       }

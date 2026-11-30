@@ -1419,6 +1419,42 @@ query = "project: {PROJECT} #Unresolved State: {Ready}"
     }
 
     #[test]
+    fn config_file_backend_accepts_flag_aliases() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(".track.toml");
+        for (alias, backend) in [
+            ("yt", Backend::YouTrack),
+            ("j", Backend::Jira),
+            ("gh", Backend::GitHub),
+            ("gl", Backend::GitLab),
+            ("lin", Backend::Linear),
+        ] {
+            std::fs::write(&path, format!("backend = \"{alias}\"\n")).unwrap();
+            let from_path = Config::load_from_path(&path).unwrap().unwrap();
+            assert_eq!(from_path.backend, Some(backend), "{alias}");
+            // Saving writes the full name back.
+            from_path.save(&path).unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                saved.contains(&format!("backend = \"{backend}\"")),
+                "{saved}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_file_backend_rejects_unknown_names_clearly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(".track.toml");
+        std::fs::write(&path, "backend = \"nope\"\n").unwrap();
+        let err = Config::load_from_path(&path).unwrap_err().to_string();
+        assert!(
+            err.contains("unknown backend 'nope': expected one of youtrack (yt), jira (j), github (gh), gitlab (gl), linear (lin)"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn ordinary_config_load_accepts_structural_pack_error() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join(".track.toml");

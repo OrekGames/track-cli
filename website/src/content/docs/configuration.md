@@ -1,6 +1,6 @@
 ---
 title: Configuration
-description: Config files, environment variables, and backend selection for the track CLI.
+description: Config files, environment variables, and choosing which project management or issue tracking tool the track CLI connects to.
 ---
 
 ## Priority order
@@ -8,14 +8,14 @@ description: Config files, environment variables, and backend selection for the 
 Configuration is resolved from highest to lowest priority:
 
 1. **CLI flags** — `--url`, `--token`, `--backend`, etc.
-2. **Environment variables** — backend-specific (see below)
+2. **Environment variables** — generic `TRACKER_*` ones, or per-service ones such as `JIRA_TOKEN` (see below)
 3. **Project config** — `.track.toml` in the current directory
 4. **Global config** — `~/.tracker-cli/.track.toml`
 
 ## Config file format
 
-Create `.track.toml` in your project directory or
-`~/.tracker-cli/.track.toml` for global defaults.
+Create `.track.toml` in your working directory (usually the root of your
+repository) or `~/.tracker-cli/.track.toml` for global defaults.
 
 ### YouTrack
 
@@ -51,12 +51,12 @@ url = "https://linear.app/your-workspace" # for `track open`
 # default_linear_project = "Track CLI"        # optional issue Project association
 ```
 
-### Multi-backend
+### Several services in one file
 
-You can configure multiple backends in one file and switch between them:
+You can configure several services in one file and switch between them:
 
 ```toml
-# Default backend
+# Service used by default
 backend = "youtrack"
 
 # YouTrack
@@ -78,28 +78,29 @@ track PROJ-123              # Uses YouTrack (default)
 track -b jira PROJ-123      # Uses Jira
 track -b lin ORE-123        # Uses Linear
 
-track config backend jira   # Or change the default backend
+track config backend jira   # Or change the default service
 track config backend linear
 ```
 
 ### Link type mappings
 
-`track issue link` accepts a small set of canonical link names so commands can
-stay portable across backends:
+`track issue link` accepts a small set of canonical link names, so the same
+names work with every service that supports issue links:
 
 `relates`, `depends`, `required`, `duplicates`, `duplicated-by`, `subtask`, and
 `parent`.
 
-Backends then translate those names into the native link type expected by the
-remote API. This matters when admins on your project tool rename issue link types, add
-custom relationship names, or use different words for the same workflow. For
-example, one Jira instance might call a dependency link `Blocks`, while another
-calls it `Requires`.
+`track` then translates each name into the link type the service's API expects.
+This matters when the admins of your project management or issue tracking tool
+rename issue link types, add custom relationship names, or use different words
+for the same workflow. For example, one Jira instance might call a dependency
+link `Blocks`, while another calls it `Requires`.
 
-`subtask` and `parent` use backend-native hierarchy APIs where available. Link
-type mappings apply to the general issue-link path used by `relates`, `depends`,
+`subtask` and `parent` use the service's own parent/subtask API where it has
+one. Link type mappings apply to the other link types: `relates`, `depends`,
 `required`, `duplicates`, `duplicated-by`, and any custom type name you pass with
-`-t`.
+`-t`. GitHub supports only `subtask` and `parent` (as sub-issues) and has no
+other issue links, so it has no column below.
 
 #### Defaults
 
@@ -113,8 +114,9 @@ type mappings apply to the general issue-link path used by `relates`, `depends`,
 
 #### Override mappings
 
-Add a backend-specific `link_mappings` table to `.track.toml`. Keys are the CLI
-link type names you want to use; values are the native backend names.
+To change a mapping, add a `link_mappings` table under that service's name to
+`.track.toml`, such as `[jira.link_mappings]`. Keys are the CLI link type names
+you want to use; values are the names the service itself uses.
 
 ```toml
 [jira.link_mappings]
@@ -143,7 +145,7 @@ track -b lin i link ORE-10 ORE-11 -t relates
 
 You can also create local aliases for custom relationship names. Unrecognized
 types are passed through by default, but a mapping lets your team expose a stable
-CLI vocabulary even if the backend's native name is awkward:
+CLI vocabulary even if the service's own name for the link type is awkward:
 
 ```toml
 [jira.link_mappings]
@@ -175,7 +177,7 @@ default_project = "PROJ"
 [[workflow_pack.queries]]
 name = "ready"
 description = "Issues ready for implementation."
-query = "project: {PROJECT} #Unresolved State: {Ready}"
+query = "project: {PROJECT} #Unresolved State: {Ready}"  # YouTrack syntax; see Query Syntax for other services
 ```
 
 Rules:
@@ -189,20 +191,25 @@ Rules:
   `default_project`, then top-level `default_project`.
 - Pack queries win on name collision with built-ins. Duplicate names inside one
   pack are an error. An invalid pack fails `-T` search and `workflow` commands.
-- The section is preserved by `config set` / `Config::save`, but it is not
-  editable via `track config set`. Packs are not written into `.tracker-cache/`.
-- Cached built-ins are backend-scoped: the cache records the backend that wrote
-  it, and `workflow list` / `-T` resolution only use templates matching the
-  selected backend. A cache refreshed for another backend is ignored, not
-  leaked — run `track cache refresh` after switching backends. A project pack
+- `track config set` keeps the section when it rewrites the file, but cannot
+  edit it. Packs are not written into `.tracker-cache/`.
+- Cached built-ins belong to one service: the cache records which service it
+  was written for, and `workflow list` / `-T` resolution only use templates for
+  the selected service. A cache refreshed for another service is ignored, not
+  mixed in — run `track cache refresh` after switching services. A project pack
   shadows the global one and its queries always win on name collision.
 
 ## Environment variables
 
-Environment variables override config-file settings:
+Environment variables override config-file settings. The generic `TRACKER_*`
+variables apply to whichever service is selected; `YOUTRACK_*`, `JIRA_*`,
+`GITHUB_*`, `GITLAB_*` and `LINEAR_*` variables apply to that service only.
+`TRACKER_URL` and `TRACKER_TOKEN` work like `--url` and `--token`, so they also
+win over a service's own URL or token, such as `JIRA_URL` or `url` under
+`[jira]`:
 
 ```bash
-# Generic (any backend). TRACKER_* variables configure the active backend connection.
+# Generic (any service). TRACKER_* variables configure the connection to the selected service.
 export TRACKER_BACKEND=youtrack
 export TRACKER_URL=https://youtrack.example.com
 export TRACKER_TOKEN=YOUR_TOKEN
@@ -251,8 +258,9 @@ Error: Refusing to send your youtrack token to https://attacker.example.
 ```
 
 The check only applies when the repository file sets a token destination
-(`url`, `[backend].url`, `github.api_url`, `linear.api_url`) that differs from
-your own configuration's and does not also supply the token. A repository
+(`url`, `youtrack.url`, `jira.url`, `gitlab.url`, `github.api_url`,
+`linear.api_url`) that differs from your own configuration's and does not also
+supply the token. A repository
 `.track.toml` holding both URL and token (what `track init` writes), or only
 settings such as `default_project`, is unaffected. To allow a repository you
 trust, or to bypass its config:
@@ -283,15 +291,24 @@ Both add certificates to the built-in roots; nothing they trusted before is
 dropped. `SSL_CERT_FILE` / `SSL_CERT_DIR` take precedence over the system
 store when set. With neither, `track` uses exactly the built-in roots.
 
-## Backend selection
+## Choosing a service
 
-The default backend is YouTrack. Choose a backend three ways:
+`track` uses YouTrack unless you choose another service. Choose one in any of
+three ways: the `backend` key in a config file, the `TRACKER_BACKEND`
+environment variable, or the `-b` / `--backend` flag. The key and the variable
+take the full names only: `youtrack`, `jira`, `github`, `gitlab` or `linear`.
 
 ### Config file (recommended)
 
 ```toml
 backend = "youtrack"  # or "jira", "github", "gitlab", "linear"
 ```
+
+The config key, `TRACKER_BACKEND` and `-b/--backend` all accept the same
+spellings: the full name or its short alias — `youtrack` (`yt`), `jira` (`j`),
+`github` (`gh`), `gitlab` (`gl`), `linear` (`lin`). Names are case-sensitive.
+Commands that write the config (`track config backend`, `track config set
+backend`) always store the full name.
 
 ```bash
 track config backend jira
@@ -300,7 +317,7 @@ track config backend jira
 ### Environment variable
 
 ```bash
-export TRACKER_BACKEND=jira
+export TRACKER_BACKEND=jira   # or the alias: TRACKER_BACKEND=j
 track PROJ-123              # Uses Jira
 ```
 
@@ -313,23 +330,29 @@ track -b lin PROJ-123       # Linear
 track -b j   PROJ-123       # Jira (short alias)
 ```
 
+The flag and `track config backend` also take the short forms `yt`, `j`, `gh`,
+`gl` and `lin` (`track config backend` writes the full name to the file).
+`TRACKER_BACKEND` and the `backend` key do not: a short form there is a config
+error that stops every command, even one run with `-b`.
+
 **Priority:** CLI flag > environment variable > config file > default (YouTrack).
 
 ## Validate capabilities
 
 Use `config test` for a quick URL/token probe, then `doctor` when you need to
-know what the selected backend can actually do.
+know what `track` can actually do with the selected service.
 
 ```bash
 track config test                     # Single connectivity check
-track doctor                          # Capability audit for the effective backend
-track doctor --all-backends           # Audit every configured backend
-track -b github doctor                # Audit one backend with the global selector
+track doctor                          # Check the selected service
+track doctor --all-backends           # Check every configured service
+track -b github doctor                # Check one service, chosen with -b
 track doctor --project PROJ           # Use a project for scoped checks
-track doctor --write-check            # Local schema validation only; no remote writes
+track doctor --write-check            # Local schema validation only; nothing is written to the service
 track doctor --all-backends --strict -o json
 ```
 
 `doctor` reports `ok`, `degraded`, `failed`, or `skipped` per check. A
 scope-limited token may be `degraded` while search/read workflows still work;
-bad credentials or a broken read path roll the backend up as `failed`.
+bad credentials, or neither issue search nor issue read working, make the
+service's overall status `failed`.

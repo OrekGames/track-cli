@@ -1,39 +1,53 @@
 ---
 title: Quick Start
-description: Configure a backend and run your first track commands.
+description: Connect track to your project management or issue tracking tool and run your first commands.
 ---
 
 ## 1. Initialize configuration
 
-Create a `.track.toml` in your project directory (or
-`~/.tracker-cli/.track.toml` for global config):
+Create a `.track.toml` in your working directory, usually the root of your
+repository (or `~/.tracker-cli/.track.toml` for a global config used
+everywhere):
 
-Project configs can contain API tokens. For local init, `track init` updates an
-existing `.gitignore` with `.track.toml` and `.tracker-cache/`. If your project
-doesn't have a `.gitignore` yet, add those entries before committing.
+A local `.track.toml` can contain API tokens. Unless you pass `--global`,
+`track init` adds `.track.toml` and `.tracker-cache/` (track's local cache
+directory) to the `.gitignore` in the same directory, if there is one. If there
+is no `.gitignore` yet, add those entries before committing.
 
 ```bash
-# YouTrack (default)
+# YouTrack (the default when --backend is omitted)
 track init --url https://youtrack.example.com --token YOUR_TOKEN
 
 # Jira
 track init --url https://your-domain.atlassian.net --token YOUR_TOKEN \
   --backend jira --email you@example.com
 
+# GitHub (--project is owner/repo)
+track init --url https://api.github.com --token YOUR_GITHUB_TOKEN \
+  --backend github --project your-org/your-repo
+
+# GitLab (--project is the project ID or path)
+track init --url https://gitlab.com/api/v4 --token YOUR_GITLAB_TOKEN \
+  --backend gitlab --project your-group/your-project
+
 # Linear (URL is the workspace URL used by `track open`)
 track init --url https://linear.app/your-workspace --token YOUR_LINEAR_API_KEY \
   --backend linear --project PROJ
 ```
+
+`--backend` chooses which service to connect to: `youtrack`, `jira`, `github`,
+`gitlab`, or `linear`.
 
 ## 2. Install editor skills (optional, recommended for AI-assisted workflows)
 
 `track init --skills` installs the bundled `track` skill reference so AI
 coding assistants (Orek.ai, Claude Code, Codex, Cursor, Antigravity, Gemini CLI,
 Copilot) know the command aliases, JSON output mode, cache/context
-workflow, backend quirks, and safe batch patterns.
+workflow, differences between the supported services, and safe batch
+patterns.
 
 ```bash
-track init --skills           # Install skills only; no backend connection config change
+track init --skills           # Install skills only; connection settings are left unchanged
 track init --skills --url ... # Combine with configuration initialization
 ```
 
@@ -51,9 +65,9 @@ Each holds `SKILL.md` plus `references/`. Orek's user config folder is `$OREK_HO
 else `~/Library/Application Support/orek-ai/` (macOS), `~/.config/orek-ai/` (Linux) or
 `%APPDATA%\orek-ai\config\` (Windows).
 
-The skill files do not store backend credentials. They are documentation for
-assistants; `.track.toml` remains the config file that contains tokens and
-backend settings.
+The skill files do not store credentials. They are documentation for
+assistants; `.track.toml` remains the config file that holds your API tokens
+and connection settings.
 
 ## 3. Set a default project (optional)
 
@@ -68,10 +82,10 @@ track config test    # Quick URL/token check
 track doctor         # Deeper capability audit
 ```
 
-`config test` proves the configured backend can answer a basic connectivity
-probe. `doctor` checks the practical capabilities you will rely on: search,
-issue reads, comments, links, field schema, field admin, articles, and optional
-local write validation.
+`config test` makes one simple request (it lists projects) to check that your
+URL and token work. `doctor` checks the practical capabilities you will rely on:
+search, issue reads, comments, links, field schema, field admin, wiki pages (the
+`articles` check), and optional local write validation.
 
 ## 5. Basic usage
 
@@ -80,11 +94,11 @@ track PROJ-123              # Get an issue (shortcut for `issue get`)
 track PROJ-123 --full       # With comments, links, and subtasks
 track open PROJ-123         # Open in browser
 
-track i s "project: PROJ #Unresolved"          # Search
+track i s "project: PROJ #Unresolved"          # Search (YouTrack/Linear syntax)
 track i new -p PROJ -s "New issue"             # Create
 track i u PROJ-123 --field "Priority=Critical" # Update
 
-track wiki list -p PROJ                        # List wiki articles in a project
+track wiki list -p PROJ                        # List wiki pages in a project
 ```
 
 Add `-o json` (or `--format json`) to any command for machine-readable output:
@@ -92,6 +106,9 @@ Add `-o json` (or `--format json`) to any command for machine-readable output:
 ```bash
 track -o json PROJ-123
 ```
+
+Search queries use each service's own syntax; see
+[Query Syntax](/track-cli/query-syntax/) for Jira, GitHub, and GitLab.
 
 Next: see [Configuration](/track-cli/configuration/) for the full set of options,
 or the [Commands](/track-cli/commands/) reference.

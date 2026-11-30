@@ -1,11 +1,12 @@
 ---
 title: For AI Agents
-description: Using track inside AI coding sessions — JSON output, context aggregation, batch operations, and agent skills.
+description: Using track, one command-line interface to project management and issue tracking tools, inside AI coding sessions — JSON output, context aggregation, batch operations, and agent skills.
 ---
 
-`track` is built to be driven by AI coding assistants (Claude Code, Cursor, and
-others) as well as humans. This page summarizes the agent-friendly features. For
-the exhaustive guide, see
+`track` wraps the APIs of common project management and issue tracking tools
+behind one command-line interface. It is built to be driven by AI coding
+assistants (Claude Code, Cursor, and others) as well as humans. This page
+summarizes the agent-friendly features. For the exhaustive guide, see
 [`docs/agent_guide.md`](https://github.com/OrekGames/track-cli/blob/main/docs/agent_guide.md)
 in the repository.
 
@@ -13,7 +14,8 @@ in the repository.
 
 Every command supports machine-readable JSON via `-o json` (or
 `--format json`). Use it whenever a program — or an agent — needs to parse the
-result:
+result. Search queries on this page are written in YouTrack's syntax; see
+[Query Syntax](/track-cli/query-syntax/) for what each service accepts:
 
 ```bash
 track -o json PROJ-123
@@ -42,14 +44,14 @@ does one written for another instance (a changed URL, a committed
 populate the cache.
 
 With `--hook` the command is safe to run at the start of every agent session:
-it prints nothing unless the current directory has its own `.track.toml`, and
-it never fails.
+it prints only an empty `{}` unless the current directory has its own
+`.track.toml`, and it never fails.
 
 ## Context aggregation
 
-`track context` returns everything an agent needs to reason about a configured
-backend (or project) in a single call: projects, custom fields (with enum
-values), assignable users, the selected workflow pack (if configured), query
+`track context` returns, in a single call, everything an agent needs to reason
+about the selected service (or one project in it): projects, custom fields
+(with enum values), assignable users, the selected workflow pack (if configured), query
 templates (pack queries first, then unshadowed built-ins), workflow hints
 (valid state transitions), issue counts, and recently accessed issues.
 
@@ -61,7 +63,7 @@ track context --include-issues # Include unresolved issues
 ```
 
 The JSON reports how old its data is (`cache_updated_at`,
-`cache_age_seconds`, `stale`) and, where the backend can tell, the
+`cache_age_seconds`, `stale`) and, where the service reports it, the
 `current_user` the token belongs to.
 
 A local cache backs this for fast, low-API-cost lookups:
@@ -71,26 +73,27 @@ track cache refresh --if-stale 1h
 track cache status
 ```
 
-**Read-through lookups.** Commands that need a project's id or schema to build a write take
+**Cached lookups.** Commands that need a project's id or schema to build a write take
 them from the cache when it holds an answer no older than 24 hours, and write back what they
 had to fetch. After one `track cache refresh`, a validated `issue create` is a single request,
 and so is `issue start`. A cached "no" is never final: before an unknown field or invalid value
-becomes an error, the schema is fetched once more from the tracker, and a cached project id the
-tracker turns down (the project was deleted and recreated) is looked up again before the write
+becomes an error, the schema is fetched once more from the service, and a cached project id the
+service turns down (the project was deleted and recreated) is looked up again before the write
 fails. Commands that exist to read (`project fields`, `project list`, `tags list`, `issue get`)
-always ask the tracker for what they show, and `project fields` and `tags list` refresh the cache
+always fetch what they show from the service, and `project fields` and `tags list` refresh the cache
 with what they read.
 
 | Control | Effect |
 |---------|--------|
-| `--no-cache` or `TRACK_NO_CACHE=1` | Answer every lookup from the tracker (`0`, `false`, `off` or empty leave the cache on). Changes a command makes, such as a new tag or project, still reach the cache |
+| `--no-cache` or `TRACK_NO_CACHE=1` | Answer every lookup from the service (`0`, `false`, `off` or empty leave the cache on). Changes a command makes, such as a new tag or project, still reach the cache |
 | `TRACK_SCHEMA_TTL=7d` | How long a cached schema or project id is trusted (default `24h`) |
 | `TRACK_CACHE_DIR=<path>` | Use this directory as the cache, instead of the project or global one |
 
-**One directory per backend.** The cache lives in `.tracker-cache/<backend>/` (or
-`~/.tracker-cli/cache/<backend>/`), so switching backends in one directory no longer makes each
-refresh overwrite the other. A cache in the old single-directory layout is moved into place the
-first time it is used. Lookups, `track prime`, `track context` and `cache refresh --if-stale`
+**One directory per service.** The cache lives in `.tracker-cache/<backend>/` (or
+`~/.tracker-cli/cache/<backend>/`), where `<backend>` is the service's name as `track` spells it
+(`youtrack`, `jira`, `github`, `gitlab` or `linear`), so switching services in one directory no
+longer makes each refresh overwrite the other. A cache in the old single-directory layout is
+moved into place the first time it is used. Lookups, `track prime`, `track context` and `cache refresh --if-stale`
 only trust a cache written for the same instance (API endpoint, plus the repository or project
 for GitHub and GitLab): `prime` says to refresh any other, `context` fetches afresh, and
 `--if-stale` refreshes it however recent it is.
@@ -102,9 +105,10 @@ project, and `-T` says so instead of running a query that matches nothing.
 
 ## Capability audit
 
-Run `track doctor` at session start when you need to know which backend
-operations are trustworthy. It audits the effective backend, or every configured
-backend with `--all-backends`, and reports per-check statuses in text or JSON.
+Run `track doctor` at session start when you need to know which operations you
+can rely on with the selected service and your token. It audits the selected
+service, or every configured service with `--all-backends`, and reports
+per-check statuses in text or JSON.
 
 ```bash
 track doctor -o json
@@ -114,8 +118,9 @@ track doctor --all-backends --strict
 
 `config test` is only a single connectivity probe. `doctor` checks practical
 capabilities such as issue search/read, comments, links, field schema, field
-admin, articles, and local write validation. It never mutates remote backends;
-`--write-check` validates payloads against fetched schema only.
+admin, wiki pages (the `articles` check), and local write validation. It never
+changes anything on the service; `--write-check` validates payloads against the
+fetched schema only.
 
 ## Batch operations
 
@@ -125,7 +130,7 @@ Operate on many issues in one command — ideal for agents applying a plan:
 track i u PROJ-1,PROJ-2,PROJ-3 --field "Priority=Major"  # Batch update
 track i start PROJ-1,PROJ-2,PROJ-3                        # Batch start
 track i done PROJ-1,PROJ-2 --state Done                   # Batch complete
-track i del PROJ-1,PROJ-2,PROJ-3                          # Batch delete
+track i del PROJ-1,PROJ-2,PROJ-3                          # Batch delete (not on GitHub)
 ```
 
 ### Batch inspect before acting
@@ -142,7 +147,7 @@ track i ix PROJ-1,PROJ-2,PROJ-3 --include comments,links -o json
 # Inspect a query-selected backlog slice
 track i ix --query "project: PROJ #Unresolved" --all --include comments,links -o json
 
-# Stream issue context generated by another tool
+# Read issue IDs from stdin, e.g. a list another program wrote
 track i ix --ids - --include all --jsonl < ids.txt
 ```
 
@@ -154,14 +159,16 @@ include context is explicit via `--include comments,links,subtasks,history,all`;
 unsupported include capabilities are warnings, while real include fetch
 failures are per-issue errors.
 
-### Declarative apply
+### Plan files (`track apply`)
 
-For larger changes, `track apply` runs a declarative plan describing the desired
-end state, rather than imperative commands. See the
-[agent guide](https://github.com/OrekGames/track-cli/blob/main/docs/agent_guide.md)
+For larger changes, `track apply` runs a JSON plan file of issue operations:
+create, update, comment, link, and delete (which also needs `--allow-delete`).
+`--dry-run` checks the whole plan without changing anything, and `--resume`
+keeps progress in a state file so a run that stopped part way can continue. See
+the [agent guide](https://github.com/OrekGames/track-cli/blob/main/docs/agent_guide.md)
 for the plan format and examples.
 
-## Avoiding shell-escaping issues
+## Avoiding shell-escaping problems
 
 When content is complex (multi-line, special characters), read it from a file or
 stdin instead of inlining it:
@@ -230,14 +237,14 @@ Credentials stay in `.track.toml` or environment variables; nothing here touches
 
 ## Workflow packs
 
-A `[workflow_pack]` in `.track.toml` defines repo-local query templates
+A `[workflow_pack]` in `.track.toml` defines local query templates
 (`ready`, `blocked`, …) that overlay cached built-ins at command time. Pack
 queries are not written into `.tracker-cache/`. `-T` / `--template` matches the
 pack first; a colliding built-in name is a `workflow validate` warning, not an
 error.
 
 ```bash
-track workflow list       # Offline effective queries
+track workflow list       # Queries that apply here, read offline
 track workflow show       # Selected pack + source (repo / user / explicit)
 track workflow validate   # Schema, names, and shadows_builtin warnings
 track i s -T ready -p PROJ
@@ -246,10 +253,10 @@ track i s -T ready -p PROJ
 `track context` includes the pack with unexpanded queries and marks pack
 templates as higher precedence. An invalid pack fails pack-consuming commands
 (`issue search -T`, `workflow *`) instead of silently falling back to built-ins.
-Cached built-ins are backend-scoped: the cache records the backend that wrote
-it, and `workflow list` / `-T` resolution only use templates matching the
-selected backend — a cache refreshed for another backend is ignored, not
-leaked.
+Cached built-ins belong to one service: the cache records which service it was
+written for, and `workflow list` / `-T` resolution only use templates for the
+selected service — a cache refreshed for another service is ignored, not mixed
+in.
 
 ## Agent output (`-o agent`)
 
@@ -272,7 +279,7 @@ DEMO-2	In Progress	High	-	Fix login timeout
 | `issue get --full` | The same, plus every link (with its link id) and the last 20 comments in full; more are named with the command that lists them |
 | `issue create` / `update` | One line: what was done and the field values the issue ended up with |
 | `issue comments`, `project fields`, batch results | One line per item; `project fields` includes the values |
-| `article list` / `search` | One line per article, without its content (`article get` prints it whole), then the same last line as `issue search` |
+| `article list` / `search` (also `wiki list` / `search`) | One line per article, without its content (`article get` prints it whole), then the same last line as `issue search` |
 | `context` | The `track prime` briefing |
 | everything else | The usual text, uncoloured |
 
@@ -306,7 +313,7 @@ otherwise looks exactly like a complete result. `-o agent` puts the verdict on t
 stdout instead, `complete` or how to get the rest, for `issue search`, `article list` and
 `article search` alike.
 
-`issue start` / `issue complete` JSON reports what the tracker did, not only what was asked:
+`issue start` / `issue complete` JSON reports what the service actually did, not only what was asked:
 `state` is the requested state, `actual_state` the one the issue is in afterwards, `verified`
 whether they agree, and `warnings` why not. `id_readable` is the issue id.
 
@@ -330,7 +337,7 @@ The exit code says what kind of failure it was:
 
 | Exit | Meaning | Codes |
 |------|---------|-------|
-| 0 | Success (a write the tracker only partly applied still exits 0, with a warning on stderr) | |
+| 0 | Success (a write the service only partly applied still exits 0, with a warning on stderr) | |
 | 1 | Any other failure | `api`, `parse`, `io`, `pagination_stalled`, `error` |
 | 2 | The command line did not parse | (clap's own message) |
 | 3 | Not found | `issue_not_found`, `project_not_found`, `not_found`, `template_not_found`, `unknown_topic` |
@@ -351,8 +358,8 @@ The exit code says what kind of failure it was:
 | `unknown_topic` | `track guide` has no such topic; the message lists the topics |
 | `select_no_match` | `--select` paths are not in this command's JSON (a read; after a write it is a warning) |
 | `not_configured`, `token_refused` | No usable config, or a repository config tried to redirect the token |
-| `invalid_input`, `unsupported`, `conflict`, `api` | The tracker refused the request |
-| `rate_limited`, `server`, `network` | Retryable: the tracker is limiting, failing or unreachable |
+| `invalid_input`, `unsupported`, `conflict`, `api` | The service refused the request, or track does not support it for this service |
+| `rate_limited`, `server`, `network` | Retryable: the service is rate limiting, failing or unreachable |
 | `parse`, `pagination_stalled`, `io` | An unexpected response or a local file problem |
 | `error` | Anything else |
 
@@ -361,6 +368,7 @@ Per-issue failures in batch results (`issue update A,B`, `issue inspect`) carry 
 
 ## Workflow hints
 
-State transitions differ per backend. `track context` and `track prime` report each state field's states, in order,
-as workflow hints so an agent can move an issue through its lifecycle correctly
+State names and transitions differ between services, and often between projects.
+`track context` and `track prime` report each state field's states, in order, as
+workflow hints so an agent can move an issue through its lifecycle correctly
 without hardcoding state names.

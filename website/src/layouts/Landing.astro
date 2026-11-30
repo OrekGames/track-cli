@@ -7,11 +7,15 @@ interface Props {
 }
 
 const {
-    title = "track — unified interface for project management and wikis",
-    description = "A unified CLI for project management tools and wikis. One interface for issues, documentation, and repeatable workflows — fetch every page, emit JSON, dry-run bulk plans, and resume long operations.",
+    title = "track — one CLI for project management and issue tracking tools",
+    description = "track wraps the APIs of common project management and issue tracking tools behind one command-line interface. Fetch large result sets, emit JSON, dry-run and resume bulk issue plans, and set up AI coding agents.",
 } = Astro.props;
 
 const base = import.meta.env.BASE_URL;
+// Open Graph and canonical URLs must be absolute: build them from the
+// configured `site` (astro.config.mjs) plus the page path, which includes `base`.
+const pageUrl = new URL(Astro.url.pathname, Astro.site);
+const imageUrl = new URL(`${base}orek-logo.png`, Astro.site);
 ---
 
 <!doctype html>
@@ -21,12 +25,18 @@ const base = import.meta.env.BASE_URL;
     <meta name="viewport" content="width=device-width, initial-scale=1"/>
     <title>{title}</title>
     <meta name="description" content={description}/>
+    <link rel="canonical" href={pageUrl}/>
+    <link rel="sitemap" href={`${base}sitemap-index.xml`}/>
     <link rel="icon" type="image/png" href={`${base}favicon.png`}/>
     <link rel="apple-touch-icon" href={`${base}apple-touch-icon.png`}/>
     <meta property="og:title" content={title}/>
     <meta property="og:description" content={description}/>
     <meta property="og:type" content="website"/>
-    <meta property="og:image" content={`${base}orek-logo.png`}/>
+    <meta property="og:url" content={pageUrl}/>
+    <meta property="og:site_name" content="track"/>
+    <meta property="og:image" content={imageUrl}/>
+    <meta property="og:image:alt" content="OrekGames logo"/>
+    <meta name="twitter:card" content="summary"/>
     <link
             rel="preconnect"
             href="https://fonts.googleapis.com"

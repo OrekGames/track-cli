@@ -59,7 +59,10 @@ pub struct Cli {
     pub command: Commands,
 }
 
-#[derive(ValueEnum, Clone, Debug, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Deserialization (`backend` in config files, `TRACKER_BACKEND` merged by
+/// the config loader) goes through [`Backend::parse_name`], i.e. the clap
+/// value names and aliases below, so the flag and the config can't drift.
+#[derive(ValueEnum, Clone, Debug, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
     /// YouTrack issue tracker
@@ -89,6 +92,43 @@ impl Backend {
         Backend::GitLab,
         Backend::Linear,
     ];
+
+    /// Parse a backend name exactly as `-b/--backend` does: a full name
+    /// (`github`) or its alias (`gh`), case-sensitive.
+    pub fn parse_name(name: &str) -> Result<Self, String> {
+        <Self as ValueEnum>::from_str(name, false).map_err(|_| {
+            format!(
+                "unknown backend '{name}': expected one of {}",
+                Self::spellings()
+            )
+        })
+    }
+
+    /// Every accepted spelling, e.g. `youtrack (yt), jira (j), ...`.
+    pub fn spellings() -> String {
+        Self::ALL
+            .iter()
+            .filter_map(|b| b.to_possible_value())
+            .map(|value| {
+                let mut names = value.get_name_and_aliases();
+                let name = names.next().unwrap_or_default();
+                let aliases: Vec<&str> = names.collect();
+                if aliases.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{name} ({})", aliases.join(", "))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+impl<'de> Deserialize<'de> for Backend {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Self::parse_name(&name).map_err(serde::de::Error::custom)
+    }
 }
 
 impl std::fmt::Display for Backend {
@@ -1398,6 +1438,50 @@ pub enum ArticleCommands {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ALIASES: [(&str, Backend); 5] = [
+        ("yt", Backend::YouTrack),
+        ("j", Backend::Jira),
+        ("gh", Backend::GitHub),
+        ("gl", Backend::GitLab),
+        ("lin", Backend::Linear),
+    ];
+
+    #[test]
+    fn backend_deserializes_every_name_and_alias_the_flag_accepts() {
+        for backend in Backend::ALL {
+            let value = backend.to_possible_value().unwrap();
+            for name in value.get_name_and_aliases() {
+                let parsed: Backend = serde_json::from_value(serde_json::json!(name)).unwrap();
+                assert_eq!(parsed, backend, "{name}");
+                let flag = Cli::try_parse_from(["track", "-b", name, "config", "path"]).unwrap();
+                assert_eq!(flag.backend, Some(backend), "{name}");
+            }
+        }
+        for (alias, backend) in ALIASES {
+            assert_eq!(Backend::parse_name(alias), Ok(backend));
+        }
+    }
+
+    #[test]
+    fn backend_serializes_to_the_full_name() {
+        for (alias, backend) in ALIASES {
+            let json = serde_json::to_value(Backend::parse_name(alias).unwrap()).unwrap();
+            assert_eq!(json, serde_json::json!(backend.to_string()));
+        }
+    }
+
+    #[test]
+    fn backend_rejects_unknown_names_listing_every_spelling() {
+        let err = serde_json::from_value::<Backend>(serde_json::json!("nope")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "unknown backend 'nope': expected one of youtrack (yt), jira (j), github (gh), gitlab (gl), linear (lin)"
+        );
+        // Case-sensitive, like the flag.
+        assert!(Backend::parse_name("GH").is_err());
+        assert!(Cli::try_parse_from(["track", "-b", "GH", "config", "path"]).is_err());
+    }
 
     #[test]
     fn subcommand_help_names_every_global_option() {
