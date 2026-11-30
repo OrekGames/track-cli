@@ -28,7 +28,7 @@ token = "your-api-token"
 track init --url https://company.atlassian.net --token API_TOKEN --backend jira --email you@example.com
 ```
 
-| Backend | Variables |
+| Service | Variables |
 |---------|-----------|
 | Jira | `JIRA_URL`, `JIRA_EMAIL`, `JIRA_TOKEN` |
 

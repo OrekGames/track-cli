@@ -160,7 +160,7 @@ impl fmt::Display for FieldProblem {
             }
             FieldProblem::ReadOnlyField { name, hint } => write!(
                 f,
-                "Field '{name}' cannot be set with --field on this backend (it would be ignored). {hint}"
+                "Field '{name}' cannot be set with --field on this service (it would be ignored). {hint}"
             ),
         }
     }

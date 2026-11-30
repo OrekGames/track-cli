@@ -4,7 +4,11 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(name = "track", version, about = "CLI for issue tracking systems")]
+#[command(
+    name = "track",
+    version,
+    about = "One CLI for project management and issue tracking tools"
+)]
 pub struct Cli {
     /// Output format (jsonl: the json document as compact JSON Lines; agent:
     /// compact text for AI agents). TRACK_OUTPUT sets the default
@@ -25,7 +29,7 @@ pub struct Cli {
     #[arg(long, value_enum, global = true, default_value_t = ColorChoice::Auto)]
     pub color: ColorChoice,
 
-    /// Backend to use (youtrack, jira, github, gitlab, linear). If not specified, uses config or defaults to YouTrack.
+    /// Service to use (youtrack, jira, github, gitlab, linear). If not specified, uses config or defaults to YouTrack.
     #[arg(long, short = 'b', value_enum, global = true, env = "TRACKER_BACKEND")]
     pub backend: Option<Backend>,
 
@@ -33,7 +37,7 @@ pub struct Cli {
     #[arg(long, env = "TRACKER_CONFIG", global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
-    /// Tracker instance URL (overrides config file)
+    /// Service URL (overrides config file)
     #[arg(long, env = "TRACKER_URL", global = true)]
     pub url: Option<String>,
 
@@ -41,7 +45,7 @@ pub struct Cli {
     #[arg(long, env = "TRACKER_TOKEN", global = true)]
     pub token: Option<String>,
 
-    /// Answer project lookups from the tracker instead of the local cache
+    /// Answer project lookups from the service instead of the local cache
     #[arg(
         long,
         global = true,
@@ -62,20 +66,20 @@ pub struct Cli {
 #[derive(ValueEnum, Clone, Debug, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
-    /// YouTrack issue tracker
+    /// YouTrack
     #[default]
     #[value(name = "youtrack", alias = "yt")]
     YouTrack,
-    /// Jira issue tracker
+    /// Jira (with Confluence)
     #[value(name = "jira", alias = "j")]
     Jira,
-    /// GitHub issue tracker
+    /// GitHub
     #[value(name = "github", alias = "gh")]
     GitHub,
-    /// GitLab issue tracker
+    /// GitLab
     #[value(name = "gitlab", alias = "gl")]
     GitLab,
-    /// Linear issue tracker
+    /// Linear
     #[value(name = "linear", alias = "lin")]
     Linear,
 }
@@ -171,7 +175,7 @@ pub enum ColorChoice {
 #[derive(clap::Args, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ValidationArgs {
     /// Strict validation: every field name and listed value must match the
-    /// project schema, except names and values the backend itself takes
+    /// project schema, except names and values the service itself takes
     /// (aliases such as State for Status, value forms such as GitHub's
     /// done). Failing to fetch the schema is an error
     #[arg(long, conflicts_with = "no_validate")]
@@ -231,7 +235,7 @@ pub enum Commands {
         #[command(subcommand)]
         action: ConfigCommands,
     },
-    /// Knowledge base article operations
+    /// Wiki page operations (every service except Linear)
     #[command(visible_alias = "wiki", visible_alias = "a")]
     Article {
         #[command(subcommand)]
@@ -247,14 +251,14 @@ pub enum Commands {
         #[command(subcommand)]
         action: BundleCommands,
     },
-    /// Audit what each configured backend can actually do (capability checks)
+    /// Audit what each configured service can actually do (capability checks)
     ///
     /// Goes beyond 'config test': runs non-mutating checks for auth, project
     /// resolution, search, issue/comment/link reads, field schema, field admin,
-    /// and articles, and reports per-check ok/degraded/failed/skipped statuses.
-    /// Use the global -b/--backend flag to audit a specific backend.
+    /// and wiki pages, and reports per-check ok/degraded/failed/skipped statuses.
+    /// Use the global -b/--backend flag to audit a specific service.
     Doctor {
-        /// Audit every backend configured in .track.toml / global config / env
+        /// Audit every service configured in .track.toml / global config / env
         #[arg(long)]
         all_backends: bool,
 
@@ -262,7 +266,7 @@ pub enum Commands {
         #[arg(long, short = 'p')]
         project: Option<String>,
 
-        /// Run write-capability validation (local schema validation only; never mutates remote trackers)
+        /// Run write-capability validation (local schema validation only; never changes anything on the service)
         #[arg(
             long,
             value_name = "MODE",
@@ -328,7 +332,7 @@ pub enum Commands {
         #[arg(long, default_value_t = crate::commands::prime::DEFAULT_MAX_VALUES, value_name = "N")]
         max_values: usize,
     },
-    /// Execute a JSON issue-operation plan against the selected backend
+    /// Execute a JSON issue-operation plan against the selected service
     Apply {
         /// Path to a JSON apply plan, or "-" to read from stdin
         plan: PathBuf,
@@ -355,7 +359,7 @@ pub enum Commands {
         #[command(subcommand)]
         action: AgentCommands,
     },
-    /// Print a reference topic (backend query syntax, JSON shapes, error codes, ...)
+    /// Print a reference topic (each service's query syntax, JSON shapes, error codes, ...)
     ///
     /// The same references the agent skill points to, from this binary, so
     /// they match the version in use. Without a topic, lists them.
@@ -371,19 +375,19 @@ pub enum Commands {
     ///
     /// Use --skills to install agent skill files globally for Claude Code, Copilot, Cursor, and Gemini CLI.
     Init {
-        /// Tracker URL (e.g., https://youtrack.example.com, https://company.atlassian.net, https://api.github.com, https://gitlab.com/api/v4, or https://linear.app/workspace)
+        /// Service URL (e.g., https://youtrack.example.com, https://company.atlassian.net, https://api.github.com, https://gitlab.com/api/v4, or https://linear.app/workspace)
         #[arg(long, required_unless_present = "skills")]
         url: Option<String>,
-        /// API token for the selected backend
+        /// API token for the selected service
         #[arg(long, required_unless_present = "skills")]
         token: Option<String>,
         /// Project to validate. Required for GitHub as owner/repo and for GitLab as project ID/path. For Linear, this is a team key/name/id.
         #[arg(long, short = 'p')]
         project: Option<String>,
-        /// Backend to use. Defaults to youtrack.
+        /// Service to use. Defaults to youtrack.
         #[arg(long, short = 'b', value_enum, default_value_t = Backend::YouTrack)]
         backend: Backend,
-        /// Email for Jira authentication (required for Jira backend, ignored for YouTrack)
+        /// Email for Jira authentication (required for Jira, ignored by the other services)
         #[arg(long, short = 'e')]
         email: Option<String>,
         /// Install agent skill files globally for Claude Code, Copilot, Cursor, and Gemini CLI
@@ -393,9 +397,9 @@ pub enum Commands {
         #[arg(long, short = 'g')]
         global: bool,
     },
-    /// Open an issue or the tracker dashboard in your browser
+    /// Open an issue, or the service's web UI, in your browser
     Open {
-        /// Issue ID to open (e.g., PROJ-123). If omitted, opens the dashboard.
+        /// Issue ID to open (e.g., PROJ-123). If omitted, opens the service's web UI (the issue list on GitHub and GitLab).
         id: Option<String>,
     },
     /// Shortcut: Get issue by ID (same as 'track issue get')
@@ -601,9 +605,9 @@ pub enum ConfigCommands {
         /// Project ID or shortName (e.g., "OGIT" or "0-2")
         id: String,
     },
-    /// Set the default backend
+    /// Set the default service (the `backend` config key)
     Backend {
-        /// Backend name
+        /// Service name
         #[arg(value_enum)]
         backend: Backend,
     },
@@ -611,7 +615,7 @@ pub enum ConfigCommands {
     Show,
     /// List all available configuration keys
     Keys,
-    /// Clear configuration (remove default project and backend)
+    /// Clear configuration (remove default project and service)
     Clear {
         /// Clear global config instead of project config
         #[arg(long, short = 'g')]
@@ -619,11 +623,11 @@ pub enum ConfigCommands {
     },
     /// Show config file paths
     Path,
-    /// Test connection to the tracker (validates URL and token)
+    /// Test connection to the service (validates URL and token)
     Test,
     /// Allow this directory's .track.toml to send your own token to the URL it sets
     ///
-    /// track refuses when a repository's .track.toml sets a backend URL but not its
+    /// track refuses when a repository's .track.toml sets a service URL but not its
     /// token, since that would send the token from your global config,
     /// environment or --token to a host the repository chose. Run this inside a
     /// repository you trust to allow it; changing the URL requires trusting again.
@@ -638,13 +642,13 @@ pub enum WorkflowCommands {
     List,
     /// Show the selected workflow pack, source, and queries
     Show,
-    /// Validate the selected workflow pack (offline; no backend calls)
+    /// Validate the selected workflow pack (offline; no calls to the service)
     Validate,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum CacheCommands {
-    /// Refresh the local cache with current tracker data
+    /// Refresh the local cache with current data from the service
     Refresh {
         /// Only refresh if cache is older than specified duration (e.g., "1h", "30m", "1d")
         #[arg(long, value_name = "DURATION")]
@@ -935,10 +939,10 @@ pub enum IssueCommands {
         /// Override the uploaded MIME type; only valid with one file
         #[arg(long = "mime-type")]
         mime_type: Option<String>,
-        /// Backend attachment comment, where supported
+        /// Comment stored with the attachment, where the service supports it
         #[arg(long)]
         comment: Option<String>,
-        /// Suppress notifications where the backend supports it
+        /// Suppress notifications where the service supports it
         #[arg(long)]
         silent: bool,
     },
@@ -967,7 +971,7 @@ pub enum IssueCommands {
         /// Override the uploaded MIME type; only valid with one attached file
         #[arg(long = "mime-type")]
         mime_type: Option<String>,
-        /// Suppress notifications where the backend supports it
+        /// Suppress notifications where the service supports it
         #[arg(long)]
         silent: bool,
     },
@@ -1021,7 +1025,7 @@ pub enum IssueCommands {
         /// "State"/"Stage"/"Status" route to workflow transitions
         #[arg(long)]
         field: Option<String>,
-        /// State value for in-progress. Defaults to the backend's own:
+        /// State value for in-progress. Defaults to the service's own:
         /// "Develop" (YouTrack), "In Progress" (Jira, Linear), "open" (GitHub, GitLab)
         #[arg(long)]
         state: Option<String>,
@@ -1036,7 +1040,7 @@ pub enum IssueCommands {
         /// "State"/"Stage"/"Status" route to workflow transitions
         #[arg(long)]
         field: Option<String>,
-        /// State value for done. Defaults to the backend's own:
+        /// State value for done. Defaults to the service's own:
         /// "Done" (YouTrack, Jira, Linear), "closed" (GitHub, GitLab)
         #[arg(long)]
         state: Option<String>,
@@ -1343,10 +1347,10 @@ pub enum ArticleCommands {
         /// Override the uploaded MIME type; only valid with one file
         #[arg(long = "mime-type")]
         mime_type: Option<String>,
-        /// Backend attachment comment, where supported
+        /// Comment stored with the attachment, where the service supports it
         #[arg(long)]
         comment: Option<String>,
-        /// Suppress notifications where the backend supports it
+        /// Suppress notifications where the service supports it
         #[arg(long)]
         silent: bool,
         /// Mark the article/wiki attachment update as minor where supported
@@ -1378,7 +1382,7 @@ pub enum ArticleCommands {
         /// Override the uploaded MIME type; only valid with one attached file
         #[arg(long = "mime-type")]
         mime_type: Option<String>,
-        /// Suppress notifications where the backend supports it
+        /// Suppress notifications where the service supports it
         #[arg(long)]
         silent: bool,
     },

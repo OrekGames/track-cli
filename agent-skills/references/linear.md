@@ -32,7 +32,7 @@ url = "https://linear.app/your-workspace" # used by track open
 track init --url https://linear.app/your-workspace --token lin_api_TOKEN --backend linear --project ORE
 ```
 
-| Backend | Variables |
+| Service | Variables |
 |---------|-----------|
 | Linear | `LINEAR_TOKEN`, `LINEAR_API_URL`, `LINEAR_URL`, `LINEAR_DEFAULT_TEAM`, `LINEAR_DEFAULT_PROJECT` |
 

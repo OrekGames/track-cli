@@ -1487,7 +1487,7 @@ fn handle_comment(
     } else {
         if !client.supports_issue_comment_attachments() {
             return Err(anyhow!(
-                "Issue comment attachment upload is not supported by this backend"
+                "Issue comment attachment upload is not supported by this service"
             ));
         }
 

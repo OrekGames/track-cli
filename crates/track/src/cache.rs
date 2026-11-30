@@ -207,7 +207,7 @@ where
     })
 }
 
-/// Cached tracker context for AI assistants
+/// Cached service context for AI assistants
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct TrackerCache {
     /// Timestamp of last cache update
@@ -1212,7 +1212,7 @@ impl TrackerCache {
         serde_json::from_str(&content).ok()
     }
 
-    /// Refresh cache from tracker API
+    /// Refresh the cache from the service's API
     pub fn refresh(
         client: &dyn IssueTracker,
         backend_type: &str,

@@ -87,7 +87,7 @@ pub fn handle_cache(
                 cli::OutputFormat::Text => {
                     use colored::Colorize;
                     println!("{}", "Cache refreshed successfully".green());
-                    println!("  {}: {}", "Backend".dimmed(), backend_type.cyan());
+                    println!("  {}: {}", "Service".dimmed(), backend_type.cyan());
                     println!("  {}: {}", "Projects".dimmed(), cache.projects.len());
                     println!("  {}: {}", "Tags".dimmed(), cache.tags.len());
                     println!("  {}: {}", "Link types".dimmed(), cache.link_types.len());
@@ -163,7 +163,7 @@ pub fn handle_cache(
                         println!("  {}: {}", "Timestamp".dimmed(), updated.dimmed());
                     }
                     if let Some(meta) = &cache.backend_metadata {
-                        println!("  {}: {}", "Backend".dimmed(), meta.backend_type.cyan());
+                        println!("  {}: {}", "Service".dimmed(), meta.backend_type.cyan());
                     }
                     println!("  {}: {}", "Projects".dimmed(), cache.projects.len());
                     println!("  {}: {}", "Tags".dimmed(), cache.tags.len());
@@ -211,7 +211,7 @@ pub fn handle_cache(
                     if let Some(meta) = &cache.backend_metadata {
                         println!(
                             "{}: {} ({})",
-                            "Backend".dimmed(),
+                            "Service".dimmed(),
                             meta.backend_type.cyan(),
                             meta.base_url.dimmed()
                         );

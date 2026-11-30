@@ -2,7 +2,8 @@
 # frozen_string_literal: true
 
 # Homebrew formula for Track CLI
-# A CLI for issue tracking systems (YouTrack, Jira, GitHub, GitLab)
+# One CLI for project management and issue tracking tools:
+# YouTrack, Jira (with Confluence), GitHub, GitLab and Linear
 #
 # Installation:
 #   brew tap OrekGames/tap
@@ -12,7 +13,7 @@
 # scripts/update-homebrew-formula.sh rewrites the URLs and checksums.
 
 class Track < Formula
-  desc "CLI for issue tracking systems (YouTrack, Jira, GitHub, GitLab)"
+  desc "CLI for project management and issue tracking tools"
   homepage "https://github.com/OrekGames/track-cli"
   license "MIT"
 

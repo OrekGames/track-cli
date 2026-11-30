@@ -672,7 +672,7 @@ impl KnowledgeBase for GitLabClient {
 
     fn move_article(&self, _article_id: &str, _new_parent_id: Option<&str>) -> Result<Article> {
         Err(TrackerError::Unsupported(
-            "Moving GitLab wiki pages is not supported by this backend".to_string(),
+            "Moving GitLab wiki pages is not supported".to_string(),
         ))
     }
 

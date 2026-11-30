@@ -21,16 +21,16 @@ Read for the less common issue operations: multi-line text, raw JSON payloads, a
 | History | `track i history PROJ-123` | `track -b j i history PROJ-123 --field status --since 7d` | `track -b gh i history 42` | `track -b gl i history 42` |
 | Inspect (multi) | `track i ix PROJ-1,PROJ-2 --include comments,links` | `track -b j i ix --query "project = PROJ" --include all` | `track -b gh i ix 42,43 --include comments` | `track -b gl i ix 42,43 --include links` |
 
-**`inspect` (alias `ix`)** fetches many issues in one run with per-issue success/failure. Issue sets: positional comma-separated IDs and/or `--ids <path>` (one per line, `-` = stdin; merged and deduplicated), `--query`, or `--template`+`--project` (with `--limit`/`--skip`/`--all`). Context is opt-in via `--include comments,links,subtasks,history,all` (comma-separated and/or repeated). A failed issue lands in `errors` without aborting; `--strict` exits non-zero after the full report. `--jsonl` streams one result object per line. In query mode the JSON report adds `query_total` (backend-reported match count, when known) alongside `total` (results in this report), so a `--limit`-truncated page is detectable.
+**`inspect` (alias `ix`)** fetches many issues in one run with per-issue success/failure. Issue sets: positional comma-separated IDs and/or `--ids <path>` (one per line, `-` = stdin; merged and deduplicated), `--query`, or `--template`+`--project` (with `--limit`/`--skip`/`--all`). Context is opt-in via `--include comments,links,subtasks,history,all` (comma-separated and/or repeated). A failed issue lands in `errors` without aborting; `--strict` exits non-zero after the full report. `--jsonl` streams one result object per line. In query mode the JSON report adds `query_total` (the service's match count, when known) alongside `total` (results in this report), so a `--limit`-truncated page is detectable.
 
 **Bare-ID shortcut**: `track PROJ-123` = `track issue get PROJ-123`, but it only fires for IDs shaped `ALPHANUM-DIGITS` with **exactly one dash** (`PROJ-123`, `my2proj-99`). Purely numeric IDs must use `track i g 42`. Global flags (`-b`, `-o`, ...) must come **before** the ID; the only flag recognized after the ID is `--full`.
 
 **GitHub/GitLab notes**:
 - Use numeric issue IDs (`42`), never project-prefixed keys — `track -b gh i g PROJ-42` is a hard error. GitHub also accepts `owner/repo#42`; GitLab also accepts `#42`.
 - GitHub: no delete (close with `track -b gh i done 42` or `--state closed`), links only for subtask/parent (reference via `#42` in comments for other relationships)
-- Search/get/comment scope is implicit from config (`owner/repo` or `project_id`), but **`issue create` still requires `-p` or `default_project`** (which `track init` does not set for these backends)
+- Search/get/comment scope is implicit from config (`owner/repo` or `project_id`), but **`issue create` still requires `-p` or `default_project`** (which `track init` does not set for these services)
 
-**`start`/`done` (all backends)**: both are sugar for a state-field update and accept `--field <STATE_FIELD>` and `--state <VALUE>`. The field defaults to the project's state field. The state defaults to the backend's own name: `start` uses `Develop` (YouTrack), `In Progress` (Jira, Linear) or `open` (GitHub, GitLab); `done` uses `Done` (YouTrack, Jira, Linear) or `closed` (GitHub, GitLab). When a workflow names its states differently, pass the state explicitly (e.g. `track i start PROJ-1 --state "In Review"`). Jira runs a workflow transition; Linear falls back to the team's first started/completed state; GitHub/GitLab map to open/close. Discover valid fields/values via `track prime`.
+**`start`/`done` (all services)**: both are sugar for a state-field update and accept `--field <STATE_FIELD>` and `--state <VALUE>`. The field defaults to the project's state field. The state defaults to the service's own name: `start` uses `Develop` (YouTrack), `In Progress` (Jira, Linear) or `open` (GitHub, GitLab); `done` uses `Done` (YouTrack, Jira, Linear) or `closed` (GitHub, GitLab). When a workflow names its states differently, pass the state explicitly (e.g. `track i start PROJ-1 --state "In Review"`). Jira runs a workflow transition; Linear falls back to the team's first started/completed state; GitHub/GitLab map to open/close. Discover valid fields/values via `track prime`.
 
 **Linear notes**:
 - Use readable identifiers like `ORE-123`; teams are exposed as `track` projects.
@@ -119,13 +119,13 @@ Field updates are checked before they are sent, on every `issue create`, `issue 
 
 | Mode | Flag | What is rejected |
 |------|------|------------------|
-| Default | (none) | Only what the backend would reject or silently drop (see below) |
-| Strict | `--validate` | What the default rejects, plus any field name not in the project schema and any value outside a listed value set. Names and values the backend itself takes (`State` for `Status`, `done` on GitHub) still pass. Failing to fetch the schema is an error |
+| Default | (none) | Only what the service would reject or silently drop (see below) |
+| Strict | `--validate` | What the default rejects, plus any field name not in the project schema and any value outside a listed value set. Names and values the service itself takes (`State` for `Status`, `done` on GitHub) still pass. Failing to fetch the schema is an error |
 | Off | `--no-validate` | Nothing; fields are sent as given |
 
-What the default mode can reject depends on how much a backend's schema says:
+What the default mode can reject depends on how much a service's schema says:
 
-| Backend | Unknown field name | Invalid value |
+| Service | Unknown field name | Invalid value |
 |---------|--------------------|---------------|
 | YouTrack | Error | Error, for every field with a value list |
 | GitHub, GitLab | Error. Only the state and `Assignee` are settable with field flags; use `--tag` for labels | Error for the state (anything that is not open/closed or an alias of them) |
@@ -138,12 +138,12 @@ Priority, Type`, or the list of valid values with the nearest one.
 The default check never costs an extra request. It uses the schema the command already needs
 (any `--field` needs it for typing) or a cached one. With only `--state`, `--priority` or
 `--assignee` and no cache, nothing is checked. `--dry-run` no longer needs `--validate`: it
-checks, reports, and writes nothing. A dry run always reads the schema, and asks the tracker for
+checks, reports, and writes nothing. A dry run always reads the schema, and asks the service for
 the issue it would update, so when either cannot be had it fails instead of reporting fields it
 did not check.
 
 `issue start` and `issue complete` check the state before they write. When the project's state
-field has no state with the backend's default name, the command fails without touching the
+field has no state with the service's default name, the command fails without touching the
 issue and lists the states the project does have (`Invalid value 'Develop' for field 'State'.
 Valid values: Open, In Progress, Done. Pass --state <NAME> to choose one.`). `issue complete`
 without `--state` uses the project's only resolved state when there is exactly one. An explicit
@@ -151,7 +151,7 @@ without `--state` uses the project's only resolved state when there is exactly o
 
 ## Post-Action Verification & Diffing
 
-The CLI verifies issue create/update operations to detect "silent failures" where the backend ignores a field change (e.g., read-only fields, invalid transitions).
+The CLI verifies issue create/update operations to detect "silent failures" where the service ignores a field change (e.g., read-only fields, invalid transitions).
 
 - **Warnings**: Ignored fields cause a `⚠ Warning:` on `stderr` (exit code stays 0) — in both text and JSON modes. Always read stderr to see if an update applied fully.
 - **Verbose Diffing**: `--verbose` (`-v`) on create/update prints an explicit diff — requested changes (`Old -> New`), server-side side effects (`(Side Effect) Stage: Open -> Done`), ignored requests (`Field (Ignored)`). **Text mode only**: with `-o json` the diff is suppressed (warnings still reach stderr).

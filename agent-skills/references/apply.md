@@ -4,7 +4,7 @@ Read when a task needs several ordered, dependent writes: `track apply plan.json
 
 ## Declarative Apply Plans
 
-Use `track apply <plan.json>` for multi-step issue workflows that need ordered, dependent operations against one selected backend. Plans are JSON-only and can create issues, update issues, add comments, link issues, and guarded-delete issues.
+Use `track apply <plan.json>` for multi-step issue workflows that need ordered, dependent operations against one selected service. Plans are JSON-only and can create issues, update issues, add comments, link issues, and guarded-delete issues.
 
 ```bash
 track apply plan.json --dry-run
@@ -18,7 +18,7 @@ Key rules:
 - `--dry-run` may read/search/validate, but must not create, update, comment, link, or delete. Unless validation is off, it reads the schema and the issues it updates, and fails when it cannot rather than pass unchecked fields.
 - Fields are validated in the default mode (see Field Validation). `--validate` or `defaults.validate: true` makes it strict; `--no-validate` or `defaults.validate: false` turns it off. The command line wins over the plan.
 - `--resume <path>` is the only place apply state is stored. There is no implicit `.tracker-cache/` write. The state file includes a checksum of the raw plan bytes, completed operation indexes, refs, and operation results.
-- Local refs are written as `$name`; create operations populate refs with the created or dedupe-reused readable issue ID, falling back to the backend ID.
+- Local refs are written as `$name`; create operations populate refs with the created or dedupe-reused readable issue ID, falling back to the service's internal ID.
 - Real `delete_issue` operations require `--allow-delete`; dry-run can inspect delete plans without it. GitHub cannot delete issues, so use close/update behavior there instead.
 
 Minimal plan:

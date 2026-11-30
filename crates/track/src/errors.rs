@@ -14,7 +14,7 @@
 //! | 4 | Not allowed: authentication, permission, configuration |
 //! | 5 | Invalid: the request was refused as given |
 //! | 6 | Partial: some items of a batch failed |
-//! | 7 | Retryable: the tracker is unreachable, limiting or failing |
+//! | 7 | Retryable: the service is unreachable, limiting or failing |
 
 use crate::cache::TrackerCache;
 use crate::output::Capped;
@@ -285,10 +285,12 @@ fn tracker_hint(err: &TrackerError) -> Option<String> {
         "permission" => {
             "The token is valid but may not do this. `track doctor` shows what it can do."
         }
-        "rate_limited" => "The tracker is rate limiting. Wait, then run the command again.",
-        "server" => "The tracker failed on its side. Run the command again later.",
+        "rate_limited" => {
+            "The service is rate limiting requests. Wait, then run the command again."
+        }
+        "server" => "The service failed on its side. Run the command again later.",
         "network" => {
-            "The tracker could not be reached. Check the URL and connection with `track config test`."
+            "The service could not be reached. Check the URL and connection with `track config test`."
         }
         "issue_not_found" => {
             "Check the id. `track prime` shows this project's key and how its issue ids look."
@@ -296,7 +298,7 @@ fn tracker_hint(err: &TrackerError) -> Option<String> {
         "not_found" => {
             "Nothing by that id or name exists, or this token cannot see it. Check the id."
         }
-        "unsupported" => "This backend cannot do that. `track doctor` lists what it supports.",
+        "unsupported" => "This service cannot do that. `track doctor` lists what it supports.",
         _ => return None,
     };
     Some(hint.to_string())
@@ -421,7 +423,7 @@ mod tests {
             problems: vec![
                 FieldProblem::ReadOnlyField {
                     name: "Created".to_string(),
-                    hint: "set by the tracker".to_string(),
+                    hint: "set by the service".to_string(),
                 },
                 FieldProblem::UnknownField {
                     name: "Prio".to_string(),

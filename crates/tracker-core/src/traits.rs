@@ -61,7 +61,7 @@ pub trait IssueTracker: Send + Sync {
 
     /// List attachments on an issue.
     fn list_issue_attachments(&self, _issue_id: &str) -> Result<Vec<IssueAttachment>> {
-        unsupported("Issue attachments are not supported by this backend")
+        unsupported("Issue attachments are not supported by this service")
     }
 
     /// Upload one or more files to an issue.
@@ -70,7 +70,7 @@ pub trait IssueTracker: Send + Sync {
         _issue_id: &str,
         _upload: &AttachmentUpload,
     ) -> Result<Vec<IssueAttachment>> {
-        unsupported("Issue attachment upload is not supported by this backend")
+        unsupported("Issue attachment upload is not supported by this service")
     }
 
     /// Add a comment with one or more native attachments to an issue.
@@ -80,7 +80,7 @@ pub trait IssueTracker: Send + Sync {
         _text: &str,
         _upload: &AttachmentUpload,
     ) -> Result<Comment> {
-        unsupported("Issue comment attachment upload is not supported by this backend")
+        unsupported("Issue comment attachment upload is not supported by this service")
     }
 
     /// Whether this backend supports native attachments on issue comments.
@@ -115,22 +115,22 @@ pub trait IssueTracker: Send + Sync {
 
     /// List all custom field definitions (instance-wide)
     fn list_custom_field_definitions(&self) -> Result<Vec<CustomFieldDefinition>> {
-        unsupported("Custom field management not supported by this backend")
+        unsupported("Custom field management not supported by this service")
     }
 
     /// Create a new custom field definition
     fn create_custom_field(&self, _field: &CreateCustomField) -> Result<CustomFieldDefinition> {
-        unsupported("Custom field creation not supported by this backend")
+        unsupported("Custom field creation not supported by this service")
     }
 
     /// List all bundles of a given type
     fn list_bundles(&self, _bundle_type: BundleType) -> Result<Vec<BundleDefinition>> {
-        unsupported("Bundle management not supported by this backend")
+        unsupported("Bundle management not supported by this service")
     }
 
     /// Create a new bundle with values
     fn create_bundle(&self, _bundle: &CreateBundle) -> Result<BundleDefinition> {
-        unsupported("Bundle creation not supported by this backend")
+        unsupported("Bundle creation not supported by this service")
     }
 
     /// Add values to an existing bundle
@@ -140,7 +140,7 @@ pub trait IssueTracker: Send + Sync {
         _bundle_type: BundleType,
         _values: &[CreateBundleValue],
     ) -> Result<Vec<BundleValueDefinition>> {
-        unsupported("Bundle modification not supported by this backend")
+        unsupported("Bundle modification not supported by this service")
     }
 
     /// Attach a custom field to a project
@@ -149,7 +149,7 @@ pub trait IssueTracker: Send + Sync {
         _project_id: &str,
         _attachment: &AttachFieldToProject,
     ) -> Result<ProjectCustomField> {
-        unsupported("Field attachment not supported by this backend")
+        unsupported("Field attachment not supported by this service")
     }
 
     // ========== Tag Operations ==========
@@ -159,17 +159,17 @@ pub trait IssueTracker: Send + Sync {
 
     /// Create a new tag/label
     fn create_tag(&self, _tag: &CreateTag) -> Result<IssueTag> {
-        unsupported("Tag creation not supported by this backend")
+        unsupported("Tag creation not supported by this service")
     }
 
     /// Delete a tag/label by name
     fn delete_tag(&self, _name: &str) -> Result<()> {
-        unsupported("Tag deletion not supported by this backend")
+        unsupported("Tag deletion not supported by this service")
     }
 
     /// Update a tag/label (name, color, description)
     fn update_tag(&self, _current_name: &str, _tag: &CreateTag) -> Result<IssueTag> {
-        unsupported("Tag update not supported by this backend")
+        unsupported("Tag update not supported by this service")
     }
 
     // ========== Link Operations ==========
@@ -202,7 +202,7 @@ pub trait IssueTracker: Send + Sync {
 
     /// Remove a link by its link ID (as returned by `get_issue_links`).
     fn unlink_issues(&self, _source: &str, _link_id: &str) -> Result<()> {
-        unsupported("Unlinking issues is not supported by this backend")
+        unsupported("Unlinking issues is not supported by this service")
     }
 
     // ========== Comment Operations ==========
@@ -251,7 +251,7 @@ pub trait IssueTracker: Send + Sync {
     /// ordered newest-first. Optional: backends without a changelog/activity
     /// API return an error by default.
     fn get_issue_history(&self, _issue_id: &str) -> Result<Vec<IssueHistoryEvent>> {
-        unsupported("Issue history is not supported by this backend")
+        unsupported("Issue history is not supported by this service")
     }
 
     // ========== Validation ==========
@@ -412,7 +412,7 @@ pub trait KnowledgeBase: Send + Sync {
         _article_id: &str,
         _upload: &AttachmentUpload,
     ) -> Result<Vec<ArticleAttachment>> {
-        unsupported("Article attachment upload is not supported by this backend")
+        unsupported("Article attachment upload is not supported by this service")
     }
 
     // ========== Comment Operations ==========
@@ -430,7 +430,7 @@ pub trait KnowledgeBase: Send + Sync {
         _text: &str,
         _upload: &AttachmentUpload,
     ) -> Result<Comment> {
-        unsupported("Article comment attachment upload is not supported by this backend")
+        unsupported("Article comment attachment upload is not supported by this service")
     }
 
     /// Whether this backend supports native attachments on article comments.

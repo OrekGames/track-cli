@@ -23,7 +23,7 @@ ko() { echo "FAIL: $1"; FAIL=$((FAIL+1)); }
 make_formula() {
     cat > "$1" <<'EOF'
 class Track < Formula
-  desc "CLI for issue tracking systems (YouTrack, Jira, GitHub, GitLab)"
+  desc "CLI for project management and issue tracking tools"
   homepage "https://github.com/OrekGames/track-cli"
   license "MIT"
   on_macos do

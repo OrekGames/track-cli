@@ -1,26 +1,26 @@
 # Track CLI - Agent Guide
 
-> **For AI agents**: Quick reference for programmatic issue tracking. Optimized for fast context retrieval and command generation.
+> **For AI agents**: Quick reference for working with issues and wiki pages in YouTrack, Jira (with Confluence), GitHub, GitLab and Linear through one CLI. Optimized for fast context retrieval and command generation.
 
 ## Quick Context
 
 | Aspect | Details |
 |--------|---------|
 | **Binary** | `track` (or `target/release/track` if not installed) |
-| **Backends** | YouTrack (default), Jira (`-b jira`/`-b j`), GitHub (`-b github`/`-b gh`), GitLab (`-b gitlab`/`-b gl`), Linear (`-b linear`/`-b lin`) |
+| **Services** | YouTrack (default), Jira (`-b jira`/`-b j`), GitHub (`-b github`/`-b gh`), GitLab (`-b gitlab`/`-b gl`), Linear (`-b linear`/`-b lin`) |
 | **Output** | Text (default), JSON (`-o json`), JSON Lines (`-o jsonl`), or compact agent text (`-o agent`, or `TRACK_OUTPUT=agent`) |
 | **Config** | `.track.toml` (project), `~/.tracker-cli/.track.toml` (global), env vars, or CLI flags |
 | **Cache** | `.tracker-cache/` (project) or `~/.tracker-cli/cache/` (global) - run `track cache refresh` for context |
 | **AI Context** | `track context` - aggregated context in single command |
 
-## Backend Comparison
+## Service Comparison
 
 | Feature | YouTrack | Jira | GitHub | GitLab | Linear |
 |---------|----------|------|--------|--------|--------|
 | **Flag** | `-b youtrack` / `-b yt` (default) | `-b jira` / `-b j` | `-b github` / `-b gh` | `-b gitlab` / `-b gl` | `-b linear` / `-b lin` |
 | **Auth** | Bearer token | Basic Auth (email + API token) | Bearer token (PAT) | Private token | Personal API key (`Authorization: <key>`) |
 | **Query** | `project: PROJ #Unresolved` | `project = PROJ AND resolution IS EMPTY` (JQL) | `is:open label:bug` (GitHub search) | `state=opened&labels=bug` (filter params) | `project: ORE #Unresolved label:Bug` |
-| **Knowledge Base** | Yes (`article` commands) | Yes via Confluence (`article` commands) | No | No | No |
+| **Wiki pages** (`wiki` / `article` commands) | Yes (Knowledge Base) | Yes via Confluence | Yes (repository wiki, no comments) | Yes (project wiki, no comments or moves) | No |
 | **Project Creation** | Yes | No (admin only) | No | No | No (teams are projects) |
 | **Issue Delete** | Yes | Yes | No (close instead) | Yes | Yes (recoverable delete) |
 | **Issue Links** | Yes | Yes | No (use `#number` references) | Yes | Yes |
@@ -32,7 +32,7 @@
 
 **Priority** (highest wins): CLI flags → env vars → local `.track.toml` → global `~/.tracker-cli/.track.toml`
 
-A local `.track.toml` that sets a backend URL without its token cannot redirect
+A local `.track.toml` that sets a service URL without its token cannot redirect
 your own token there: commands fail with `Refusing to send your <backend> token
 to <host>`. Only the user should allow it, with `track config trust`; to use
 your own configuration instead, pass `--config ~/.tracker-cli/.track.toml`.
@@ -183,7 +183,7 @@ Each holds `SKILL.md` plus `references/`. Orek's user config folder is `$OREK_HO
 else `~/Library/Application Support/orek-ai/` (macOS), `~/.config/orek-ai/` (Linux) or
 `%APPDATA%\orek-ai\config\` (Windows).
 
-The installed skill is guidance only. It does not store tracker credentials;
+The installed skill is guidance only. It does not store service credentials;
 tokens remain in `.track.toml`, environment variables, or CLI flags.
 
 ### Environment Variables (alternative)
@@ -220,10 +220,10 @@ export LINEAR_DEFAULT_TEAM=ORE
 # export LINEAR_DEFAULT_PROJECT="Track CLI"
 ```
 
-### Switching Backends
+### Switching Services
 
 ```bash
-# Set default backend persistently
+# Set the default service persistently
 track config backend youtrack  # Switch to YouTrack
 track config backend jira      # Switch to Jira
 track config backend github    # Switch to GitHub
@@ -240,7 +240,7 @@ track -b lin ORE-123           # Use Linear for this command only
 ### Test Connection
 
 ```bash
-track config test              # Uses configured backend
+track config test              # Uses the configured service
 track -b jira config test      # Override to test Jira
 track -b gh config test        # Override to test GitHub
 track -b gl config test        # Override to test GitLab
@@ -249,19 +249,19 @@ track -b lin config test       # Override to test Linear
 
 ### Capability Audit (`track doctor`)
 
-`config test` only proves the URL and token can reach the tracker (a single
+`config test` only proves the URL and token can reach the service (a single
 `list_projects` call). `track doctor` audits *practical* capabilities: it runs
 a battery of non-mutating checks and reports each as `ok`, `degraded`,
 `failed`, or `skipped`, so you can tell scope-specific failures apart from
-dead backends before starting work.
+unreachable services before starting work.
 
 ```bash
-track doctor -o json                       # Audit the effective backend
-track doctor --all-backends -o json        # Audit every configured backend
-track -b gitlab doctor -o json             # Audit a specific backend
+track doctor -o json                       # Audit the effective service
+track doctor --all-backends -o json        # Audit every configured service
+track -b gitlab doctor -o json             # Audit a specific service
 track doctor --project PROJ -o json        # Use PROJ for project-scoped checks
 track doctor --write-check -o json         # + local write-payload validation (never mutates)
-track doctor --all-backends --strict       # Non-zero exit if any check or backend failed
+track doctor --all-backends --strict       # Non-zero exit if any check or service failed
 ```
 
 Checks: `config_valid`, `auth_connectivity`, `project_resolution`,
@@ -275,16 +275,16 @@ Status meanings:
 | `ok` | The call worked |
 | `degraded` | Reachable but limited (e.g. 403 = token missing a scope, 404 = resource missing) |
 | `failed` | Bad credentials, bad config, or connectivity failure |
-| `skipped` | Capability not supported by the backend, or prerequisite unavailable |
+| `skipped` | Capability not supported by the service, or prerequisite unavailable |
 
 Notes:
-- `doctor` never mutates remote trackers. `--write-check` only validates that
+- `doctor` never changes anything on the service. `--write-check` only validates that
   create/update payloads can be checked against the locally fetched project
   field schema; no writes are sent.
 - Exit code is 0 even with failures unless `--strict` is passed; under
-  `--strict` any `failed` check or `failed` backend exits non-zero
+  `--strict` any `failed` check or `failed` service exits non-zero
   (`degraded` still exits 0).
-- A backend is reported `degraded` (not `failed`) when read/search workflows
+- A service is reported `degraded` (not `failed`) when read/search workflows
   still work despite failing checks — e.g. a token that 403s on
   `list_projects` but can still search and read issues. It rolls up `failed`
   when nothing practical works: bad credentials/config/connectivity, or a
@@ -375,7 +375,7 @@ track field new "Status" -t state -p PROJ -v "Open,In Progress,Done" --resolved 
 track bundle create "Bug Status" -t state -v "Open,Fixed,Closed" --resolved "Fixed,Closed"
 ```
 
-### Article Operations (Knowledge Base)
+### Wiki Page Operations (`track wiki` / `track article`)
 
 | Operation | YouTrack | Jira/Confluence |
 |-----------|----------|-----------------|
@@ -388,7 +388,7 @@ track bundle create "Bug Status" -t state -v "Open,Fixed,Closed" --resolved "Fix
 | Comments | `track a comments KB-A-1` | `track -b j a comments 123456` |
 | Add comment | `track a cmt KB-A-1 -m "Text"` | `track -b j a cmt 123456 -m "Text"` |
 
-**Note**: Knowledge base is available for YouTrack, Jira/Confluence, and GitHub/GitLab (via the repo wiki, without article comments). Linear has no knowledge base. Confluence uses numeric IDs for both pages and spaces. YouTrack uses readable IDs (e.g., `KB-A-1`).
+**Note**: Wiki pages are available on YouTrack (Knowledge Base), Jira (through Confluence), GitHub and GitLab (through the repository or project wiki, without comments). Linear has no wiki pages. Confluence uses numeric IDs for both pages and spaces. YouTrack uses readable IDs (e.g., `KB-A-1`).
 
 ### Command Aliases
 
@@ -485,7 +485,7 @@ track i ix --ids - --include comments --jsonl < ids.txt
 The JSON report shape is
 `{"total": N, "succeeded": N, "failed": N, "issues": [...], "errors": [{"id", "error"}]}`.
 `total` counts the results in this report; in query mode a `query_total` field
-carries the backend-reported match count when known (it can exceed `total` if
+carries the service's match count when known (it can exceed `total` if
 the page was truncated by `--limit`; text mode prints a truncation note).
 Each entry in `issues` is the issue object plus `comments`/`links`/`subtasks`/`history`
 arrays for the requested includes; an unsupported include capability becomes a
@@ -498,7 +498,7 @@ or `parent` keywords via `[backend.link_mappings]`). Positional IDs and
 
 ### Declarative Apply Plans
 
-Use `track apply <plan.json>` when a workflow needs several dependent issue operations in one backend-scoped run. Plans are JSON-only and support `create_issue`, `update_issue`, `comment`, `link`, and guarded `delete_issue` operations.
+Use `track apply <plan.json>` when a workflow needs several dependent issue operations in one run against one service. Plans are JSON-only and support `create_issue`, `update_issue`, `comment`, `link`, and guarded `delete_issue` operations.
 
 ```bash
 track apply plan.json --dry-run
@@ -707,7 +707,7 @@ When a search fills its page limit, text output prints a hint to stderr with the
   ┄┄ 20 results shown (20 of 847 total)  ·  use --all or --skip 20 for next page
 ```
 
-In JSON mode, the `SearchResult` wrapper includes `total` when the backend reports it (Jira, GitHub, GitLab natively; YouTrack via a count API call).
+In JSON mode, the `SearchResult` wrapper includes `total` when the service reports it (Jira, GitHub, GitLab natively; YouTrack via a count API call).
 
 ### Examples
 
@@ -826,7 +826,7 @@ track -b gl i u PROJ-42 --state close
 ### Comments
 
 ```bash
-# Add comment (works with all backends)
+# Add comment (works with all services)
 track i cmt PROJ-123 -m "Started implementation"
 track -b j i cmt PROJ-123 -m "Started implementation"
 track -b gh i cmt PROJ-42 -m "Started implementation"
@@ -849,7 +849,7 @@ track -b gl i comments PROJ-42
 
 Retrieve the field-transition timeline (status/assignee/etc. changes) with
 timestamps and authors — useful for flow metrics, cycle/lead time, and
-per-issue lifecycle reporting. Supported on all backends.
+per-issue lifecycle reporting. Supported on all services.
 
 ```bash
 track i history PROJ-123                       # Full timeline, newest first
@@ -862,8 +862,8 @@ track -b gh i history 42                        # GitHub/GitLab use numeric ids
 There is no batch form (one call per issue): for board-level metrics, search
 for the candidate issues first, then call `i history` per issue.
 
-`from`/`to` coverage differs by backend. Jira, YouTrack, and Linear carry the
-prior value for every field. The event-based backends (GitHub timeline, GitLab
+`from`/`to` coverage differs by service. Jira, YouTrack, and Linear carry the
+prior value for every field. The event-based services (GitHub timeline, GitLab
 resource events) derive `from` only for the canonical `status` field; other
 fields report `from: null` with the new value in `to`. (Linear label-change
 history is a documented follow-up.)
@@ -893,13 +893,13 @@ track -b gl i link PROJ-1 PROJ-2        # relates_to (default)
 
 **Built-in link types**: `relates`, `depends`, `required`, `duplicates`, `duplicated-by`, `subtask`, `parent`
 
-Unrecognized type names are passed through to the backend as-is, so admin-defined types (e.g., `clones`, `causes`) work without CLI changes.
+Unrecognized type names are passed through to the service as-is, so admin-defined types (e.g., `clones`, `causes`) work without CLI changes.
 
-**Note**: `subtask` and `parent` types use native parent-child APIs on all backends. GitHub only supports subtask/parent link types (no `relates`, `depends`, etc.).
+**Note**: `subtask` and `parent` types use native parent-child APIs on all services. GitHub only supports subtask/parent link types (no `relates`, `depends`, etc.).
 
 #### Custom Link Type Mappings
 
-Each backend maps canonical names to native link type names. Override these in config if your instance uses custom or renamed link types:
+Each service maps canonical names to native link type names. Override these in config if your instance uses custom or renamed link types:
 
 ```toml
 [jira.link_mappings]
@@ -916,7 +916,7 @@ depends = "is_blocked_by"
 relates = "similar"
 ```
 
-Default mappings per backend:
+Default mappings per service:
 
 | Canonical | YouTrack | Jira | GitLab | Linear |
 |-----------|----------|------|--------|--------|
@@ -1027,7 +1027,7 @@ commands:
 
 - Lists are capped (`--max-values N`, default 12 per field; 15 users; 20 tags). A capped line
   ends with `… +N more (<command that lists them>)`.
-- Lines starting with `!` are warnings: no cache yet, a cache written for another backend or
+- Lines starting with `!` are warnings: no cache yet, a cache written for another service or
   another instance of it (its data is then not shown), or a cache older than a day.
 - `track -o json prime` gives the same facts as JSON.
 - `track prime --hook=<agent>` is for session-start hooks (`claude`, the default, `codex`,
@@ -1047,7 +1047,7 @@ track context --issue-limit 25       # Limit included issues (default: 10)
 track -o json context                # JSON output for parsing
 ```
 
-**Output includes**: Backend info, projects, custom fields with enum values, tags/labels, link types, the selected workflow pack (if any), query templates (pack first, then unshadowed built-ins), assignable users, workflow hints (state transitions), issue counts per project/template, recent issues. Pack queries are marked as higher precedence; shadowed built-in counts are omitted.
+**Output includes**: Service info, projects, custom fields with enum values, tags/labels, link types, the selected workflow pack (if any), query templates (pack first, then unshadowed built-ins), assignable users, workflow hints (state transitions), issue counts per project/template, recent issues. Pack queries are marked as higher precedence; shadowed built-in counts are omitted.
 
 ### Template-Based Search
 
@@ -1061,7 +1061,7 @@ track i s -T ready -p PROJ
 track i s --template unresolved --project PROJ
 track i s -T my_issues -p PROJ
 
-# Inspect the overlay without tracker credentials
+# Inspect the overlay without service credentials
 track workflow list
 track workflow show
 track workflow validate
@@ -1082,13 +1082,13 @@ Field updates are checked before they are sent, on every `issue create`, `issue 
 
 | Mode | Flag | What is rejected |
 |------|------|------------------|
-| Default | (none) | Only what the backend would reject or silently drop (see below) |
-| Strict | `--validate` | What the default rejects, plus any field name not in the project schema and any value outside a listed value set. Names and values the backend itself takes (`State` for `Status`, `done` on GitHub) still pass. Failing to fetch the schema is an error |
+| Default | (none) | Only what the service would reject or silently drop (see below) |
+| Strict | `--validate` | What the default rejects, plus any field name not in the project schema and any value outside a listed value set. Names and values the service itself takes (`State` for `Status`, `done` on GitHub) still pass. Failing to fetch the schema is an error |
 | Off | `--no-validate` | Nothing; fields are sent as given |
 
-What the default mode can reject depends on how much a backend's schema says:
+What the default mode can reject depends on how much a service's schema says:
 
-| Backend | Unknown field name | Invalid value |
+| Service | Unknown field name | Invalid value |
 |---------|--------------------|---------------|
 | YouTrack | Error | Error, for every field with a value list |
 | GitHub, GitLab | Error. Only the state and `Assignee` are settable with field flags; use `--tag` for labels | Error for the state (anything that is not open/closed or an alias of them) |
@@ -1101,7 +1101,7 @@ Priority, Type`, or the list of valid values with the nearest one.
 The default check never costs an extra request. It uses the schema the command already needs
 (any `--field` needs it for typing) or a cached one. With only `--state`, `--priority` or
 `--assignee` and no cache, nothing is checked. `--dry-run` no longer needs `--validate`: it
-checks, reports, and writes nothing. A dry run always reads the schema, and asks the tracker for
+checks, reports, and writes nothing. A dry run always reads the schema, and asks the service for
 the issue it would update, so when either cannot be had it fails instead of reporting fields it
 did not check.
 
@@ -1114,7 +1114,7 @@ track i u PROJ-123 --field "Custom=x" --no-validate                  # Sent as g
 ```
 
 `issue start` and `issue complete` check the state before they write. When the project's state
-field has no state with the backend's default name, the command fails without touching the
+field has no state with the service's default name, the command fails without touching the
 issue and lists the states the project does have (`Invalid value 'Develop' for field 'State'.
 Valid values: Open, In Progress, Done. Pass --state <NAME> to choose one.`). `issue complete`
 without `--state` uses the project's only resolved state when there is exactly one. An explicit
@@ -1122,7 +1122,7 @@ without `--state` uses the project's only resolved state when there is exactly o
 
 ### Post-Action Verification & Diffing
 
-The CLI automatically verifies issue creation and update operations to detect "silent failures" where the backend ignores a requested field change (common with read-only fields or invalid state transitions).
+The CLI automatically verifies issue creation and update operations to detect "silent failures" where the service ignores a requested field change (common with read-only fields or invalid state transitions).
 
 - **Warnings**: If a requested field change is ignored, the CLI will output a HTTP-success but print a `⚠ Warning:` to `stderr`. This helps AI agents realize that an update failed to apply.
 - **Complete Diffing**: Use the `--verbose` (`-v`) flag on `create` or `update` commands to force an explicit "From -> To" diff of all fields. This diff detects:
@@ -1166,13 +1166,13 @@ track prime -p PROJ
 }
 ```
 
-Use the names exactly as listed. No tracker exposes its permitted transitions through this CLI: a transition the workflow refuses comes back as an error. (Before 2.0 the JSON also carried a `transitions` list. It was every pair of states, computed from the list above, and is gone.)
+Use the names exactly as listed. No service exposes its permitted transitions through this CLI: a transition the workflow refuses comes back as an error. (Before 2.0 the JSON also carried a `transitions` list. It was every pair of states, computed from the list above, and is gone.)
 
 ---
 
 ## Cache System
 
-The cache stores comprehensive tracker context locally for fast lookups and AI context:
+The cache stores what `track` knows about the selected service locally, for fast lookups and AI context:
 
 ```bash
 track cache refresh       # Fetch and store all cacheable data
@@ -1191,17 +1191,17 @@ track cache path          # Show cache directory location
 
 | Data | Description |
 |------|-------------|
-| **Backend metadata** | Backend type and base URL |
+| **Service metadata** | Service name (the `backend` value) and base URL |
 | **Default project** | From config, for context |
 | **Projects** | IDs, short names, descriptions |
 | **Custom fields** | Per project: name, type, required flag, **enum values** |
 | **Tags/Labels** | Available tags (YouTrack/Jira) or labels (GitHub/GitLab) with IDs and colors |
 | **Link types** | Issue link types (Relates, Blocks, Depends, etc.) |
-| **Query templates** | Pre-built queries per backend (see below) |
+| **Query templates** | Pre-built queries per service (see below) |
 | **Issue counts** | Per project, per template query (e.g., unresolved: 42, bugs: 7) |
 | **Project users** | Assignable users per project |
 | **Recent issues** | LRU cache of last 50 accessed issues |
-| **Articles** | Knowledge base articles with hierarchy (YouTrack/Jira only) |
+| **Wiki pages** | Wiki pages (articles) with hierarchy, on every service except Linear |
 
 ### Query Templates
 
@@ -1220,11 +1220,12 @@ Replace `{PROJECT}` with the actual project key (e.g., `PROJ`)
 
 ---
 
-## Knowledge Base Notes
+## Wiki Page Notes
 
 - **YouTrack**: Built-in Knowledge Base with readable IDs (`KB-A-1`)
 - **Jira**: Uses Confluence at same domain (`/wiki` path auto-appended)
-- **GitHub/GitLab**: No knowledge base support -- article commands return errors
+- **GitHub/GitLab**: The repository or project wiki; pages are identified by their slug, and have no comments (GitLab wiki pages also cannot be moved)
+- **Linear**: No wiki pages -- `wiki` / `article` commands return errors
 - **Confluence IDs**: Numeric for both pages (`123456`) and spaces (`65957`)
 - **Discover space IDs**: Run `track -b j a ls` to see existing pages with their space IDs
 - **Content**: Supports `--content "text"` or `--body-file ./doc.md` (also accepts legacy `--content-file`)
@@ -1312,7 +1313,7 @@ otherwise looks exactly like a complete result. `-o agent` puts the verdict on t
 stdout instead, `complete` or how to get the rest, for `issue search`, `article list` and
 `article search` alike.
 
-`issue start` / `issue complete` JSON reports what the tracker did, not only what was asked:
+`issue start` / `issue complete` JSON reports what the service did, not only what was asked:
 `state` is the requested state, `actual_state` the one the issue is in afterwards, `verified`
 whether they agree, and `warnings` why not. `id_readable` is the issue id.
 
@@ -1344,7 +1345,7 @@ The exit code says what kind of failure it was:
 
 | Exit | Meaning | Codes |
 |------|---------|-------|
-| 0 | Success (a write the tracker only partly applied still exits 0, with a warning on stderr) | |
+| 0 | Success (a write the service only partly applied still exits 0, with a warning on stderr) | |
 | 1 | Any other failure | `api`, `parse`, `io`, `pagination_stalled`, `error` |
 | 2 | The command line did not parse | (clap's own message) |
 | 3 | Not found | `issue_not_found`, `project_not_found`, `not_found`, `template_not_found`, `unknown_topic` |
@@ -1365,8 +1366,8 @@ The exit code says what kind of failure it was:
 | `unknown_topic` | `track guide` has no such topic; the message lists the topics |
 | `select_no_match` | `--select` paths are not in this command's JSON (a read; after a write it is a warning) |
 | `not_configured`, `token_refused` | No usable config, or a repository config tried to redirect the token |
-| `invalid_input`, `unsupported`, `conflict`, `api` | The tracker refused the request |
-| `rate_limited`, `server`, `network` | Retryable: the tracker is limiting, failing or unreachable |
+| `invalid_input`, `unsupported`, `conflict`, `api` | The service refused the request |
+| `rate_limited`, `server`, `network` | Retryable: the service is limiting, failing or unreachable |
 | `parse`, `pagination_stalled`, `io` | An unexpected response or a local file problem |
 | `error` | Anything else |
 
@@ -1382,7 +1383,7 @@ Common errors and solutions:
 | `Project not found` | Invalid project key | The error lists available projects; or use `track p ls` |
 | `Connection refused` | Wrong URL or network issue | Verify URL, check network |
 | `Rate limited` | Too many API requests (GitHub) | Wait and retry; check `x-ratelimit-reset` header |
-| `<Backend> URL/token not configured` | No config file, or the setting is missing | Run `track init`, or pass `--url`/`--token` (or set `TRACKER_URL`/`TRACKER_TOKEN`) |
+| `<Service> URL/token not configured` | No config file, or the setting is missing | Run `track init`, or pass `--url`/`--token` (or set `TRACKER_URL`/`TRACKER_TOKEN`) |
 | `owner not configured` | GitHub missing owner | `track config set github.owner <OWNER>` |
 | `repo not configured` | GitHub missing repo | `track config set github.repo <REPO>` |
 | `No project ID configured` | GitLab missing project_id | `track config set gitlab.project_id <ID>` |
@@ -1398,13 +1399,13 @@ track doctor --all-backends        # Audit backend capabilities (ok/degraded/fai
 track cache refresh                # Refresh cache (recommended first step)
 track cache show                   # View cached context (projects, fields, users, query templates, issue counts)
 
-# === BACKEND CONFIGURATION ===
+# === SERVICE SELECTION ===
 track config backend youtrack      # Set default to YouTrack
 track config backend jira          # Set default to Jira
 track config backend github        # Set default to GitHub
 track config backend gitlab        # Set default to GitLab
 track config backend linear        # Set default to Linear
-track config show                  # Show current config (including backend)
+track config show                  # Show current config (including the service)
 track config keys                  # List all config keys
 
 # === YOUTRACK (when default or with -b yt) ===
@@ -1470,10 +1471,10 @@ track -b lin p ls                  # List Linear teams
 
 ## Example .track.toml Configurations
 
-### Multi-Backend Setup
+### Several Services in One File
 
 ```toml
-# Default backend
+# Service used by default
 backend = "youtrack"
 default_project = "PROJ"
 
@@ -1547,18 +1548,18 @@ default_linear_project = "Track CLI"
 
 ## Important Notes
 
-1. **Persistent backend**: `track config backend github` sets default permanently
-2. **Backend override**: `-b github`/`-b gh`, `-b gitlab`/`-b gl`, or `-b linear`/`-b lin` overrides per-command
+1. **Persistent service**: `track config backend github` sets default permanently
+2. **Service override**: `-b github`/`-b gh`, `-b gitlab`/`-b gl`, or `-b linear`/`-b lin` overrides per-command
 3. **JSON output**: Always use `-o json` for programmatic parsing
 4. **Issue shortcut**: `track PROJ-123` = `track issue get PROJ-123`
 5. **Default project**: `track config project PROJ` to skip `-p` flag
 6. **Field discovery**: `track p f PROJ` or `track cache show` lists custom fields with valid values
-7. **Cache context**: `track cache refresh` fetches projects, fields, users, link types, query templates, issue counts, and articles
+7. **Cache context**: `track cache refresh` fetches projects, fields, users, link types, query templates, issue counts, and wiki pages
 8. **Query templates**: `[workflow_pack]` in `.track.toml` overlays cached built-ins; `track workflow list` shows the effective set. Cache still holds built-in queries — check `track cache show`
 9. **Jira limitations**: No project creation, no custom field admin
-10. **GitHub limitations**: No issue delete (close instead), no general issue links (only subtask/parent; use `#N` references for others), no knowledge base
-11. **GitLab limitations**: No project creation, no knowledge base
-12. **Linear limitations**: No team creation, no knowledge base; native Linear Project is a field/association, not the CLI project
+10. **GitHub limitations**: No issue delete (close instead), no general issue links (only subtask/parent; use `#N` references for others), wiki pages without comments
+11. **GitLab limitations**: No project creation; wiki pages have no comments and cannot be moved
+12. **Linear limitations**: No team creation, no wiki pages; native Linear Project is a field/association, not the CLI project
 13. **Query syntax**: YouTrack `project: PROJ` vs Jira `project = PROJ` vs GitHub `is:open` vs GitLab `state=opened` vs Linear `project: ORE #Unresolved`
 14. **Confluence IDs**: Numeric page IDs (`123456`) and space IDs (`65957`), not project keys
 15. **Custom field admin**: YouTrack only - use `track field new` for convenience command that creates field with values and attaches to project

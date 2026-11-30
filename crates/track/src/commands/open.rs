@@ -5,8 +5,8 @@ use crate::config::Config;
 use crate::output;
 use tracker_core::IssueTracker;
 
-/// Browser URL of `issue_id` on the tracker at `base_url`, or of the tracker
-/// itself (dashboard) when no issue is given.
+/// Browser URL of `issue_id` on the service at `base_url`, or of the service's
+/// web UI itself when no issue is given.
 fn browser_url(backend: Backend, base_url: &str, issue_id: Option<&str>) -> String {
     let base_url = base_url.trim_end_matches('/');
     match issue_id {
@@ -62,7 +62,7 @@ pub fn handle_open(
                 if let Some(issue_id) = id {
                     println!("Opening {} in browser...", issue_id.cyan().bold());
                 } else {
-                    println!("Opening dashboard in browser...");
+                    println!("Opening the service's web UI in browser...");
                 }
             } else {
                 // If we can't open the browser, at least print the URL

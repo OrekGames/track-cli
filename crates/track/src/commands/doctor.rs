@@ -202,7 +202,7 @@ fn recommendation(status: CheckStatus, checks: &[CheckResult]) -> Option<String>
     match status {
         CheckStatus::Ok | CheckStatus::Skipped => None,
         CheckStatus::Failed => Some(
-            "Backend is not usable: fix configuration, credentials, or connectivity \
+            "Service is not usable: fix configuration, credentials, or connectivity \
              (see failed checks) before relying on it."
                 .to_string(),
         ),
@@ -296,7 +296,7 @@ pub fn handle_doctor(cli: &Cli, opts: DoctorOptions) -> Result<()> {
             .count();
         if failed_checks > 0 || failed_backends > 0 {
             return Err(anyhow!(
-                "doctor: {} check(s) and {} backend(s) failed under --strict",
+                "doctor: {} check(s) and {} service(s) failed under --strict",
                 failed_checks,
                 failed_backends
             ));
@@ -705,7 +705,7 @@ fn status_label(status: CheckStatus) -> colored::ColoredString {
 
 fn print_text(report: &DoctorReport) {
     println!(
-        "{} {} backend(s) checked: {} ok, {} degraded, {} failed",
+        "{} {} service(s) checked: {} ok, {} degraded, {} failed",
         "Doctor:".white().bold(),
         report.summary.backends_checked,
         report.summary.ok,
@@ -805,7 +805,7 @@ mod tests {
     #[test]
     fn classify_unsupported_is_skipped() {
         let (status, _) = classify_error(&TrackerError::Unsupported(
-            "Custom field management not supported by this backend".into(),
+            "Custom field management not supported by this service".into(),
         ));
         assert_eq!(status, CheckStatus::Skipped);
     }

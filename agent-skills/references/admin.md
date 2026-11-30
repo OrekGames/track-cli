@@ -6,7 +6,7 @@ Read for project and tag management, YouTrack field and bundle administration, l
 
 | Operation | Command |
 |-----------|---------|
-| List | `track p ls` (add `-b gh`/`-b gl` for other backends) |
+| List | `track p ls` (add `-b gh`/`-b gl` for other services) |
 | Get | `track p g PROJ` |
 | Fields | `track -o json p f PROJ` (text mode omits valid values — use JSON, `cache show`, or `context`) |
 | Create | `track p new -n "Name" -s "KEY" [-l "leader"]` (YouTrack only; leader defaults to authenticated user) |
@@ -46,7 +46,7 @@ track bundle create "Bug Status" -t state --values "Open,Fixed,Closed" --resolve
 
 ## Link Type Mappings
 
-Built-in link types: `relates`, `depends`, `required`, `duplicates`, `duplicated-by`, `subtask`, `parent`. Unrecognized types pass through to the backend as-is (for admin-defined types like `clones`).
+Built-in link types: `relates`, `depends`, `required`, `duplicates`, `duplicated-by`, `subtask`, `parent`. Unrecognized types pass through to the service as-is (for admin-defined types like `clones`).
 
 Override default canonical-to-native mappings in config (file-only tables — not settable via `config set`):
 

@@ -388,7 +388,7 @@ fn handle_comment(
     } else {
         if !client.supports_article_comment_attachments() {
             return Err(anyhow!(
-                "Article comment attachment upload is not supported by this backend"
+                "Article comment attachment upload is not supported by this service"
             ));
         }
 

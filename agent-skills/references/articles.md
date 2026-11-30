@@ -1,8 +1,8 @@
-# Knowledge base articles
+# Wiki pages (articles)
 
-Read when working with articles: YouTrack knowledge base, Confluence, or a GitHub/GitLab wiki.
+Read when working with wiki pages, which track calls articles (`track wiki`, also `track article`): the YouTrack Knowledge Base, Confluence, or a GitHub/GitLab wiki. Linear has no wiki pages.
 
-## Article Operations (Knowledge Base)
+## Wiki page operations
 
 | Operation | YouTrack | Jira/Confluence |
 |-----------|----------|-----------------|

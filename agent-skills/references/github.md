@@ -31,7 +31,7 @@ repo = "your-repo"
 track init --url https://api.github.com --token ghp_TOKEN --backend github --project your-org/your-repo
 ```
 
-| Backend | Variables |
+| Service | Variables |
 |---------|-----------|
 | GitHub | `GITHUB_TOKEN`, `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_API_URL` |
 
@@ -48,7 +48,7 @@ track -b gh i s "is:open memory leak"
 
 - Use numeric issue IDs (`42`), never project-prefixed keys — `track -b gh i g PROJ-42` is a hard error. GitHub also accepts `owner/repo#42`; GitLab also accepts `#42`.
 - GitHub: no delete (close with `track -b gh i done 42` or `--state closed`), links only for subtask/parent (reference via `#42` in comments for other relationships)
-- Search/get/comment scope is implicit from config (`owner/repo` or `project_id`), but **`issue create` still requires `-p` or `default_project`** (which `track init` does not set for these backends)
+- Search/get/comment scope is implicit from config (`owner/repo` or `project_id`), but **`issue create` still requires `-p` or `default_project`** (which `track init` does not set for these services)
 - **GitHub limitations**: No issue delete (close instead), no general issue links (only subtask/parent; use `#N` references); articles work via repo wiki (no article comments)
 - Only the state and `Assignee` can be set with field flags (`--state`, `--assignee`, `--field Status=...`); anything else is refused before the write. Use `--tag <label>` for labels.
 - State values: `open`, `closed`, and the aliases `done`/`resolved`/`completed` (closed) and `in progress`/`develop`/`reopened` (open).

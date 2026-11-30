@@ -107,25 +107,25 @@ const BLOCK_END: &str = "<!-- track:end -->";
 /// Project instructions, in AGENTS.md. Static on purpose: it names the
 /// command that prints the facts, so it never goes stale.
 const PROJECT_INSTRUCTIONS: &str = "\
-## Issue tracker
+## Issues (track)
 
 This project's issues are managed with the `track` CLI.
 
 - Before reading or changing issues, run `track prime`. It prints this project's state names, required fields, valid values and users. Use those; do not guess them.
 - Add `-o agent` for compact output, or `-o json` to parse.
 - A failed command prints `Code:` and often `Hint:`; follow the hint.
-- `track guide` lists reference topics, such as this backend's query syntax.";
+- `track guide` lists reference topics, such as this service's query syntax.";
 
 /// User-wide instructions: the same, for any project that uses track.
 const USER_INSTRUCTIONS: &str = "\
-## Issue tracker (track)
+## Issues (track)
 
 In a project with a `.track.toml`, issues are managed with the `track` CLI.
 
 - Before reading or changing issues there, run `track prime`. It prints the project's state names, required fields, valid values and users. Use those; do not guess them.
 - Add `-o agent` for compact output, or `-o json` to parse.
 - A failed command prints `Code:` and often `Hint:`; follow the hint.
-- `track guide` lists reference topics, such as the backend's query syntax.";
+- `track guide` lists reference topics, such as each service's query syntax.";
 
 // ============================================================================
 // Where each tool reads things
@@ -406,7 +406,7 @@ impl Roots {
                     files.push(file(
                         under(project, name),
                         &format!(
-                            "Issue-tracker instructions for this project are in AGENTS.md:\n\n{import}"
+                            "Instructions for this project's issues are in AGENTS.md:\n\n{import}"
                         ),
                         false,
                     ));

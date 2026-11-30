@@ -616,7 +616,7 @@ mod tests {
     #[test]
     fn unsupported_include_warning_accepts_unsupported_error() {
         let err =
-            TrackerError::Unsupported("Issue history is not supported by this backend".to_string());
+            TrackerError::Unsupported("Issue history is not supported by this service".to_string());
         let warning = unsupported_include_warning("history", &err).unwrap();
         assert_eq!(warning.include, "history");
         assert!(

@@ -1,13 +1,13 @@
 ---
 name: track
-description: Use the `track` CLI to read and change issues in YouTrack, Jira, GitHub, GitLab or Linear. Covers the command grammar, output modes, error codes and the traps; backend details load on demand.
+description: Use the `track` CLI to read and change issues in YouTrack, Jira, GitHub, GitLab or Linear. Covers the command grammar, output modes, error codes and the traps; per-service details load on demand.
 user-invokable: true
 disable-model-invocation: false
 ---
 
 # track
 
-`track` is one CLI for five issue trackers. The project's `.track.toml` picks the backend; `-b <backend>` overrides it per command.
+`track` is one CLI for five project management and issue tracking tools: YouTrack, Jira, GitHub, GitLab and Linear. The commands have the same names on every service, but what each can do differs. The project's `.track.toml` picks the service (its `backend` key); `-b <backend>` overrides it per command.
 
 ## First: get the project's facts
 
@@ -15,7 +15,7 @@ disable-model-invocation: false
 track prime
 ```
 
-It prints, from the local cache, the real state names, the fields required on create, every enum value, assignable users, tags, `-T` templates, and example commands in this backend's query syntax. Use those names; do not guess them. If it says there is no cache, run `track cache refresh` once. A session hook may already have printed it.
+It prints, from the local cache, the real state names, the fields required on create, every enum value, assignable users, tags, `-T` templates, and example commands in this service's query syntax. Use those names; do not guess them. If it says there is no cache, run `track cache refresh` once. A session hook may already have printed it.
 
 ## Commands
 
@@ -32,7 +32,7 @@ It prints, from the local cache, the real state names, the fields required on cr
 | Projects, fields, tags | `track p ls` · `track -o json p f PROJ` · `track t ls` |
 | Long text | `--body-file FILE` (`-` reads stdin) on create, update and comment |
 
-Query syntax differs per backend and is passed through as written; `track prime` shows a working example. `track <command> -h` lists a command's own options.
+Query syntax differs per service and is passed through as written; `track prime` shows a working example. `track <command> -h` lists a command's own options.
 
 ## Output
 
@@ -48,7 +48,7 @@ Query syntax differs per backend and is passed through as written; `track prime`
 3. `i start` / `i done` fail and list the project's states when the default state does not exist there: pass `--state "<name>"`.
 4. A search returns 20 results unless told otherwise. A full page is not the whole result: read the last line (agent mode) or stderr hint, then use `--skip` or `--all`.
 5. `i comments` returns 10 by default; use `--all`.
-6. A write that the tracker only partly applied still exits 0, with `⚠ Warning:` on stderr. Read stderr after every write.
+6. A write that the service only partly applied still exits 0, with `⚠ Warning:` on stderr. Read stderr after every write.
 7. GitHub and GitLab use numeric ids (`42`), set labels with `--tag`, and can set only the state and assignee through field flags.
 8. `resolved` in JSON is a timestamp and can be null on finished issues; use the state field's `is_resolved`.
 9. Do not run `track config trust`, and do not pass `--token`: credentials are the user's to manage.
@@ -60,13 +60,13 @@ Read the one that matches the task. Each is a file in `references/` beside this 
 
 | Topic | Read when |
 |-------|-----------|
-| `youtrack`, `jira`, `github`, `gitlab`, `linear` | You need that backend's query syntax, id format, setup or limits |
-| `queries` | Translating a search between backends; `-T` templates and workflow packs |
+| `youtrack`, `jira`, `github`, `gitlab`, `linear` | You need that service's query syntax, id format, setup or limits |
+| `queries` | Translating a search between services; `-T` templates and workflow packs |
 | `issues` | Attachments, raw JSON payloads, batches, pagination, validation modes |
 | `json` | Parsing `-o json`: the shape of issues, history, inspect reports; `--select` |
 | `output` | The exact stdout/stderr contract, `-o agent`, every error code |
 | `apply` | Several ordered, dependent writes in one plan file |
-| `articles` | Knowledge base and wiki pages |
+| `articles` | Wiki pages: YouTrack Knowledge Base, Confluence, GitHub and GitLab wikis |
 | `admin` | Projects, tags, YouTrack fields and bundles, link types, all aliases |
 | `config` | Setup, environment variables, `track doctor`, config trust |
 | `cache` | What is cached, how lookups read through it, `track context` |

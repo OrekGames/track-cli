@@ -115,8 +115,8 @@ impl ConfigKey {
 
     fn description(self) -> &'static str {
         match self {
-            Self::Backend => "Default backend to use",
-            Self::Url => "Tracker instance URL",
+            Self::Backend => "Default service to use",
+            Self::Url => "Service URL",
             Self::Token => "API token",
             Self::Email => "Email for authentication (required for Jira)",
             Self::DefaultProject => "Default project shortName (e.g., \"PROJ\")",
@@ -512,7 +512,7 @@ pub fn handle_config_backend(backend: Backend, format: cli::OutputFormat) -> Res
         }
         cli::OutputFormat::Text => {
             use colored::Colorize;
-            println!("Default backend set to: {}", backend_name.cyan().bold());
+            println!("Default service set to: {}", backend_name.cyan().bold());
         }
     }
     Ok(())
@@ -699,7 +699,7 @@ pub fn handle_config_local(
                         println!(
                             "{} {}",
                             level_tag(level),
-                            "Default project and backend cleared.".green()
+                            "Default project and service cleared.".green()
                         );
                     }
                 }

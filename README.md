@@ -5,18 +5,18 @@
 [![Homebrew](https://img.shields.io/badge/homebrew-OrekGames%2Ftap-orange)](https://github.com/OrekGames/homebrew-tap)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A command-line interface for issue tracking systems, built with Rust. Supports **YouTrack**, **Jira**, **GitHub**, **GitLab**, and **Linear** with a unified command interface.
+A command-line interface for project management and issue tracking tools, built with Rust. `track` wraps the APIs of **YouTrack**, **Jira** (with Confluence), **GitHub**, **GitLab**, and **Linear** behind one set of commands, so you get, create, search, and update issues (and wiki pages, on every service except Linear) with the same command names whichever of these tools your team uses. What a command can do still depends on the service; see [Supported Services](https://orekgames.github.io/track-cli/backends/).
 
 ## Features
 
-- **Multi-Backend**: YouTrack, Jira, GitHub, GitLab, and Linear with the same commands
+- **Five services, one command set**: YouTrack, Jira (with Confluence), GitHub, GitLab, and Linear
 - **Issue Management**: Get, create, update, delete, search issues
 - **Batch Operations**: Update, delete, or complete multiple issues at once
 - **Transparent Pagination**: `--all` flag auto-paginates to fetch every result
 - **Custom Fields**: Set priority, state, assignee, and any field with validation
 - **Field Admin**: Create custom fields and bundles, attach to projects (YouTrack)
 - **Comments & Links**: Add comments and link issues together
-- **Knowledge Base**: Manage articles (YouTrack and Jira/Confluence)
+- **Wiki pages**: Manage wiki pages with `track wiki` (also `track article`): YouTrack Knowledge Base, Confluence (through your Jira connection), and GitHub and GitLab wikis
 - **AI-Optimized**: Context aggregation, query templates, workflow hints
 - **Output Formats**: Text (human-readable), pretty JSON, and compact JSON Lines (machine-readable)
 - **Flexible Config**: CLI flags, environment variables, or config file
@@ -109,9 +109,9 @@ track i s "is:open"
 
 `track init` validates the repository and writes a local `.track.toml`; the
 next command searches open issues using that saved GitHub configuration. See
-the [GitHub backend notes](https://orekgames.github.io/track-cli/backends/#github)
+the [GitHub notes](https://orekgames.github.io/track-cli/backends/#github)
 and [configuration reference](https://orekgames.github.io/track-cli/configuration/)
-for backend behavior and other configuration methods.
+for how GitHub behaves and other configuration methods.
 
 ```bash
 # Initialize with YouTrack (default)
@@ -163,9 +163,9 @@ track issue create -p PROJ -s "Fix bug" -d "Description"
 Configuration priority order (highest to lowest):
 
 1. **CLI flags**: `--url`, `--token`, `--backend`, etc.
-2. **Environment variables**: Backend-specific (see below)
+2. **Environment variables**: generic `TRACKER_*` ones, or per-service ones such as `JIRA_TOKEN` (see below)
 3. **Project config**: `.track.toml` in current directory
-4. **Global config**: `~/.config/track/config.toml`
+4. **Global config**: `~/.tracker-cli/.track.toml`
 
 ### Config File Format
 
@@ -208,13 +208,13 @@ url = "https://linear.app/your-workspace" # for `track open`
 # default_linear_project = "Track CLI" # optional issue Project association
 ```
 
-#### Multi-Backend Configuration
+#### Several Services in One File
 
-You can configure multiple backends in a single config file and switch between them:
+You can configure several services in one file and switch between them:
 
 ```toml
 # .track.toml
-# Set your default backend
+# Service used by default
 backend = "youtrack"
 
 # YouTrack configuration
@@ -228,19 +228,19 @@ url = "https://your-domain.atlassian.net"
 email = "you@example.com"
 token = "your-api-token"
 
-# Optional: override link type name mappings per backend
+# Optional: override link type name mappings per service
 # [jira.link_mappings]
 # depends = "Requires"
 ```
 
-With this setup, you can use the default backend (YouTrack) or switch to another backend:
+With this setup, you can use the default service (YouTrack) or switch to another one:
 
 ```bash
 track PROJ-123                  # Uses YouTrack (default)
 track -b jira PROJ-123          # Uses Jira
 track -b lin ORE-123            # Uses Linear
 
-# Or switch the default backend
+# Or change the default service
 track config backend jira       # Set Jira as default
 track config backend linear     # Set Linear as default
 ```
@@ -250,7 +250,7 @@ track config backend linear     # Set Linear as default
 Environment variables override config file settings:
 
 ```bash
-# Generic (any backend)
+# Generic (any service). TRACKER_* variables configure the connection to the selected service.
 export TRACKER_BACKEND=youtrack
 export TRACKER_URL=https://youtrack.example.com
 export TRACKER_TOKEN=YOUR_TOKEN
@@ -286,9 +286,12 @@ export SSL_CERT_FILE=/path/to/proxy-ca.pem
 export TRACKER_SYSTEM_CERTS=true
 ```
 
-## Backend Selection
+## Choosing a Service
 
-Default backend is YouTrack. You can specify which backend to use in three ways:
+`track` uses YouTrack unless you choose another service. Choose one in any of three ways: the
+`backend` key in a config file, the `TRACKER_BACKEND` environment variable, or the `-b` /
+`--backend` flag. The key and the variable take the full names only: `youtrack`, `jira`,
+`github`, `gitlab` or `linear`.
 
 ### 1. Config File (Recommended)
 
@@ -340,7 +343,7 @@ Error: Refusing to send your youtrack token to https://attacker.example.
 ```
 
 The check only applies when the repository file sets a token destination
-(`url`, `[backend].url`, `github.api_url`, `linear.api_url`) that differs from
+(`url`, a per-service `url` such as `[jira].url`, `github.api_url`, `linear.api_url`) that differs from
 your own configuration's and does not also supply the token. A repository
 `.track.toml` holding both URL and token (what `track init` writes), or only
 settings such as `default_project`, is unaffected. To allow a repository you
@@ -446,13 +449,13 @@ Field updates are checked before they are sent, on every `issue create`, `issue 
 
 | Mode | Flag | What is rejected |
 |------|------|------------------|
-| Default | (none) | Only what the backend would reject or silently drop (see below) |
-| Strict | `--validate` | What the default rejects, plus any field name not in the project schema and any value outside a listed value set. Names and values the backend itself takes (`State` for `Status`, `done` on GitHub) still pass. Failing to fetch the schema is an error |
+| Default | (none) | Only what the service would reject or silently drop (see below) |
+| Strict | `--validate` | What the default rejects, plus any field name not in the project schema and any value outside a listed value set. Names and values the service itself takes (`State` for `Status`, `done` on GitHub) still pass. Failing to fetch the schema is an error |
 | Off | `--no-validate` | Nothing; fields are sent as given |
 
-What the default mode can reject depends on how much a backend's schema says:
+What the default mode can reject depends on how much a service's schema says:
 
-| Backend | Unknown field name | Invalid value |
+| Service | Unknown field name | Invalid value |
 |---------|--------------------|---------------|
 | YouTrack | Error | Error, for every field with a value list |
 | GitHub, GitLab | Error. Only the state and `Assignee` are settable with field flags; use `--tag` for labels | Error for the state (anything that is not open/closed or an alias of them) |
@@ -465,12 +468,12 @@ Priority, Type`, or the list of valid values with the nearest one.
 The default check never costs an extra request. It uses the schema the command already needs
 (any `--field` needs it for typing) or a cached one. With only `--state`, `--priority` or
 `--assignee` and no cache, nothing is checked. `--dry-run` no longer needs `--validate`: it
-checks, reports, and writes nothing. A dry run always reads the schema, and asks the tracker for
+checks, reports, and writes nothing. A dry run always reads the schema, and asks the service for
 the issue it would update, so when either cannot be had it fails instead of reporting fields it
 did not check.
 
 `issue start` and `issue complete` check the state before they write. When the project's state
-field has no state with the backend's default name, the command fails without touching the
+field has no state with the service's default name, the command fails without touching the
 issue and lists the states the project does have (`Invalid value 'Develop' for field 'State'.
 Valid values: Open, In Progress, Done. Pass --state <NAME> to choose one.`). `issue complete`
 without `--state` uses the project's only resolved state when there is exactly one. An explicit
@@ -488,7 +491,7 @@ track issue comments PROJ-123 --limit 10
 
 Show an issue's change history — the time-ordered timeline of field transitions
 (status changes, assignee changes, etc.) with timestamps and authors. Supported
-on all backends.
+on all services.
 
 ```bash
 track issue history PROJ-123                       # Full timeline, newest first
@@ -498,8 +501,8 @@ track -o json i history PROJ-123                    # {"issue": id, "changes": [
 track -b gh i history 42                            # GitHub (numeric id)
 ```
 
-`from`/`to` coverage varies by backend: Jira, YouTrack, and Linear carry the
-prior value for every field; the event-based backends (GitHub, GitLab) populate
+`from`/`to` coverage varies by service: Jira, YouTrack, and Linear carry the
+prior value for every field; the event-based services (GitHub, GitLab) populate
 `from` only for `status` and report `from: null` for other fields. (Linear
 label-change history is not yet included.)
 
@@ -521,11 +524,11 @@ track -b lin issue unlink ORE-1 <link-id>    # Linear (relation ID or linear-par
 
 **Built-in link types**: `relates`, `depends`, `required`, `duplicates`, `duplicated-by`, `subtask`, `parent`
 
-Unrecognized type names are passed through to the backend as-is, so admin-defined link types (e.g., `clones`, `causes`) work without CLI changes.
+Unrecognized type names are passed through to the service as-is, so admin-defined link types (e.g., `clones`, `causes`) work without CLI changes.
 
 #### Custom Link Type Mappings
 
-Each backend maps canonical link type names (like `depends`) to its native name (e.g., `"Blocks"` on Jira, `"Depend"` on YouTrack). You can override these mappings in your config file:
+Each service maps canonical link type names (like `depends`) to its native name (e.g., `"Blocks"` on Jira, `"Depend"` on YouTrack). You can override these mappings in your config file:
 
 ```toml
 # Override Jira's default mapping for "depends" (default: "Blocks")
@@ -555,14 +558,14 @@ This is useful when your instance has custom or renamed link types.
 track project list
 track project get PROJ
 track project fields PROJ       # Custom fields
-track project create -n "Name" -s "KEY"  # YouTrack only (defaults leader to authenticated user; --leader is ignored for non-YouTrack backends)
+track project create -n "Name" -s "KEY"  # YouTrack only (defaults leader to authenticated user; --leader is ignored on other services)
 track project create -n "Name" -s "KEY" -l "username"  # Specify explicit leader (YouTrack only)
 ```
 
 ### Tags
 
 ```bash
-track tags list  # Lists tags/labels for the configured backend
+track tags list  # Lists tags/labels for the configured service
 ```
 
 **Note**: GitHub and GitLab use labels instead of tags. The CLI maps labels to the common `IssueTag` model.
@@ -596,9 +599,14 @@ track bundle add-value <bundle-id> -t enum -v "Urgent"
 track project attach-field PROJ -f <field-id> --bundle <bundle-id>
 ```
 
-### Articles (Knowledge Base)
+### Wiki Pages
 
-YouTrack uses its built-in Knowledge Base. Jira uses Confluence (automatically at same domain with `/wiki` path).
+`track wiki` (also `track article`) reads and writes wiki pages. Where they
+live depends on the service: YouTrack uses its built-in Knowledge Base, Jira
+uses Confluence (at the same domain with a `/wiki` path), GitHub uses the
+repository wiki, and GitLab uses the project wiki. Confluence pages cannot be
+moved, GitHub wiki pages have no comments, and GitLab wiki pages have neither
+comments nor moves. Linear is not supported.
 
 ```bash
 # YouTrack
@@ -606,15 +614,24 @@ track article get KB-A-1
 track article list --project PROJ
 track article search "query"
 track article create --project PROJ --summary "Title" --content "Body"
-track article update KB-A-1 --content-file ./doc.md
+track article update KB-A-1 --body-file ./doc.md
 
-# Jira/Confluence (use numeric space ID for --project)
+# Confluence through your Jira connection (numeric space ID for --project)
 track -b j article get 123456
 track -b j article list --project 65957 --limit 20
 track -b j article search "query"
 track -b j article create --project 65957 --summary "Title" --content "Body"
 track -b j article update 123456 --summary "New Title"
 track -b j article delete 123456
+
+# GitHub repository wiki (--project is the configured owner/repo; pages are
+# identified by their slug)
+track -b gh article list
+track -b gh article create --project owner/repo --summary "Title" --body-file ./doc.md
+
+# GitLab project wiki (--project is the configured GitLab project ID)
+track -b gl article list
+track -b gl article create --project 12345 --summary "Title" --body-file ./doc.md
 ```
 
 ### Config
@@ -622,43 +639,43 @@ track -b j article delete 123456
 ```bash
 track config test           # Test connection
 track config show           # Show current config
-track config backend jira   # Set default backend
+track config backend jira   # Set the default service
 track config project PROJ   # Set default project
 track config set <key> <value>  # Set any config value
 track config get <key>      # Get a config value
 track config keys           # List all available config keys
-track config clear          # Clear default project and backend
+track config clear          # Clear default project and service
 track config path           # Show config file path
 track config trust          # Allow this directory's .track.toml to receive your own token
 track config untrust        # Revoke config trust for this directory
 track config set system_certs true  # Also trust the OS certificate store (HTTPS proxies)
 ```
 
-### Doctor (Backend Capability Audit)
+### Doctor (Connection and Feature Checks)
 
 ```bash
-track doctor                       # Audit the configured backend
-track doctor --all-backends        # Audit every configured backend
-track -b gitlab doctor             # Audit a specific backend
+track doctor                       # Check the selected service
+track doctor --all-backends        # Check every configured service
+track -b gitlab doctor             # Check one specific service
 track doctor --project PROJ       # Use a specific project for scoped checks
 track doctor --write-check         # Also validate write payloads locally (no remote writes)
-track doctor --all-backends --strict -o json  # CI-friendly: non-zero exit if any check or backend failed
+track doctor --all-backends --strict -o json  # CI-friendly: non-zero exit if any check or service failed
 ```
 
 **`config test` vs `doctor`:** `config test` runs a single connectivity probe
 (`list_projects`) and tells you whether the URL and token work at all.
-`doctor` audits what the backend can *actually do*: it runs non-mutating checks
+`doctor` audits what the service can *actually do*: it runs non-mutating checks
 for config validity, auth/connectivity, project resolution, issue search/read,
-comments, links, field schema, field admin, and articles, and reports each as
+comments, links, field schema, field admin, and wiki pages (the `articles` check), and reports each as
 `ok`, `degraded` (e.g. valid token missing a scope), `failed`, or `skipped`
-(capability not supported by the backend). A token can pass `config test` but
+(capability not supported by the service). A token can pass `config test` but
 lack scopes for specific operations — or fail `config test` while search/read
-still work; `doctor` distinguishes those cases and never mutates remote
-trackers (`--write-check` only validates against the locally fetched field
-schema). A backend rolls up `failed` only when nothing practical works — bad
+still work; `doctor` distinguishes those cases and never changes anything
+on the service (`--write-check` only validates against the locally fetched field
+schema). A service rolls up `failed` only when nothing practical works — bad
 credentials, or a broken read path (e.g. every call 404s under a wrong
 project id). Exit code is 0 unless `--strict` is passed and a check or
-backend `failed` (degraded stays 0).
+service `failed` (degraded stays 0).
 
 ### Cache
 
@@ -670,12 +687,12 @@ track cache show                 # Show cached data
 track cache path                 # Show cache location
 ```
 
-The cache stores comprehensive tracker context for fast lookups:
+The cache stores what `track` knows about the selected service, for fast lookups:
 - Projects, custom fields (with enum values), and tags
 - Issue link types and workflow hints (state transitions)
 - Assignable users per project
-- Knowledge base articles
-- Query templates for both backends
+- Wiki pages
+- Query templates for the selected service
 - Issue counts per project and query template
 - Recently accessed issues (LRU, max 50)
 
@@ -683,20 +700,21 @@ The cache stores comprehensive tracker context for fast lookups:
 them from the cache when it holds an answer no older than 24 hours, and write back what they
 had to fetch. After one `track cache refresh`, a validated `issue create` is a single request,
 and so is `issue start`. A cached "no" is never final: before an unknown field or invalid value
-becomes an error, the schema is fetched once more from the tracker, and a cached project id the
-tracker turns down (the project was deleted and recreated) is looked up again before the write
+becomes an error, the schema is fetched once more from the service, and a cached project id the
+service turns down (the project was deleted and recreated) is looked up again before the write
 fails. Commands that exist to read (`project fields`, `project list`, `tags list`, `issue get`)
-always ask the tracker for what they show, and `project fields` and `tags list` refresh the cache
+always ask the service for what they show, and `project fields` and `tags list` refresh the cache
 with what they read.
 
 | Control | Effect |
 |---------|--------|
-| `--no-cache` or `TRACK_NO_CACHE=1` | Answer every lookup from the tracker (`0`, `false`, `off` or empty leave the cache on). Changes a command makes, such as a new tag or project, still reach the cache |
+| `--no-cache` or `TRACK_NO_CACHE=1` | Answer every lookup from the service (`0`, `false`, `off` or empty leave the cache on). Changes a command makes, such as a new tag or project, still reach the cache |
 | `TRACK_SCHEMA_TTL=7d` | How long a cached schema or project id is trusted (default `24h`) |
 | `TRACK_CACHE_DIR=<path>` | Use this directory as the cache, instead of the project or global one |
 
-**One directory per backend.** The cache lives in `.tracker-cache/<backend>/` (or
-`~/.tracker-cli/cache/<backend>/`), so switching backends in one directory no longer makes each
+**One directory per service.** The cache lives in `.tracker-cache/<backend>/` (or
+`~/.tracker-cli/cache/<backend>/`), where `<backend>` is the service's name as `track` spells it
+(`youtrack`, `jira`, `github`, `gitlab` or `linear`), so switching services in one directory no longer makes each
 refresh overwrite the other. A cache in the old single-directory layout is moved into place the
 first time it is used. Lookups, `track prime`, `track context` and `cache refresh --if-stale`
 only trust a cache written for the same instance (API endpoint, plus the repository or project
@@ -708,11 +726,11 @@ use the project's own state field name, and `high_priority`, `in_progress` and `
 from the values the project really has. A template with no fitting value is left out for that
 project, and `-T` says so instead of running a query that matches nothing.
 
-Cached built-in templates are backend-scoped: the cache records which backend wrote it, and
-`workflow list` / template resolution only expose templates whose backend matches the selected
-one. A repository workflow pack (`[workflow_pack]` in `.track.toml`) takes precedence over
+Cached built-in templates belong to one service: the cache records which service it was written
+for, and `workflow list` / template resolution only expose templates for the selected service. A
+cache written for another service is ignored, not mixed in. A repository workflow pack (`[workflow_pack]` in `.track.toml`) takes precedence over
 cache-built-ins on name collision (shadowing); pack queries are never written into the cache.
-Each backend keeps its own cache directory, so run `track cache refresh` once per backend.
+Each service keeps its own cache directory, so run `track cache refresh` once per service.
 
 ### Workflow Packs
 
@@ -758,12 +776,12 @@ track prime --hook=claude  # For session hooks (claude, codex, cursor, antigravi
 
 `track prime` prints what an agent needs before it touches this project: the real state names
 (with the resolved ones marked), the fields required on create, every enum value, assignable
-users, tags, the `-T` templates with counts, and a few commands in the backend's own query
+users, tags, the `-T` templates with counts, and a few commands in the service's own query
 syntax. It reads only the local cache and config, never the network, and stays within a few
 hundred tokens. Long lists are cut to a cap and say how many entries were left out and which
 command lists them. Run `track cache refresh` once to populate the cache; a cache older than a
 day, or one written for another instance (a changed URL, a committed `.tracker-cache/`), gets a
-warning line instead of being presented as this tracker's.
+warning line instead of being presented as this service's.
 
 `--hook` is for running it automatically at the start of an agent session: it prints nothing
 and exits 0 unless the current directory has its own `.track.toml` (or `--config` is given),
@@ -783,7 +801,7 @@ Single command to get all relevant data: projects, fields, users, query template
 
 The JSON also says how old that data is: `cache_updated_at`, `cache_age_seconds` and `stale`
 (true after 24 hours). `generated_at` is only when the command ran. `current_user` is the
-account the token belongs to, when the backend reports it.
+account the token belongs to, when the service reports it.
 
 ## Command Aliases
 
@@ -815,7 +833,7 @@ account the token belongs to, when the backend reports it.
 | `track bundle list` | `track bundle ls` |
 | `track bundle create` | `track bundle c` |
 
-## Query Syntax by Backend
+## Query Syntax by Service
 
 ### YouTrack
 
@@ -936,7 +954,7 @@ otherwise looks exactly like a complete result. `-o agent` puts the verdict on t
 stdout instead, `complete` or how to get the rest, for `issue search`, `article list` and
 `article search` alike.
 
-`issue start` / `issue complete` JSON reports what the tracker did, not only what was asked:
+`issue start` / `issue complete` JSON reports what the service did, not only what was asked:
 `state` is the requested state, `actual_state` the one the issue is in afterwards, `verified`
 whether they agree, and `warnings` why not. `id_readable` is the issue id.
 
@@ -964,7 +982,7 @@ The exit code says what kind of failure it was:
 
 | Exit | Meaning | Codes |
 |------|---------|-------|
-| 0 | Success (a write the tracker only partly applied still exits 0, with a warning on stderr) | |
+| 0 | Success (a write the service only partly applied still exits 0, with a warning on stderr) | |
 | 1 | Any other failure | `api`, `parse`, `io`, `pagination_stalled`, `error` |
 | 2 | The command line did not parse | (clap's own message) |
 | 3 | Not found | `issue_not_found`, `project_not_found`, `not_found`, `template_not_found`, `unknown_topic` |
@@ -985,8 +1003,8 @@ The exit code says what kind of failure it was:
 | `unknown_topic` | `track guide` has no such topic; the message lists the topics |
 | `select_no_match` | `--select` paths are not in this command's JSON (a read; after a write it is a warning) |
 | `not_configured`, `token_refused` | No usable config, or a repository config tried to redirect the token |
-| `invalid_input`, `unsupported`, `conflict`, `api` | The tracker refused the request |
-| `rate_limited`, `server`, `network` | Retryable: the tracker is limiting, failing or unreachable |
+| `invalid_input`, `unsupported`, `conflict`, `api` | The service refused the request |
+| `rate_limited`, `server`, `network` | Retryable: the service is limiting, failing or unreachable |
 | `parse`, `pagination_stalled`, `io` | An unexpected response or a local file problem |
 | `error` | Anything else |
 
@@ -1013,15 +1031,15 @@ Changed earlier in the 1.x line and worth knowing when coming from 1.19:
 - The cache lives in `.tracker-cache/<backend>/`; an old cache is moved there on first use (1.21).
 - A full page of search results prints its pagination hint to stderr in JSON mode too (1.22).
 
-## Backend-Specific Notes
+## Service-Specific Notes
 
 ### YouTrack
-- Full feature support including custom fields, field admin, and knowledge base
+- Full feature support including custom fields, field admin, and wiki pages (Knowledge Base)
 - Uses Bearer token authentication
 - Rich query language for issue search
 
 ### Jira
-- **Knowledge Base**: Uses Confluence API (automatically at same domain with `/wiki` path)
+- **Wiki pages**: Uses the Confluence API (automatically at same domain with `/wiki` path)
 - **Authentication**: Basic Auth with email and API token
 - **Rich Text**: Uses Atlassian Document Format (ADF) for descriptions. ADF rich-text *custom* fields (e.g. "Repro Steps", "Expected Results") are surfaced as rendered plain text, the same way descriptions and comments are.
 - **Project Creation**: Requires admin permissions (use web interface)
@@ -1054,7 +1072,7 @@ Changed earlier in the 1.x line and worth knowing when coming from 1.19:
 - **Projects**: Linear projects are issue associations, set with `--field "Project=Track CLI"` or `linear.default_linear_project`
 - **Labels**: Map to tags; unknown labels on create/update are rejected
 - **Subtasks and Links**: Parent-child uses `parentId`; relation links support `related`, `blocks`, `duplicate`, and `similar`
-- **Knowledge Base**: Article commands are not supported
+- **Wiki pages**: Not supported (`track wiki` / `track article` fail)
 
 ## Architecture
 
@@ -1077,7 +1095,7 @@ crates/
 - **github-backend**: GitHub REST API with token auth
 - **gitlab-backend**: GitLab REST API v4 with Private-Token auth
 - **linear-backend**: Linear GraphQL API with personal API key auth
-- **tracker-mock**: Mock backend for testing and evaluation
+- **tracker-mock**: Mock service for testing and evaluation
 - **agent-harness**: AI agent testing and evaluation tool
 - **track**: CLI with clap, figment config, text/JSON output
 
@@ -1108,17 +1126,17 @@ cargo test --package track --test linear_integration_tests -- --ignored
 cargo run -- PROJ-123
 ```
 
-## Adding a Backend
+## Adding a Service
 
-1. Create `crates/<backend>-backend/`
+1. Create `crates/<service>-backend/`
 2. Implement `IssueTracker` trait from `tracker-core`
 3. Add model conversions to/from common `tracker-core` types
-4. Register in `crates/track/src/main.rs` backend selection
+4. Register it where `crates/track/src/main.rs` builds the client for `-b`
 5. Add config support in `crates/track/src/config.rs`
 6. Add unit tests with `wiremock` for HTTP mocking
 7. Update documentation
 
-See existing backend crates (`jira-backend/`, `github-backend/`, `gitlab-backend/`) for reference implementations.
+See the existing service crates (`jira-backend/`, `github-backend/`, `gitlab-backend/`) for reference implementations.
 
 ## For AI Agents
 

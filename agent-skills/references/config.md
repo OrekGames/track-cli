@@ -1,6 +1,6 @@
 # Configuration, doctor and setup
 
-Read when a command fails for configuration reasons, or to set up or audit a backend.
+Read when a command fails for configuration reasons, or to set up or audit a service.
 
 ## Configuration
 
@@ -99,9 +99,9 @@ else `~/Library/Application Support/orek-ai/` (macOS), `~/.config/orek-ai/` (Lin
 
 ### Environment Variables (alternative)
 
-| Backend | Variables |
+| Service | Variables |
 |---------|-----------|
-| Any backend | `TRACKER_BACKEND`, `TRACKER_URL`, `TRACKER_TOKEN`, `TRACKER_CONFIG` (alt config path), `TRACKER_<KEY>` (any config key, e.g. `TRACKER_DEFAULT_PROJECT`) |
+| Any service | `TRACKER_BACKEND`, `TRACKER_URL`, `TRACKER_TOKEN`, `TRACKER_CONFIG` (alt config path), `TRACKER_<KEY>` (any config key, e.g. `TRACKER_DEFAULT_PROJECT`) |
 | YouTrack | `YOUTRACK_URL`, `YOUTRACK_TOKEN` |
 | Jira | `JIRA_URL`, `JIRA_EMAIL`, `JIRA_TOKEN` |
 | GitHub | `GITHUB_TOKEN`, `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_API_URL` |
@@ -110,7 +110,7 @@ else `~/Library/Application Support/orek-ai/` (macOS), `~/.config/orek-ai/` (Lin
 
 **Priority** (highest wins): CLI flags → env vars → local `.track.toml` → global `~/.tracker-cli/.track.toml`. Note `TRACKER_URL`/`TRACKER_TOKEN` bind to the global `--url`/`--token` flags, so they get CLI-flag-level priority.
 
-**Repository configs cannot redirect your token.** If the current directory's `.track.toml` sets a backend URL (or `github.api_url` / `linear.api_url`) but not its token, commands fail with `Refusing to send your <backend> token to <host>` instead of sending the token from your global config, environment, or `--token` there. Do **not** run `track config trust` yourself to get past this: it lets that repository receive the user's credentials, so ask the user. To keep working with the user's own setup, pass `--config ~/.tracker-cli/.track.toml` (or set `TRACKER_CONFIG`), which ignores the repository file.
+**Repository configs cannot redirect your token.** If the current directory's `.track.toml` sets a service URL (or `github.api_url` / `linear.api_url`) but not its token, commands fail with `Refusing to send your <backend> token to <host>` instead of sending the token from your global config, environment, or `--token` there. Do **not** run `track config trust` yourself to get past this: it lets that repository receive the user's credentials, so ask the user. To keep working with the user's own setup, pass `--config ~/.tracker-cli/.track.toml` (or set `TRACKER_CONFIG`), which ignores the repository file.
 
 Every command also accepts `--config <PATH>` to point at an alternate TOML file:
 ```bash
@@ -123,7 +123,7 @@ track --config ./ops/.track.jira.toml i s "project = OPS"
 track config show              # Show current config
 track config test              # Test connection (needs API; everything else below is offline)
 track config keys              # List all config keys
-track config backend github    # Switch default backend
+track config backend github    # Switch default service
 track config set <key> <value> # Set a value (-g writes the global file)
 track config get <key>         # Get a value
 track config clear [-g]        # Delete a config file
@@ -140,12 +140,12 @@ track config untrust           # Revoke that trust
 ### Doctor (Capability Audit)
 
 ```bash
-track doctor -o json                 # Audit the effective backend
-track doctor --all-backends -o json  # Audit every backend configured in .track.toml/global/env
-track -b gitlab doctor -o json       # Audit a specific backend (global -b flag)
+track doctor -o json                 # Audit the effective service
+track doctor --all-backends -o json  # Audit every service configured in .track.toml/global/env
+track -b gitlab doctor -o json       # Audit a specific service (global -b flag)
 track doctor --project PROJ         # Use PROJ for project-scoped checks
-track doctor --write-check          # + local write-payload validation (never mutates remote trackers)
-track doctor --all-backends --strict # Exit non-zero if any check or backend failed (degraded still exits 0)
+track doctor --write-check          # + local write-payload validation (never changes anything on the service)
+track doctor --all-backends --strict # Exit non-zero if any check or service failed (degraded still exits 0)
 ```
 
-**`config test` vs `doctor`**: `config test` is a single connectivity probe (`list_projects`). `doctor` reports per-check capability statuses — `config_valid`, `auth_connectivity`, `project_resolution`, `issue_search`, `issue_read`, `comments_read`, `links_read`, `field_schema`, `field_admin`, `articles`, `write_validation` — each `ok`/`degraded`/`failed`/`skipped`. `degraded` usually means a scope-limited token (403); `skipped` means the backend doesn't support the capability. A backend with failing checks but working search/read is reported `degraded`, not `failed`; it rolls up `failed` when nothing practical works (bad credentials, or a broken read path — e.g. every call 404s under a wrong project id). JSON shape: `{summary: {backends_checked, ok, degraded, failed}, backends: [{backend, status, config, checks: [{name, status, message?, sample_count?}], recommendation?}]}`. Run `track doctor --all-backends -o json` at session start to learn which backends are trustworthy before drawing conclusions from individual command failures.
+**`config test` vs `doctor`**: `config test` is a single connectivity probe (`list_projects`). `doctor` reports per-check capability statuses — `config_valid`, `auth_connectivity`, `project_resolution`, `issue_search`, `issue_read`, `comments_read`, `links_read`, `field_schema`, `field_admin`, `articles`, `write_validation` — each `ok`/`degraded`/`failed`/`skipped`. `degraded` usually means a scope-limited token (403); `skipped` means the service doesn't support the capability. A service with failing checks but working search/read is reported `degraded`, not `failed`; it rolls up `failed` when nothing practical works (bad credentials, or a broken read path — e.g. every call 404s under a wrong project id). JSON shape: `{summary: {backends_checked, ok, degraded, failed}, backends: [{backend, status, config, checks: [{name, status, message?, sample_count?}], recommendation?}]}`. Run `track doctor --all-backends -o json` at session start to learn which services are trustworthy before drawing conclusions from individual command failures.

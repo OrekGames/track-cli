@@ -31,7 +31,7 @@ project_id = "12345"
 track init --url https://gitlab.com/api/v4 --token glpat-TOKEN --backend gitlab --project 12345
 ```
 
-| Backend | Variables |
+| Service | Variables |
 |---------|-----------|
 | GitLab | `GITLAB_TOKEN`, `GITLAB_URL`, `GITLAB_PROJECT_ID`, `GITLAB_NAMESPACE` |
 
@@ -68,6 +68,6 @@ track -b gl i u 42 --assignee ""            # clear
 
 - Use numeric issue IDs (`42`), never project-prefixed keys — `track -b gh i g PROJ-42` is a hard error. GitHub also accepts `owner/repo#42`; GitLab also accepts `#42`.
 - GitHub: no delete (close with `track -b gh i done 42` or `--state closed`), links only for subtask/parent (reference via `#42` in comments for other relationships)
-- Search/get/comment scope is implicit from config (`owner/repo` or `project_id`), but **`issue create` still requires `-p` or `default_project`** (which `track init` does not set for these backends)
+- Search/get/comment scope is implicit from config (`owner/repo` or `project_id`), but **`issue create` still requires `-p` or `default_project`** (which `track init` does not set for these services)
 - **GitLab limitations**: No project creation; query filters limited to `state`/`labels`/`search`; articles work via wiki (no article comments)
 - Only the state and `Assignee` can be set with field flags; anything else is refused before the write. Use `--tag <label>` for labels.

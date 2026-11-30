@@ -1,6 +1,6 @@
-# Query syntax across backends and `-T` templates
+# Query syntax across services and `-T` templates
 
-Read when translating a search between backends, or using `-T` templates and workflow packs.
+Read when translating a search between services, or using `-T` templates and workflow packs.
 
 ## Syntax Comparison
 
@@ -23,7 +23,7 @@ use the project's own state field name, and `high_priority`, `in_progress` and `
 from the values the project really has. A template with no fitting value is left out for that
 project, and `-T` says so instead of running a query that matches nothing.
 
-`-T` / `--template` matches a `[workflow_pack]` query in config first (case-insensitive), then cached built-ins. Pack queries are not written into `.tracker-cache/`. Built-ins still resolve from the **local cache** — run `track cache refresh` if no pack defines the name, or `-T` fails with "Template not found". Cached built-ins are backend-scoped: the cache records the backend that wrote it, and `workflow list` / `-T` resolution only use templates matching the selected backend; a cache refreshed for another backend is ignored, not leaked.
+`-T` / `--template` matches a `[workflow_pack]` query in config first (case-insensitive), then cached built-ins. Pack queries are not written into `.tracker-cache/`. Built-ins still resolve from the **local cache** — run `track cache refresh` if no pack defines the name, or `-T` fails with "Template not found". Cached built-ins belong to one service: the cache records which service it was refreshed for, and `workflow list` / `-T` resolution only use templates matching the selected service; a cache refreshed for another service is ignored, not mixed in.
 
 ```toml
 [workflow_pack]
@@ -49,7 +49,7 @@ track i s -T in_progress -p PROJ    # Currently in progress
 track i s -T bugs -p PROJ           # Bug type issues
 ```
 
-Availability and meaning vary by backend:
+Availability and meaning vary by service:
 
 | Template | YouTrack | Jira | GitHub | GitLab | Linear |
 |----------|----------|------|--------|--------|--------|
@@ -59,4 +59,4 @@ Availability and meaning vary by backend:
 | `in_progress` | ✓ | ✓ | — | — | ✓ |
 | GitHub extras | | | `enhancements`, `no_assignee` | | |
 
-**Pack validation & precedence**: one pack is selected whole — `--config` / `TRACKER_CONFIG`, else `./.track.toml`, else `~/.tracker-cli/.track.toml`; a project pack shadows the global one. Query names must be lowercase snake_case (`^[a-z][a-z0-9_]*$`), unique within the pack (case-insensitive), with non-empty name/description/query; semantic errors (empty name, duplicates, unknown keys) fail `-T` search and `workflow` commands with a nonzero exit instead of silently falling back to built-ins. `shadows_builtin` is a warning, not an error. Cache behavior: pack queries are never written into `.tracker-cache/`; cached built-ins are backend-scoped (see above).
+**Pack validation & precedence**: one pack is selected whole — `--config` / `TRACKER_CONFIG`, else `./.track.toml`, else `~/.tracker-cli/.track.toml`; a project pack shadows the global one. Query names must be lowercase snake_case (`^[a-z][a-z0-9_]*$`), unique within the pack (case-insensitive), with non-empty name/description/query; semantic errors (empty name, duplicates, unknown keys) fail `-T` search and `workflow` commands with a nonzero exit instead of silently falling back to built-ins. `shadows_builtin` is a warning, not an error. Cache behavior: pack queries are never written into `.tracker-cache/`; cached built-ins belong to one service (see above).

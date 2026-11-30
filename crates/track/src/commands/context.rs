@@ -18,7 +18,7 @@ use tracker_core::{Issue, IssueTracker, KnowledgeBase};
 pub struct AggregatedContext {
     /// Timestamp when this context was generated
     pub generated_at: String,
-    /// When the cached data below was last fetched from the tracker
+    /// When the cached data below was last fetched from the service
     pub cache_updated_at: Option<String>,
     /// Age of the cached data in seconds
     pub cache_age_seconds: Option<i64>,
@@ -267,7 +267,7 @@ pub fn handle_context(
             if let Some(meta) = &context.backend {
                 println!(
                     "  {}: {} ({})",
-                    "Backend".dimmed(),
+                    "Service".dimmed(),
                     meta.backend_type.cyan(),
                     meta.base_url.dimmed()
                 );

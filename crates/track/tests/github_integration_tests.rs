@@ -1764,7 +1764,7 @@ fn test_github_strict_validation_refuses_what_github_would_drop() {
         .assert()
         .code(5)
         .stderr(predicate::str::contains(
-            "Field 'Labels' cannot be set with --field on this backend",
+            "Field 'Labels' cannot be set with --field on this service",
         ));
 }
 

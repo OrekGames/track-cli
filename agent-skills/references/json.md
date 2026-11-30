@@ -9,7 +9,7 @@ Read before parsing `-o json` output or narrowing it with `--select`.
 **Issue** (`i g`, each element of `i s`):
 ```json
 {
-  "id": "10234",            // backend-internal — do not display
+  "id": "10234",            // the service's internal id — do not display
   "id_readable": "PROJ-123", // use THIS in subsequent commands
   "summary": "...", "description": "... or null",
   "project": {"id": "...", "name": "...", "short_name": "..."},
@@ -28,15 +28,15 @@ Read before parsing `-o json` output or narrowing it with `--select`.
 ```
 
 - `custom_fields` entries are **externally tagged** — the variant name (`State`, `SingleEnum`, ...) is the JSON key.
-- `custom_fields` is a **best-effort-lossless projection**: every backend surfaces a field as the most specific variant it can (`State`/`SingleEnum`/`SingleUser`/`Text`/`MultiEnum`), and anything it can't classify is preserved verbatim as `{"Unknown": {"name": "...", "value": <raw json>}}`. `value` is omitted only when the value is structurally unretrievable. This is additive — older consumers that read just `name` still work.
+- `custom_fields` is a **best-effort-lossless projection**: every service surfaces a field as the most specific variant it can (`State`/`SingleEnum`/`SingleUser`/`Text`/`MultiEnum`), and anything it can't classify is preserved verbatim as `{"Unknown": {"name": "...", "value": <raw json>}}`. `value` is omitted only when the value is structurally unretrievable. This is additive — older consumers that read just `name` still work.
 - **Jira** surfaces *all* populated fields (system fields like `fixVersions`/`reporter`/`environment` and every custom field), not a hardcoded subset; ADF rich-text custom fields render to plain text. **`Components`** is a `MultiEnum` named `Components` — filter by area server-side with JQL, e.g. `component = "Rendering"`.
 - `resolved` is the **resolution timestamp**, not a closed flag: it can be `null` even for Done issues (e.g. a Jira workflow that never sets Resolution). Test closedness via the State field's `is_resolved`.
 - **`--full`** wraps the issue in an envelope: `{"issue": {...}, "links": [{"id", "direction", "link_type", "issues": [...]}], "comments": [{"id", "text", "author", "created"}]}`. Attachments are NOT included — use `track i attachments`.
 - **`i s -o json`** returns a bare array; when the page is full, a hint with the next `--skip` goes to stderr.
-- **`i start` / `i done -o json`**: `issue start` / `issue complete` JSON reports what the tracker did, not only what was asked: `state` is the requested state, `actual_state` the one the issue is in afterwards, `verified` whether they agree, and `warnings` why not. `id_readable` is the issue id.
+- **`i start` / `i done -o json`**: `issue start` / `issue complete` JSON reports what the service did, not only what was asked: `state` is the requested state, `actual_state` the one the issue is in afterwards, `verified` whether they agree, and `warnings` why not. `id_readable` is the issue id.
 - **`i del -o json`** returns `{"success": true, "message": "..."}`.
 
-**History** (`i history`, all backends):
+**History** (`i history`, all services):
 ```json
 {
   "issue": "PROJ-123",
@@ -44,7 +44,7 @@ Read before parsing `-o json` output or narrowing it with `--select`.
     {
       "at": "2026-05-01T12:03:44Z",
       "author": {"login": "712020:...", "name": "Jane Doe"},  // null if unknown
-      "field": "status",        // canonical; "status" is normalized across backends
+      "field": "status",        // canonical; "status" is normalized across services
       "from": "In Progress",    // human-readable; null on first set
       "to": "Done"
     }
@@ -55,7 +55,7 @@ Read before parsing `-o json` output or narrowing it with `--select`.
 - Ordered **newest-first**. `author` reuses the comment-author shape (`{login, name}`).
 - Filter at the source: `--field status` (canonical name) and `--since 7d` (`s`/`m`/`h`/`d`/`w`).
 - For a batch view across issues, use `track i ix <ids> --include history` instead of looping `i history` per issue.
-- **`from` coverage varies by backend.** Jira/YouTrack/Linear carry the prior value for every field. GitHub/GitLab are event-based, so `from` is populated only for `status` (derived from the event sequence); other fields report `from: null` with the new value in `to`. Linear label-change history is not yet included.
+- **`from` coverage varies by service.** Jira/YouTrack/Linear carry the prior value for every field. GitHub/GitLab are event-based, so `from` is populated only for `status` (derived from the event sequence); other fields report `from: null` with the new value in `to`. Linear label-change history is not yet included.
 
 **Inspect** (`i ix`, multi-issue report):
 ```json
