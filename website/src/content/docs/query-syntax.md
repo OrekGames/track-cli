@@ -1,11 +1,17 @@
 ---
 title: Query Syntax
-description: Search query syntax for issues and articles on each backend.
+description: How to write issue search queries for YouTrack, Jira, GitHub, GitLab, and Linear with track.
 ---
 
-Each backend uses its native query language for `track issue search`. Article
-search and listing use backend-native filters where supported (see pagination
-below).
+`track issue search` takes the query style each service uses: YouTrack
+queries, Jira JQL, GitHub search qualifiers, and GitLab filter parameters.
+Linear has no text query language, so track reads a YouTrack-style query and
+turns it into Linear's filters. Wiki page search and listing
+(`track wiki search`, `track wiki list`; also `track article`) use each
+service's own filters where it has them (see pagination below); track has no
+wiki support for Linear.
+The examples below use `-b` (short for `--backend`) to choose the service; leave
+it off to use your default.
 
 ## YouTrack
 
@@ -31,7 +37,8 @@ track -b github i s "is:closed assignee:username"
 track -b github i s "is:issue is:open"
 ```
 
-GitHub uses GitHub's search query syntax (not traditional issue queries).
+GitHub queries use GitHub's issue search qualifiers, such as `is:open` and
+`label:bug`. track limits the search to the configured repository.
 
 ## GitLab
 
@@ -50,21 +57,25 @@ track -b linear i s "team: ORE state: {In Progress}"
 track -b linear i s "project: ORE label: Bug assignee: me"
 ```
 
-Linear exposes teams as `track` projects. The `Project` field on issues maps to
-Linear's native project association (`--field "Project=Track CLI"`).
+`track` treats each Linear team as a project. Linear's own projects are set
+through the `Project` field on issues (`--field "Project=Track CLI"`).
 
 ## Transparent pagination
 
-`issue search`, `issue comments`, `article list`, `article search`, and
-`article comments` support an `--all` flag that fetches every page
-automatically:
+`issue search`, `issue comments`, `article list`, and `article search` support
+an `--all` flag that fetches page after page of results for you:
 
 ```bash
 track i s "project: PROJ #Unresolved" --all      # All unresolved issues
 track -o json i s "project: PROJ" --all           # As JSON for scripting
-track article list -p PROJ --all                  # All articles in a project
+track article list -p PROJ --all                  # All wiki pages in a project
 ```
 
-The default safety cap is **1000 results**; override it with the
-`TRACK_MAX_RESULTS` environment variable. `--all` conflicts with `--limit` and
-`--skip`.
+For these four commands, `--all` stops at a safety cap of **1000 results** by
+default; raise it with the `TRACK_MAX_RESULTS` environment variable. track does
+not say when it stops at the cap, so raise the cap if you might have more
+results than that. `--all` conflicts with `--limit` and `--skip`.
+
+`article comments` also takes `--all`. There it shows every comment the service
+returns for one request, instead of only the first `--limit` comments; it does
+not fetch further pages.

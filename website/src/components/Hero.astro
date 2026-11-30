@@ -5,13 +5,14 @@ const repo = "https://github.com/OrekGames/track-cli";
 
 <section class="hero">
   <div class="container">
-    <h1>Unified project planning and <span class="accent">wiki workflows</span></h1>
+    <h1>One CLI for your <span class="accent">project management and issue tracking</span> tools</h1>
     <p class="tagline">
-      <code>track</code> is a unified interface for project management tools
-      and wikis — one command set for issues, documentation, and workflows.
-      Fetch every result, pipe JSON into audits, dry-run bulk plans, and
-      resume long operations across YouTrack, Jira, GitHub, GitLab, Linear,
-      and Confluence.
+      <code>track</code> wraps the APIs of YouTrack, Jira (with Confluence),
+      GitHub, GitLab, and Linear behind one command-line interface, with the
+      same command names for issues, projects, and wiki pages (Linear has no
+      wiki pages). Fetch large result sets with <code>--all</code>, pipe JSON into
+      audits, and dry-run bulk issue changes with <code>track apply</code>,
+      resuming an interrupted run with <code>--resume</code>.
     </p>
 
     <div class="cta-row">
@@ -30,7 +31,7 @@ const repo = "https://github.com/OrekGames/track-cli";
           <div class="install-option-top">
             <div>
               <h3 data-install-title="primary">Homebrew</h3>
-              <p data-install-note="primary">Package-manager install</p>
+              <p data-install-note="primary">macOS, Linux, or WSL (Linux needs glibc 2.39 or newer)</p>
             </div>
             <button
               class="install-copy"
@@ -46,7 +47,7 @@ const repo = "https://github.com/OrekGames/track-cli";
           <div class="install-option-top">
             <div>
               <h3 data-install-title="secondary">Native install</h3>
-              <p data-install-note="secondary">Verified release script</p>
+              <p data-install-note="secondary">Release script for macOS or Linux (Linux needs glibc 2.39 or newer)</p>
             </div>
             <button
               class="install-copy"
@@ -75,7 +76,7 @@ const repo = "https://github.com/OrekGames/track-cli";
       },
       secondary: {
         title: "Native install",
-        note: "Verified release script",
+        note: "Release script; checks the download's SHA-256",
         prompt: "$",
         command:
           "curl -fsSL https://raw.githubusercontent.com/OrekGames/track-cli/main/scripts/install.sh | bash",
@@ -86,14 +87,14 @@ const repo = "https://github.com/OrekGames/track-cli";
       platform: "Detected Linux",
       primary: {
         title: "Homebrew",
-        note: "Linuxbrew package-manager install",
+        note: "Homebrew on Linux; needs glibc 2.39 or newer",
         prompt: "$",
         command: "brew install OrekGames/tap/track",
         label: "Copy Homebrew install command",
       },
       secondary: {
         title: "Native install",
-        note: "Verified release script",
+        note: "Release script; needs glibc 2.39 or newer",
         prompt: "$",
         command:
           "curl -fsSL https://raw.githubusercontent.com/OrekGames/track-cli/main/scripts/install.sh | bash",
@@ -104,7 +105,7 @@ const repo = "https://github.com/OrekGames/track-cli";
       platform: "Detected Windows",
       primary: {
         title: "Homebrew (WSL)",
-        note: "For a Linux shell inside WSL",
+        note: "For a Linux shell inside WSL; needs glibc 2.39 or newer",
         prompt: "$",
         command: "brew install OrekGames/tap/track",
         label: "Copy WSL Homebrew install command",
@@ -122,14 +123,14 @@ const repo = "https://github.com/OrekGames/track-cli";
       platform: "Choose your install path",
       primary: {
         title: "Homebrew",
-        note: "macOS, Linux, or WSL",
+        note: "macOS, Linux, or WSL (Linux needs glibc 2.39 or newer)",
         prompt: "$",
         command: "brew install OrekGames/tap/track",
         label: "Copy Homebrew install command",
       },
       secondary: {
         title: "Native install",
-        note: "macOS or Linux release script",
+        note: "Release script for macOS or Linux (Linux needs glibc 2.39 or newer)",
         prompt: "$",
         command:
           "curl -fsSL https://raw.githubusercontent.com/OrekGames/track-cli/main/scripts/install.sh | bash",
@@ -142,8 +143,15 @@ const repo = "https://github.com/OrekGames/track-cli";
     const nav = window.navigator;
     const platform = `${nav.userAgentData?.platform ?? nav.platform ?? ""} ${nav.userAgent ?? ""}`;
 
+    // Phones, tablets and the BSDs have no release build: show the generic chooser.
+    if (nav.userAgentData?.mobile) return "other";
+    if (/android|iphone|ipad|ipod|windows phone|bsd|dragonfly/i.test(platform)) return "other";
+
     if (/windows|win32|win64/i.test(platform)) return "windows";
-    if (/macintosh|macintel|mac os x|darwin/i.test(platform)) return "mac";
+    if (/macintosh|macintel|mac os x|darwin/i.test(platform)) {
+      // iPadOS reports a desktop Mac; a Mac has no touch screen.
+      return (nav.maxTouchPoints ?? 0) > 1 ? "other" : "mac";
+    }
     if (/linux|x11/i.test(platform)) return "linux";
 
     return "other";
@@ -193,6 +201,8 @@ const repo = "https://github.com/OrekGames/track-cli";
 
   applyInstallCommands();
 
+  const resetTimers = new WeakMap();
+
   for (const button of document.querySelectorAll("[data-install-copy]")) {
     button.addEventListener("click", async () => {
       const command = button.dataset.command ?? "";
@@ -200,9 +210,12 @@ const repo = "https://github.com/OrekGames/track-cli";
 
       try {
         await copyCommand(command);
-        const original = button.textContent;
         button.textContent = "Copied";
-        setTimeout(() => (button.textContent = original), 1500);
+        clearTimeout(resetTimers.get(button));
+        resetTimers.set(
+          button,
+          setTimeout(() => (button.textContent = "Copy"), 1500),
+        );
       } catch {
         /* clipboard unavailable - no-op */
       }
