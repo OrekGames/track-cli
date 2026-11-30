@@ -1,7 +1,7 @@
 //! Implementation of tracker-core KnowledgeBase trait for ConfluenceClient
 
 use chrono::Utc;
-use tracker_core::pagination::{Page, fetch_window};
+use tracker_core::pagination::{Page, fetch_pages_to_end, fetch_window};
 use tracker_core::{
     Article, ArticleAttachment, ArticleRef, AttachmentUpload, Comment, CommentAuthor,
     CreateArticle, KnowledgeBase, ProjectRef, Result, TrackerError, UpdateArticle,
@@ -172,12 +172,24 @@ impl KnowledgeBase for ConfluenceClient {
     }
 
     fn get_article_comments(&self, article_id: &str) -> Result<Vec<Comment>> {
-        self.get_page_comments(article_id, 100).map(|r| {
-            r.results
-                .into_iter()
-                .map(confluence_comment_to_comment)
-                .collect()
-        })
+        // Footer comments come in cursor pages; follow `next` to the end.
+        let mut cursor: Option<String> = None;
+        let comments = fetch_pages_to_end(
+            &format!("comments on Confluence page '{article_id}'"),
+            || {
+                let page = self.get_page_comments(article_id, 100, cursor.as_deref())?;
+                cursor = page.links.as_ref().and_then(extract_next_cursor);
+                let last = page.results.is_empty() || cursor.is_none();
+                Ok(Page {
+                    items: page.results,
+                    last,
+                })
+            },
+        )?;
+        Ok(comments
+            .into_iter()
+            .map(confluence_comment_to_comment)
+            .collect())
     }
 
     fn add_article_comment(&self, article_id: &str, text: &str) -> Result<Comment> {
@@ -464,6 +476,50 @@ mod tests {
         assert_eq!(articles[0].id, "1");
         assert_eq!(articles[1].id, "2");
         assert_eq!(articles[2].id, "3");
+    }
+
+    #[tokio::test]
+    async fn get_article_comments_follows_cursor_pages_to_the_end() {
+        let mock_server = MockServer::start().await;
+        let comment = |id: &str| {
+            serde_json::json!({
+                "id": id,
+                "body": { "storage": { "representation": "storage", "value": format!("<p>Comment {id}</p>") } },
+                "createdAt": "2024-01-20T12:00:00.000Z"
+            })
+        };
+
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/42/footer-comments"))
+            .and(query_param("limit", "100"))
+            .and(query_param_is_missing("cursor"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [comment("1"), comment("2")],
+                "_links": {
+                    "next": "/wiki/api/v2/pages/42/footer-comments?limit=100&cursor=page%202"
+                }
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        // No next link: the last page.
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/42/footer-comments"))
+            .and(query_param("cursor", "page 2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [comment("3")]
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = ConfluenceClient::new(&mock_server.uri(), "test@example.com", "token");
+        let comments = client.get_article_comments("42").unwrap();
+
+        let ids: Vec<&str> = comments.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["1", "2", "3"]);
+        assert_eq!(comments[2].text, "Comment 3");
     }
 
     #[tokio::test]

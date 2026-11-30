@@ -433,7 +433,9 @@ pub trait KnowledgeBase: Send + Sync {
 
     // ========== Comment Operations ==========
 
-    /// Get comments on an article
+    /// Get every comment on an article, paging through the backend's API as
+    /// needed. `article comments --all` caps this list itself, so a backend
+    /// that stopped at its first page would cut it silently.
     fn get_article_comments(&self, article_id: &str) -> Result<Vec<Comment>>;
 
     /// Add a comment to an article

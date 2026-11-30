@@ -1316,6 +1316,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_get_article_comments_pages_past_the_default_42() {
+        let mock_server = MockServer::start().await;
+        let comments = |range: std::ops::Range<usize>| {
+            serde_json::Value::Array(
+                range
+                    .map(|i| {
+                        serde_json::json!({
+                            "id": format!("comment-{i}"),
+                            "text": format!("Comment {i}"),
+                            "created": 1640000000000i64
+                        })
+                    })
+                    .collect(),
+            )
+        };
+
+        // A full first page, then a short one that ends the walk.
+        Mock::given(method("GET"))
+            .and(path("/api/articles/KB-A-1/comments"))
+            .and(query_param("$top", "100"))
+            .and(query_param("$skip", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(comments(0..100)))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/articles/KB-A-1/comments"))
+            .and(query_param("$top", "100"))
+            .and(query_param("$skip", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(comments(100..130)))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = YouTrackClient::new(&mock_server.uri(), "test-token");
+        let fetched = client.get_article_comments("KB-A-1").unwrap();
+
+        assert_eq!(fetched.len(), 130);
+        assert_eq!(fetched[0].text, "Comment 0");
+        assert_eq!(fetched[129].text, "Comment 129");
+    }
+
+    #[tokio::test]
     async fn test_add_article_comment() {
         let mock_server = MockServer::start().await;
 

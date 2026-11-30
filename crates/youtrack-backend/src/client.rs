@@ -864,11 +864,32 @@ impl YouTrackClient {
         self.post_attachment_form(&url, upload)
     }
 
-    /// Get comments on an article
+    /// Get every comment on an article.
+    ///
+    /// Without `$top` YouTrack returns at most 42 entries, so this pages with
+    /// `$top`/`$skip` like [`Self::get_issue_activities`]: YouTrack honours
+    /// `$top`, so a short (or empty) page is the last.
     pub fn get_article_comments(&self, article_id: &str) -> Result<Vec<ArticleComment>> {
+        const PAGE: usize = 100;
+        let mut skip = 0;
+        fetch_pages_to_end(&format!("comments on article '{article_id}'"), || {
+            let page = self.get_article_comments_page(article_id, PAGE, skip)?;
+            skip += page.len();
+            let last = page.len() < PAGE;
+            Ok(Page { items: page, last })
+        })
+    }
+
+    /// Get one page of an article's comments.
+    fn get_article_comments_page(
+        &self,
+        article_id: &str,
+        top: usize,
+        skip: usize,
+    ) -> Result<Vec<ArticleComment>> {
         self.get_json(&format!(
-            "{}/api/articles/{}/comments?fields={}",
-            self.base_url, article_id, COMMENT_FIELDS
+            "{}/api/articles/{}/comments?fields={}&$top={}&$skip={}",
+            self.base_url, article_id, COMMENT_FIELDS, top, skip
         ))
     }
 
