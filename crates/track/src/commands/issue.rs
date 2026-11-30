@@ -4,8 +4,8 @@ use crate::config::{pack_query_named, require_valid_workflow_pack};
 use crate::errors::FieldValidationError;
 use crate::lookup::{IssueProject, Lookup, Schema};
 use crate::output::{
-    Displayable, Fetched, PageTotal, agent_issue_ack, is_agent, output_json, output_list,
-    output_page_hint, output_progress, output_result,
+    Displayable, Fetched, PageTotal, agent_issue_ack, is_agent, output_cap_notice, output_json,
+    output_list, output_page_hint, output_progress, output_result,
 };
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
@@ -1527,14 +1527,16 @@ fn handle_comments(
     all: bool,
     format: OutputFormat,
 ) -> Result<()> {
-    let comments = if all {
-        client
-            .get_all_comments(id, get_max_results())
-            .with_context(|| format!("Failed to get comments for issue '{}'", id))?
+    let (comments, fetched) = if all {
+        let res = fetch_capped(get_max_results(), |max| client.get_all_comments(id, max))
+            .with_context(|| format!("Failed to get comments for issue '{}'", id))?;
+        let fetched = Fetched::from_all(Some(&res));
+        (res.items, fetched)
     } else {
-        client
+        let comments = client
             .get_comments_page(id, limit, 0)
-            .with_context(|| format!("Failed to get comments for issue '{}'", id))?
+            .with_context(|| format!("Failed to get comments for issue '{}'", id))?;
+        (comments, Fetched::Page)
     };
 
     match format {
@@ -1577,6 +1579,7 @@ fn handle_comments(
             }
         }
     }
+    output_cap_notice(comments.len(), fetched);
     Ok(())
 }
 

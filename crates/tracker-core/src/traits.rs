@@ -238,6 +238,10 @@ pub trait IssueTracker: Send + Sync {
     /// comments. Backends whose native APIs are cursor-based, or whose
     /// `get_comments_page` emulates offsets client-side, should override this
     /// with a native one-pass walk.
+    ///
+    /// Returns fewer than `max_results` items only when the results run out:
+    /// [`crate::pagination::fetch_capped`] relies on this to tell a result cut
+    /// at the cap from a complete one, so overrides must keep it.
     fn get_all_comments(&self, issue_id: &str, max_results: usize) -> Result<Vec<Comment>> {
         crate::pagination::fetch_all_pages_keyed(
             |offset, limit| self.get_comments_page(issue_id, limit, offset),

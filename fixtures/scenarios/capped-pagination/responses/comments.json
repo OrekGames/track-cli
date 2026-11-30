@@ -1,0 +1,29 @@
+[
+  {
+    "id": "comment-1",
+    "text": "Looks good",
+    "author": {
+      "login": "john.doe",
+      "name": "John Doe"
+    },
+    "created": "2024-01-21T12:00:00Z"
+  },
+  {
+    "id": "comment-2",
+    "text": "Needs a test",
+    "author": {
+      "login": "john.doe",
+      "name": "John Doe"
+    },
+    "created": "2024-01-22T12:00:00Z"
+  },
+  {
+    "id": "comment-3",
+    "text": "Merged",
+    "author": {
+      "login": "john.doe",
+      "name": "John Doe"
+    },
+    "created": "2024-01-23T12:00:00Z"
+  }
+]

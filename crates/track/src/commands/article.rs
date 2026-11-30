@@ -1,6 +1,7 @@
 use crate::cli::{ArticleCommands, OutputFormat};
 use crate::output::{
-    Fetched, output_json, output_list, output_page_hint, output_progress, output_result,
+    Fetched, output_cap_notice, output_json, output_list, output_page_hint, output_progress,
+    output_result,
 };
 use anyhow::{Context, Result, anyhow};
 use colored::Colorize;
@@ -422,16 +423,21 @@ fn handle_comments(
     all: bool,
     format: OutputFormat,
 ) -> Result<()> {
-    let comments = client
-        .get_article_comments(id)
-        .with_context(|| format!("Failed to fetch comments for article '{}'", id))?;
+    let context = || format!("Failed to fetch comments for article '{}'", id);
 
-    let comments: Vec<_> = if all {
-        comments
+    // Backends return an article's comments in one call, so --all applies
+    // the cap to that list, like every other --all.
+    let (comments, fetched) = if all {
+        let res = fetch_capped(get_max_results(), |_| client.get_article_comments(id))
+            .with_context(context)?;
+        let fetched = Fetched::from_all(Some(&res));
+        (res.items, fetched)
     } else {
-        comments.into_iter().take(limit).collect()
+        let comments = client.get_article_comments(id).with_context(context)?;
+        (comments.into_iter().take(limit).collect(), Fetched::Page)
     };
 
     output_list(&comments, format)?;
+    output_cap_notice(comments.len(), fetched);
     Ok(())
 }

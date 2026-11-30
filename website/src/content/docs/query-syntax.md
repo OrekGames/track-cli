@@ -69,14 +69,18 @@ The default safety cap is **1000 results**; override it with the
 `TRACK_MAX_RESULTS` environment variable. `--all` conflicts with `--limit` and
 `--skip`.
 
-When `issue search`, `article list` or `article search` stops at the cap with
-more results left, it says so instead of presenting the list as complete: a
-hint on stderr in text, JSON and JSONL output, and the last line of `-o agent`
-output:
+When `--all` stops at the cap with more results left, it says so instead of
+presenting the list as complete: a hint on stderr in text, JSON and JSONL
+output, and the last line of `-o agent` output:
 
 ```
   ┄┄ 1000 results shown (--all stopped at the 1000-result cap)  ·  more exist: narrow the query or raise TRACK_MAX_RESULTS
 # 1000 shown, cut at TRACK_MAX_RESULTS=1000; more exist: narrow the query or raise TRACK_MAX_RESULTS
 ```
 
-A result of exactly the cap is still reported complete.
+(Comments have no query to narrow, so theirs say only to raise
+`TRACK_MAX_RESULTS`.) `issue inspect --all` caps the issue set and each issue's
+comments the same way: a capped issue set adds `capped_at` to the JSON report
+(plus the stderr hint) and a note to the text report, and an issue whose
+comments were cut gets a `comments` entry in its `warnings`. A result of
+exactly the cap is still reported complete.

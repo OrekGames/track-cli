@@ -109,6 +109,10 @@ JSON report is shaped for automation:
 `query_total`, the backend-reported number of matches, so limited pages are not
 mistaken for the full result set. Unsupported include capabilities appear as
 per-issue `warnings`; other include fetch failures become per-issue errors.
+`--all` and comments stop at the `TRACK_MAX_RESULTS` cap (1000 by default) and
+say so: a capped issue set adds `capped_at` to the report (with a stderr hint,
+and a note in text mode), and an issue whose comments were cut gets a
+`comments` warning.
 Pass `--strict` when a script should exit non-zero if any issue failed after
 the full report is emitted. Use `--jsonl` for streaming one compact JSON object
 per issue result.

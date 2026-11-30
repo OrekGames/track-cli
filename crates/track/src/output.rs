@@ -714,9 +714,24 @@ pub fn output_page_hint(
             agent_page_footer(shown, next_skip, total.as_ref(), fetched)
         );
     } else if let Fetched::Capped { cap } = fetched {
-        eprintln!("{}", capped_hint(shown, cap));
+        eprintln!("{}", capped_hint(shown, cap, true));
     } else if let Some(next_skip) = next_skip {
         eprintln!("{}", page_hint(shown, skip, next_skip, total.as_ref()));
+    }
+}
+
+/// Say so when an `--all` stopped at the cap, for lists that have no page
+/// hint of their own and no query to narrow (comments): the last line of
+/// stdout in `-o agent`, a stderr hint in every other format. Nothing is
+/// printed otherwise.
+pub fn output_cap_notice(shown: usize, fetched: Fetched) {
+    let Fetched::Capped { cap } = fetched else {
+        return;
+    };
+    if is_agent() {
+        println!("{}", agent_capped_footer(shown, cap, false));
+    } else {
+        eprintln!("{}", capped_hint(shown, cap, false));
     }
 }
 
@@ -742,13 +757,32 @@ fn page_hint(shown: usize, skip: usize, next_skip: usize, total: Option<&PageTot
     )
 }
 
-/// The stderr hint for an `--all` that stopped at the cap.
-fn capped_hint(shown: usize, cap: usize) -> String {
+/// How to get past the cap: a list fetched by a query can also be narrowed.
+fn capped_remedy(query: bool) -> &'static str {
+    if query {
+        "narrow the query or raise"
+    } else {
+        "raise"
+    }
+}
+
+/// The stderr hint for an `--all` that stopped at the cap; `query` says
+/// whether the list came from a query.
+pub(crate) fn capped_hint(shown: usize, cap: usize, query: bool) -> String {
     format!(
-        "  {} {shown} results shown{}  ·  more exist: narrow the query or raise {}",
+        "  {} {shown} results shown{}  ·  more exist: {} {}",
         "┄┄".dimmed(),
         format!(" (--all stopped at the {cap}-result cap)").dimmed(),
+        capped_remedy(query),
         "TRACK_MAX_RESULTS".cyan()
+    )
+}
+
+/// The last line of an agent-mode list that `--all` cut at the cap.
+fn agent_capped_footer(shown: usize, cap: usize, query: bool) -> String {
+    format!(
+        "# {shown} shown, cut at TRACK_MAX_RESULTS={cap}; more exist: {} TRACK_MAX_RESULTS",
+        capped_remedy(query)
     )
 }
 
@@ -761,9 +795,7 @@ fn agent_page_footer(
     fetched: Fetched,
 ) -> String {
     if let Fetched::Capped { cap } = fetched {
-        return format!(
-            "# {shown} shown, cut at TRACK_MAX_RESULTS={cap}; more exist: narrow the query or raise TRACK_MAX_RESULTS"
-        );
+        return agent_capped_footer(shown, cap, true);
     }
     let Some(next_skip) = next_skip else {
         return format!("# {shown} shown, complete");
@@ -1463,9 +1495,19 @@ mod tests {
     #[test]
     fn capped_hint_names_the_cap_and_how_to_raise_it() {
         assert_eq!(
-            plain(&capped_hint(1000, 1000)),
+            plain(&capped_hint(1000, 1000, true)),
             "  ┄┄ 1000 results shown (--all stopped at the 1000-result cap)  ·  \
              more exist: narrow the query or raise TRACK_MAX_RESULTS"
+        );
+        // Comments have no query to narrow.
+        assert_eq!(
+            plain(&capped_hint(5, 5, false)),
+            "  ┄┄ 5 results shown (--all stopped at the 5-result cap)  ·  \
+             more exist: raise TRACK_MAX_RESULTS"
+        );
+        assert_eq!(
+            agent_capped_footer(5, 5, false),
+            "# 5 shown, cut at TRACK_MAX_RESULTS=5; more exist: raise TRACK_MAX_RESULTS"
         );
     }
 

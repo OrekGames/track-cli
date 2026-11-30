@@ -491,6 +491,10 @@ Each entry in `issues` is the issue object plus `comments`/`links`/`subtasks`/`h
 arrays for the requested includes; an unsupported include capability becomes a
 structured entry in that issue's `warnings` array. Other include fetch failures
 are per-issue errors.
+`--all` and `--include comments` honour the `TRACK_MAX_RESULTS` cap and say when
+it cut them short: a capped issue set adds `capped_at` (the cap) to the report,
+a stderr hint in JSON/JSONL and a note in the text report; an issue whose
+comments were cut gets a `comments` entry in its `warnings`.
 `subtasks` is a links-derived view: the subset of issue links whose type is a
 subtask/parent relationship (including types mapped to the canonical `subtask`
 or `parent` keywords via `[backend.link_mappings]`). Positional IDs and
@@ -699,7 +703,7 @@ By default, search and list commands return up to 20 results. Use `--limit` / `-
 TRACK_MAX_RESULTS=5000 track i s "project: PROJ" --all
 ```
 
-When `issue search`, `article list` or `article search` stops at the cap with more results left, it says so: a hint on stderr (text, JSON and JSONL), and in `-o agent` a last line that names the cap instead of saying `complete`:
+When `--all` (on `issue search`, `issue comments`, `article list`, `article search` or `article comments`) stops at the cap with more results left, it says so: a hint on stderr (text, JSON and JSONL), and in `-o agent` a last line that names the cap instead of saying `complete`. Comments have no query to narrow, so theirs say only to raise `TRACK_MAX_RESULTS`. For `issue inspect`, see Batch Inspect.
 
 ```
   ┄┄ 1000 results shown (--all stopped at the 1000-result cap)  ·  more exist: narrow the query or raise TRACK_MAX_RESULTS
