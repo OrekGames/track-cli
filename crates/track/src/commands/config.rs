@@ -172,8 +172,9 @@ impl ConfigKey {
             Self::Backend => {
                 let backend = Backend::from_str(value, true).map_err(|_| {
                     anyhow::anyhow!(
-                        "Invalid backend '{}'. Valid: youtrack (yt), jira (j), github (gh), gitlab (gl), linear (lin)",
-                        value
+                        "Invalid backend '{}'. Valid: {}",
+                        value,
+                        Backend::spellings()
                     )
                 })?;
                 cfg.backend = Some(backend);

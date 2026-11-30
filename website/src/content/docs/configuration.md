@@ -293,6 +293,12 @@ The default backend is YouTrack. Choose a backend three ways:
 backend = "youtrack"  # or "jira", "github", "gitlab", "linear"
 ```
 
+The config key, `TRACKER_BACKEND` and `-b/--backend` all accept the same
+spellings: the full name or its short alias — `youtrack` (`yt`), `jira` (`j`),
+`github` (`gh`), `gitlab` (`gl`), `linear` (`lin`). Names are case-sensitive.
+Commands that write the config (`track config backend`, `track config set
+backend`) always store the full name.
+
 ```bash
 track config backend jira
 ```
@@ -300,7 +306,7 @@ track config backend jira
 ### Environment variable
 
 ```bash
-export TRACKER_BACKEND=jira
+export TRACKER_BACKEND=jira   # or the alias: TRACKER_BACKEND=j
 track PROJ-123              # Uses Jira
 ```
 
