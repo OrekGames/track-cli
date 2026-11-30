@@ -699,6 +699,13 @@ By default, search and list commands return up to 20 results. Use `--limit` / `-
 TRACK_MAX_RESULTS=5000 track i s "project: PROJ" --all
 ```
 
+When `issue search`, `article list` or `article search` stops at the cap with more results left, it says so: a hint on stderr (text, JSON and JSONL), and in `-o agent` a last line that names the cap instead of saying `complete`:
+
+```
+  ┄┄ 1000 results shown (--all stopped at the 1000-result cap)  ·  more exist: narrow the query or raise TRACK_MAX_RESULTS
+# 1000 shown, cut at TRACK_MAX_RESULTS=1000; more exist: narrow the query or raise TRACK_MAX_RESULTS
+```
+
 ### Pagination hints
 
 When a search fills its page limit, text output prints a hint to stderr with the total count (if known) and the next `--skip` value:

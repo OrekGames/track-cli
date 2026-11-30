@@ -94,7 +94,7 @@ A batch reports every issue's result, then exits `1` if any of them failed.
 | `--skip N` | Skip the first N results — only on `issue search`, `article list`, `article search` (NOT comments commands) |
 | `--all` | Fetch all pages automatically (conflicts with `--limit` / `--skip`) |
 
-**Safety limit**: `--all` caps at **1000** results. Override with `TRACK_MAX_RESULTS` env var.
+**Safety limit**: `--all` caps at **1000** results. Override with `TRACK_MAX_RESULTS` env var. When `issue search` / `article list` / `article search` stops at the cap with more left, it says so (stderr hint; in `-o agent` the last line reads `# 1000 shown, cut at TRACK_MAX_RESULTS=1000; more exist: ...` instead of `complete`).
 
 **Pagination hints**: When a search fills its limit, a one-line hint with the next `--skip` value (and a total when one is known) goes to stderr, in JSON and JSONL mode too: a full page of JSON otherwise looks exactly like a complete result. `-o agent` puts the same verdict on the last line of stdout.
 

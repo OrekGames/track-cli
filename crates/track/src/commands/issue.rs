@@ -4,8 +4,8 @@ use crate::config::{pack_query_named, require_valid_workflow_pack};
 use crate::errors::FieldValidationError;
 use crate::lookup::{IssueProject, Lookup, Schema};
 use crate::output::{
-    Displayable, PageTotal, agent_issue_ack, is_agent, output_json, output_list, output_page_hint,
-    output_progress, output_result,
+    Displayable, Fetched, PageTotal, agent_issue_ack, is_agent, output_json, output_list,
+    output_page_hint, output_progress, output_result,
 };
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
@@ -17,7 +17,8 @@ use tracker_core::validation::{
 };
 use tracker_core::{
     CreateIssue, CustomFieldUpdate, Issue, IssueLink, IssueTracker, ProjectCustomField,
-    TrackerError, UpdateIssue, canonical_field_name, get_max_results, unicode_eq_ignore_case,
+    TrackerError, UpdateIssue, canonical_field_name, fetch_capped, get_max_results,
+    unicode_eq_ignore_case,
 };
 
 /// How field updates are checked before they are sent. Every mode starts
@@ -1243,19 +1244,21 @@ fn handle_search(
         explicit_config,
     )?;
 
-    let (issues, inline_total) = if args.all {
+    let (issues, inline_total, fetched) = if args.all {
         // Auto-paginate; backends with cursor-based search override
         // search_all_issues with a native cursor walk.
-        let res = client
-            .search_all_issues(&actual_query, get_max_results())
-            .context("Failed to search issues (pagination)")?;
-        output_progress(&format!("Fetched {} issues", res.len()), format);
-        (res, None)
+        let res = fetch_capped(get_max_results(), |max| {
+            client.search_all_issues(&actual_query, max)
+        })
+        .context("Failed to search issues (pagination)")?;
+        output_progress(&format!("Fetched {} issues", res.items.len()), format);
+        let fetched = Fetched::from_all(Some(&res));
+        (res.items, None, fetched)
     } else {
         let result = client
             .search_issues(&actual_query, args.limit, args.skip)
             .context("Failed to search issues")?;
-        (result.items, result.total)
+        (result.items, result.total, Fetched::Page)
     };
 
     // Record first result for quick access tracking (if any)
@@ -1277,7 +1280,7 @@ fn handle_search(
     // dispatch. `-o agent` prints one line per issue; descriptions are a
     // `track <ID>` away.
     output_list(&issues, format)?;
-    output_page_hint(issues.len(), args.limit, args.skip, total, args.all);
+    output_page_hint(issues.len(), args.limit, args.skip, total, fetched);
 
     Ok(())
 }

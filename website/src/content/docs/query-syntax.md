@@ -68,3 +68,15 @@ track article list -p PROJ --all                  # All articles in a project
 The default safety cap is **1000 results**; override it with the
 `TRACK_MAX_RESULTS` environment variable. `--all` conflicts with `--limit` and
 `--skip`.
+
+When `issue search`, `article list` or `article search` stops at the cap with
+more results left, it says so instead of presenting the list as complete: a
+hint on stderr in text, JSON and JSONL output, and the last line of `-o agent`
+output:
+
+```
+  ┄┄ 1000 results shown (--all stopped at the 1000-result cap)  ·  more exist: narrow the query or raise TRACK_MAX_RESULTS
+# 1000 shown, cut at TRACK_MAX_RESULTS=1000; more exist: narrow the query or raise TRACK_MAX_RESULTS
+```
+
+A result of exactly the cap is still reported complete.

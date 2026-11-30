@@ -662,28 +662,59 @@ pub enum PageTotal {
     Cached { count: u64, age: String },
 }
 
-/// Where the next page starts, or `None` when this page is the whole
-/// result: `--all` was given, or the page is short of its limit.
-fn next_page_skip(shown: usize, limit: usize, skip: usize, fetched_all: bool) -> Option<usize> {
-    (!fetched_all && shown > 0 && shown >= limit).then_some(skip + shown)
+/// How much of the result a list holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fetched {
+    /// One `--limit`/`--skip` page.
+    Page,
+    /// `--all`, which ran out of results: the list is the whole result.
+    All,
+    /// `--all`, which stopped at the `TRACK_MAX_RESULTS` cap with results
+    /// left over.
+    Capped { cap: usize },
+}
+
+impl Fetched {
+    /// What an `--all` fetch, or a single page when `all` is false, holds.
+    pub fn from_all<T>(all: Option<&tracker_core::Capped<T>>) -> Self {
+        match all {
+            None => Self::Page,
+            Some(result) if result.capped => Self::Capped {
+                cap: result.items.len(),
+            },
+            Some(_) => Self::All,
+        }
+    }
+}
+
+/// Where the next page starts, or `None` when there is no next page to ask
+/// for: `--all` was given, or the page is short of its limit.
+fn next_page_skip(shown: usize, limit: usize, skip: usize, fetched: Fetched) -> Option<usize> {
+    (fetched == Fetched::Page && shown > 0 && shown >= limit).then_some(skip + shown)
 }
 
 /// Say whether a list is the whole result and, when it may not be, how to
 /// get the rest.
 ///
 /// `-o agent` puts the verdict on the last line of stdout, complete or not.
-/// Every other format gets a hint on stderr, and only for a full page: JSON
-/// too, since a full page of JSON looks exactly like a complete result.
+/// Every other format gets a hint on stderr, and only for a full page or an
+/// `--all` cut short by the cap: JSON too, since either looks exactly like a
+/// complete result.
 pub fn output_page_hint(
     shown: usize,
     limit: usize,
     skip: usize,
     total: Option<PageTotal>,
-    fetched_all: bool,
+    fetched: Fetched,
 ) {
-    let next_skip = next_page_skip(shown, limit, skip, fetched_all);
+    let next_skip = next_page_skip(shown, limit, skip, fetched);
     if is_agent() {
-        println!("{}", agent_page_footer(shown, next_skip, total.as_ref()));
+        println!(
+            "{}",
+            agent_page_footer(shown, next_skip, total.as_ref(), fetched)
+        );
+    } else if let Fetched::Capped { cap } = fetched {
+        eprintln!("{}", capped_hint(shown, cap));
     } else if let Some(next_skip) = next_skip {
         eprintln!("{}", page_hint(shown, skip, next_skip, total.as_ref()));
     }
@@ -711,9 +742,29 @@ fn page_hint(shown: usize, skip: usize, next_skip: usize, total: Option<&PageTot
     )
 }
 
+/// The stderr hint for an `--all` that stopped at the cap.
+fn capped_hint(shown: usize, cap: usize) -> String {
+    format!(
+        "  {} {shown} results shown{}  ·  more exist: narrow the query or raise {}",
+        "┄┄".dimmed(),
+        format!(" (--all stopped at the {cap}-result cap)").dimmed(),
+        "TRACK_MAX_RESULTS".cyan()
+    )
+}
+
 /// The last line of an agent-mode list: whether it is the whole result and,
 /// if not, how to get the rest.
-fn agent_page_footer(shown: usize, next_skip: Option<usize>, total: Option<&PageTotal>) -> String {
+fn agent_page_footer(
+    shown: usize,
+    next_skip: Option<usize>,
+    total: Option<&PageTotal>,
+    fetched: Fetched,
+) -> String {
+    if let Fetched::Capped { cap } = fetched {
+        return format!(
+            "# {shown} shown, cut at TRACK_MAX_RESULTS={cap}; more exist: narrow the query or raise TRACK_MAX_RESULTS"
+        );
+    }
     let Some(next_skip) = next_skip else {
         return format!("# {shown} shown, complete");
     };
@@ -1382,11 +1433,40 @@ mod tests {
 
     #[test]
     fn only_a_full_page_that_was_not_fetched_whole_has_a_next_page() {
-        assert_eq!(next_page_skip(7, 20, 0, false), None);
-        assert_eq!(next_page_skip(0, 0, 0, false), None);
-        assert_eq!(next_page_skip(20, 20, 0, false), Some(20));
-        assert_eq!(next_page_skip(20, 20, 40, false), Some(60));
-        assert_eq!(next_page_skip(500, 20, 0, true), None);
+        assert_eq!(next_page_skip(7, 20, 0, Fetched::Page), None);
+        assert_eq!(next_page_skip(0, 0, 0, Fetched::Page), None);
+        assert_eq!(next_page_skip(20, 20, 0, Fetched::Page), Some(20));
+        assert_eq!(next_page_skip(20, 20, 40, Fetched::Page), Some(60));
+        assert_eq!(next_page_skip(500, 20, 0, Fetched::All), None);
+        // A capped --all is continued by raising the cap, not with --skip
+        // (which conflicts with --all).
+        assert_eq!(
+            next_page_skip(1000, 20, 0, Fetched::Capped { cap: 1000 }),
+            None
+        );
+    }
+
+    #[test]
+    fn fetched_says_whether_all_ran_out_or_hit_the_cap() {
+        let capped = |items: Vec<i32>, capped| tracker_core::Capped { items, capped };
+        assert_eq!(Fetched::from_all::<i32>(None), Fetched::Page);
+        assert_eq!(
+            Fetched::from_all(Some(&capped(vec![1, 2], false))),
+            Fetched::All
+        );
+        assert_eq!(
+            Fetched::from_all(Some(&capped(vec![1, 2], true))),
+            Fetched::Capped { cap: 2 }
+        );
+    }
+
+    #[test]
+    fn capped_hint_names_the_cap_and_how_to_raise_it() {
+        assert_eq!(
+            plain(&capped_hint(1000, 1000)),
+            "  ┄┄ 1000 results shown (--all stopped at the 1000-result cap)  ·  \
+             more exist: narrow the query or raise TRACK_MAX_RESULTS"
+        );
     }
 
     #[test]
@@ -1867,18 +1947,27 @@ mod tests {
 
     #[test]
     fn agent_footer_says_complete_or_how_to_continue() {
-        let footer = |shown, limit, skip, total: Option<PageTotal>, all| {
+        let footer = |shown, limit, skip, total: Option<PageTotal>, fetched| {
             agent_page_footer(
                 shown,
-                next_page_skip(shown, limit, skip, all),
+                next_page_skip(shown, limit, skip, fetched),
                 total.as_ref(),
+                fetched,
             )
         };
-        assert_eq!(footer(7, 20, 0, None, false), "# 7 shown, complete");
-        assert_eq!(footer(0, 20, 0, None, false), "# 0 shown, complete");
-        assert_eq!(footer(500, 20, 0, None, true), "# 500 shown, complete");
+        assert_eq!(footer(7, 20, 0, None, Fetched::Page), "# 7 shown, complete");
+        assert_eq!(footer(0, 20, 0, None, Fetched::Page), "# 0 shown, complete");
         assert_eq!(
-            footer(20, 20, 40, Some(PageTotal::Live(57)), false),
+            footer(500, 20, 0, None, Fetched::All),
+            "# 500 shown, complete"
+        );
+        assert_eq!(
+            footer(1000, 20, 0, None, Fetched::Capped { cap: 1000 }),
+            "# 1000 shown, cut at TRACK_MAX_RESULTS=1000; more exist: \
+             narrow the query or raise TRACK_MAX_RESULTS"
+        );
+        assert_eq!(
+            footer(20, 20, 40, Some(PageTotal::Live(57)), Fetched::Page),
             "# 20 shown of 57; more may exist: --skip 60, or --all for everything"
         );
         assert_eq!(
@@ -1890,7 +1979,7 @@ mod tests {
                     count: 847,
                     age: "2h ago".to_string()
                 }),
-                false
+                Fetched::Page
             ),
             "# 20 shown of ~847 (counted 2h ago); more may exist: --skip 20, or --all for everything"
         );
