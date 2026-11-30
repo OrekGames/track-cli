@@ -214,7 +214,8 @@ pub trait IssueTracker: Send + Sync {
     /// Add a comment to an issue
     fn add_comment(&self, issue_id: &str, text: &str) -> Result<Comment>;
 
-    /// Get comments for an issue
+    /// Get an issue's comments: on the built-in backends, only the first page
+    /// (up to 100). For the whole thread use [`Self::get_all_comments`].
     fn get_comments(&self, issue_id: &str) -> Result<Vec<Comment>>;
 
     /// Get a page of comments for an issue using offset pagination.

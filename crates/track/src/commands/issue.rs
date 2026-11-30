@@ -4,8 +4,8 @@ use crate::config::{pack_query_named, require_valid_workflow_pack};
 use crate::errors::FieldValidationError;
 use crate::lookup::{IssueProject, Lookup, Schema};
 use crate::output::{
-    Displayable, Fetched, PageTotal, agent_issue_ack, is_agent, output_cap_notice, output_json,
-    output_list, output_page_hint, output_progress, output_result,
+    Displayable, Fetched, PageTotal, agent_issue_ack, capped_hint, is_agent, output_cap_notice,
+    output_json, output_list, output_page_hint, output_progress, output_result,
 };
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
@@ -16,7 +16,7 @@ use tracker_core::validation::{
     is_state_field_name, resolve_field, validate_fields_with,
 };
 use tracker_core::{
-    CreateIssue, CustomFieldUpdate, Issue, IssueLink, IssueTracker, ProjectCustomField,
+    Capped, CreateIssue, CustomFieldUpdate, Issue, IssueLink, IssueTracker, ProjectCustomField,
     TrackerError, UpdateIssue, canonical_field_name, fetch_capped, get_max_results,
     unicode_eq_ignore_case,
 };
@@ -421,18 +421,27 @@ pub(crate) fn handle_get(
         .get_issue_links(id)
         .with_context(|| format!("Failed to fetch links for '{}'", id))?;
 
-    let comments = client
-        .get_comments(id)
+    // The whole thread, up to the cap: `get_comments` is only a first page
+    // on most backends, and the views below show the newest comments.
+    let Capped {
+        items: comments,
+        capped,
+    } = fetch_capped(get_max_results(), |max| client.get_all_comments(id, max))
         .with_context(|| format!("Failed to fetch comments for '{}'", id))?;
+    let capped_at = capped.then_some(comments.len());
 
     match format {
         OutputFormat::Json => {
             // Build a comprehensive JSON structure
-            let full_issue = serde_json::json!({
+            let mut full_issue = serde_json::json!({
                 "issue": issue,
                 "links": links,
                 "comments": comments
             });
+            if let Some(cap) = capped_at {
+                full_issue["comments_capped_at"] = cap.into();
+                eprintln!("{}", capped_hint(cap, cap, false));
+            }
             output_json(&full_issue)?;
         }
         OutputFormat::Text if is_agent() => {
@@ -457,7 +466,15 @@ pub(crate) fn handle_get(
                 // Whole comments, newest last. Past a point the rest is
                 // named, not dropped.
                 let shown = comments.len().min(AGENT_FULL_COMMENTS);
-                if shown < comments.len() {
+                if let Some(cap) = capped_at {
+                    // The fetch stopped at the cap, so its tail is not the
+                    // newest comments.
+                    println!(
+                        "comments ({shown} of the first {cap}; more exist past \
+                         TRACK_MAX_RESULTS={cap}, so these are not the newest: \
+                         raise TRACK_MAX_RESULTS):"
+                    );
+                } else if shown < comments.len() {
                     println!(
                         "comments (last {shown} of {}; all: track i comments {id} --all):",
                         comments.len()
@@ -499,11 +516,21 @@ pub(crate) fn handle_get(
             // Print comments
             if !comments.is_empty() {
                 let recent_comments: Vec<_> = comments.iter().rev().take(5).collect();
-                println!(
-                    "\n  {} ({} total):",
-                    "Recent Comments".dimmed(),
-                    comments.len()
-                );
+                match capped_at {
+                    Some(cap) => {
+                        println!(
+                            "\n  {} ({} of the first {cap}; more exist past the cap):",
+                            "Comments".dimmed(),
+                            recent_comments.len()
+                        );
+                        eprintln!("{}", capped_hint(cap, cap, false));
+                    }
+                    None => println!(
+                        "\n  {} ({} total):",
+                        "Recent Comments".dimmed(),
+                        comments.len()
+                    ),
+                }
                 for comment in recent_comments.iter().rev() {
                     let author = comment
                         .author

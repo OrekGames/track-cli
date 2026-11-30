@@ -495,6 +495,9 @@ are per-issue errors.
 it cut them short: a capped issue set adds `capped_at` (the cap) to the report,
 a stderr hint in JSON/JSONL and a note in the text report; an issue whose
 comments were cut gets a `comments` entry in its `warnings`.
+`issue get --full` reads the whole comment thread under the same cap; when the
+cap cut it, the JSON envelope adds `comments_capped_at` and the agent view's
+comment header says the ones shown are not the newest.
 `subtasks` is a links-derived view: the subset of issue links whose type is a
 subtask/parent relationship (including types mapped to the canonical `subtask`
 or `parent` keywords via `[backend.link_mappings]`). Positional IDs and

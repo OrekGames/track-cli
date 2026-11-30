@@ -2475,3 +2475,130 @@ fn test_youtrack_link_custom_type_passthrough() {
     assert_eq!(json["success"], true);
     assert_eq!(json["linkType"], "clones");
 }
+
+/// Start a mock server that answers each request with the body of the first
+/// route whose pattern the request target contains, and 404 otherwise. More
+/// specific patterns go first. Each request target is captured.
+fn start_routing_mock_server(
+    routes: Vec<(&'static str, String)>,
+    max_requests: usize,
+) -> (
+    thread::JoinHandle<()>,
+    u16,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind to port");
+    let port = listener.local_addr().unwrap().port();
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_for_thread = std::sync::Arc::clone(&captured);
+
+    let handle = thread::spawn(move || {
+        use std::io::{Read, Write};
+
+        let timeout = Duration::from_secs(3);
+        for stream in listener.incoming().flatten().take(max_requests) {
+            let mut stream = stream;
+            let _ = stream.set_read_timeout(Some(timeout));
+            let mut buffer = [0; 8192];
+            let size = stream.read(&mut buffer).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buffer[..size]);
+            let target = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_string();
+            captured_for_thread.lock().unwrap().push(target.clone());
+
+            let response = match routes.iter().find(|(pattern, _)| target.contains(pattern)) {
+                Some((_, body)) => format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                ),
+                None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string(),
+            };
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let mut discard = [0; 1024];
+            while let Ok(n) = stream.read(&mut discard) {
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+    });
+
+    (handle, port, captured)
+}
+
+#[test]
+fn test_get_full_reads_comments_past_the_first_page() {
+    let dir = temp_dir();
+    // 130 comments: a full first page of 100, then 30. The newest are on the
+    // second page, which `issue get --full` used to never request.
+    let comments = |range: std::ops::RangeInclusive<usize>| {
+        Value::Array(
+            range
+                .map(|n| {
+                    serde_json::json!({
+                        "id": format!("c{n}"),
+                        "text": format!("comment {n}"),
+                        "author": {"login": "john.doe", "name": "John Doe"},
+                        "created": 1640000000000i64
+                    })
+                })
+                .collect(),
+        )
+        .to_string()
+    };
+    let issue = serde_json::json!({
+        "id": "2-1", "idReadable": "PROJ-1", "summary": "Busy issue",
+        "project": {"id": "0-1", "shortName": "PROJ"},
+        "customFields": [], "tags": [],
+        "created": 1640000000000i64, "updated": 1640000000000i64
+    })
+    .to_string();
+
+    // Only comment requests carry `$skip`.
+    let (_server, port, captured) = start_routing_mock_server(
+        vec![
+            ("$skip=100", comments(101..=130)),
+            ("$skip=0", comments(1..=100)),
+            ("/links?", "[]".to_string()),
+            ("/api/issues/PROJ-1?", issue),
+        ],
+        8,
+    );
+    thread::sleep(Duration::from_millis(50));
+
+    let output = track_in(&dir)
+        .args(["-o", "agent", "issue", "get", "PROJ-1", "--full"])
+        .env("TRACKER_TOKEN", "test-token")
+        .env("TRACKER_URL", format!("http://127.0.0.1:{port}"))
+        .timeout(Duration::from_secs(5))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+
+    // The last 20 are the newest: comments 111 to 130.
+    assert!(
+        stdout.contains("comments (last 20 of 130; all: track i comments PROJ-1 --all):"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("john.doe: comment 130"), "{stdout}");
+    assert!(stdout.contains("john.doe: comment 111\n"), "{stdout}");
+    assert!(!stdout.contains("john.doe: comment 110\n"), "{stdout}");
+    let comment_requests = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|target| target.contains("/comments?"))
+        .count();
+    assert_eq!(comment_requests, 2);
+}

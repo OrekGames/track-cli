@@ -82,5 +82,8 @@ output, and the last line of `-o agent` output:
 `TRACK_MAX_RESULTS`.) `issue inspect --all` caps the issue set and each issue's
 comments the same way: a capped issue set adds `capped_at` to the JSON report
 (plus the stderr hint) and a note to the text report, and an issue whose
-comments were cut gets a `comments` entry in its `warnings`. A result of
+comments were cut gets a `comments` entry in its `warnings`. `issue get --full`
+reads the whole comment thread under the same cap; when the cap cut it, the
+JSON envelope adds `comments_capped_at` (with the stderr hint) and the text and
+agent views stop calling the comments they show the newest. A result of
 exactly the cap is still reported complete.

@@ -285,3 +285,92 @@ fn inspect_all_cut_at_the_cap_says_so_for_issues_and_comments() {
         );
     }
 }
+
+// =============================================================================
+// issue get --full: the newest comments, or a header saying they may not be
+// =============================================================================
+
+/// The `issue-get-full` scenario with 25 comments on DEMO-1.
+fn full_scenario(dir: &Path) -> std::path::PathBuf {
+    let scenario = copy_scenario(dir, "issue-get-full");
+    let comments: Vec<serde_json::Value> = (1..=25)
+        .map(|n| {
+            serde_json::json!({
+                "id": format!("c{n}"),
+                "text": format!("comment {n}"),
+                "author": {"login": "john.doe", "name": "John Doe"},
+                "created": "2024-01-12T10:00:00Z"
+            })
+        })
+        .collect();
+    for entry in std::fs::read_dir(scenario.join("responses")).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().contains("comments"))
+        {
+            std::fs::write(&path, serde_json::to_string(&comments).unwrap()).unwrap();
+        }
+    }
+    scenario
+}
+
+const FULL: [&str; 4] = ["issue", "get", "DEMO-1", "--full"];
+
+#[test]
+fn get_full_below_or_at_the_cap_shows_the_newest_comments() {
+    let dir = temp_dir();
+    let scenario = full_scenario(&dir);
+
+    for cap in [26, 25] {
+        let (stdout, stderr) = run(&scenario, &dir, "agent", &FULL, cap);
+        assert!(
+            stdout.contains("comments (last 20 of 25; all: track i comments DEMO-1 --all):"),
+            "cap {cap}: {stdout}"
+        );
+        assert!(stdout.contains("john.doe: comment 25"), "cap {cap}");
+        assert!(!stderr.contains("results shown"), "cap {cap}: {stderr}");
+
+        let (stdout, stderr) = run(&scenario, &dir, "json", &FULL, cap);
+        let full: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(full["comments"].as_array().unwrap().len(), 25);
+        assert!(full.get("comments_capped_at").is_none(), "cap {cap}");
+        assert!(!stderr.contains("results shown"), "cap {cap}: {stderr}");
+
+        let (stdout, stderr) = run(&scenario, &dir, "text", &FULL, cap);
+        assert!(stdout.contains("(25 total):"), "cap {cap}: {stdout}");
+        assert!(!stderr.contains("results shown"), "cap {cap}: {stderr}");
+    }
+}
+
+#[test]
+fn get_full_cut_at_the_cap_does_not_call_its_comments_the_newest() {
+    let dir = temp_dir();
+    let scenario = full_scenario(&dir);
+    let hint = "--all stopped at the 24-result cap)  ·  more exist: raise TRACK_MAX_RESULTS";
+
+    let (stdout, stderr) = run(&scenario, &dir, "agent", &FULL, 24);
+    assert!(
+        stdout.contains(
+            "comments (20 of the first 24; more exist past TRACK_MAX_RESULTS=24, \
+             so these are not the newest: raise TRACK_MAX_RESULTS):"
+        ),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("comment 25"), "{stdout}");
+    assert!(!stderr.contains("results shown"), "{stderr}");
+
+    let (stdout, stderr) = run(&scenario, &dir, "json", &FULL, 24);
+    let full: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(full["comments"].as_array().unwrap().len(), 24);
+    assert_eq!(full["comments_capped_at"], 24);
+    assert!(stderr.contains(hint), "{stderr}");
+
+    let (stdout, stderr) = run(&scenario, &dir, "text", &FULL, 24);
+    assert!(
+        stdout.contains("(5 of the first 24; more exist past the cap):"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("total):"), "{stdout}");
+    assert!(stderr.contains(hint), "{stderr}");
+}
