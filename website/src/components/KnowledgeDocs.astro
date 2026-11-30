@@ -2,15 +2,15 @@
 const docFlows = [
   {
     title: "Markdown in, native wiki out",
-    body: "Jira/Confluence pages can be authored as Markdown files and converted to Confluence storage format on publish.",
+    body: "Write wiki pages as Markdown files. For Confluence, track converts the Markdown to Confluence storage format when you publish.",
   },
   {
     title: "Docs stay attached to work",
-    body: "Update the issue, publish the runbook, add a page comment, and attach evidence from the same unified interface.",
+    body: "Update the issue, publish the runbook, comment on the page where the service supports it, and attach evidence from the same unified interface.",
   },
   {
     title: "Wiki inventory is scriptable",
-    body: "List or search every article with `--all`, emit JSON, and use it for stale-doc reports, migration plans, or release audits.",
+    body: "List or search wiki pages with --all instead of paging by hand, emit JSON, and use it for page inventories, migration plans, or release audits.",
   },
 ];
 ---
@@ -21,10 +21,14 @@ const docFlows = [
       <p class="section-label">Documentation workflows</p>
       <h2>Write Markdown. Publish real wiki pages.</h2>
       <p>
-        For Jira teams, <code>track</code> makes Confluence feel like a
-        developer-friendly documentation target. Draft Markdown in the repo,
-        review it like any other file, then publish it through standard
-        article commands without hand-building wiki storage markup.
+        <code>track wiki</code> works with the wiki pages your project
+        management or issue tracking tool already hosts: the YouTrack
+        Knowledge Base, Confluence (through your Jira connection), and GitHub
+        and GitLab wikis. Draft Markdown in your code repository, review it
+        like any other file, then publish it with the same command names on
+        each of these services. In this Confluence example, <code>track</code> converts the
+        Markdown for you, so you never hand-build Confluence storage markup.
+        Linear has no wiki support in <code>track</code>.
       </p>
 
       <div class="doc-flow-list" aria-label="Documentation workflow advantages">
@@ -44,20 +48,29 @@ const docFlows = [
         <span class="dot red"></span>
         <span class="dot yellow"></span>
         <span class="dot green"></span>
-        <span class="title">zsh - wiki</span>
+        <span class="title">zsh — wiki</span>
       </div>
-      <pre><code><span class="c-muted"># Publish reviewed Markdown to Confluence</span>
+      <pre><code><span class="c-muted"># Publish reviewed Markdown to Confluence space 65957</span>
 <span class="c-prompt">$</span> <span class="c-cmd">track</span> <span class="c-flag">-b</span> j wiki create <span class="c-flag">-p</span> 65957 \
   <span class="c-flag">-s</span> <span class="c-str">"Rollback runbook"</span> <span class="c-flag">--body-file</span> ./runbook.md
-<span class="c-key">123456</span>  Rollback runbook  <span class="c-muted">published</span>
+<span class="c-key">123456</span> - Rollback runbook
+  <span class="c-muted">Project:</span> 65957
+  <span class="c-muted">Created:</span> 2026-11-30 10:12:44
+  <span class="c-muted">Updated:</span> 2026-11-30 10:12:44
 
-<span class="c-muted"># Update an existing page from the reviewed file</span>
-<span class="c-prompt">$</span> <span class="c-cmd">track</span> <span class="c-flag">-b</span> j wiki update 123456 \
-  <span class="c-flag">--body-file</span> ./runbook.md <span class="c-flag">--tag</span> release
+<span class="c-muted"># Update the page from the reviewed file</span>
+<span class="c-prompt">$</span> <span class="c-cmd">track</span> <span class="c-flag">-b</span> j wiki update 123456 <span class="c-flag">--body-file</span> ./runbook.md
+<span class="c-key">123456</span> - Rollback runbook
+  <span class="c-muted">Project:</span> 65957
+  <span class="c-muted">Created:</span> 2026-11-30 10:12:44
+  <span class="c-muted">Updated:</span> 2026-11-30 15:03:09
 
 <span class="c-muted"># Audit docs at the same scale as issues</span>
-<span class="c-prompt">$</span> <span class="c-cmd">track</span> <span class="c-flag">-o</span> json wiki search <span class="c-str">"rollback"</span> <span class="c-flag">--all</span>
-<span class="c-muted">[</span><span class="c-key">"123456"</span><span class="c-muted">,</span> <span class="c-key">"123987"</span><span class="c-muted">,</span> <span class="c-key">"124018"</span><span class="c-muted">]</span>
+<span class="c-prompt">$</span> <span class="c-cmd">track</span> <span class="c-flag">-b</span> j <span class="c-flag">-o</span> jsonl <span class="c-flag">--select</span> id,summary \
+  wiki search <span class="c-str">"rollback"</span> <span class="c-flag">--all</span>
+<span class="c-muted">&#123;</span><span class="c-key">"id"</span><span class="c-muted">:</span><span class="c-str">"123456"</span><span class="c-muted">,</span><span class="c-key">"summary"</span><span class="c-muted">:</span><span class="c-str">"Rollback runbook"</span><span class="c-muted">&#125;</span>
+<span class="c-muted">&#123;</span><span class="c-key">"id"</span><span class="c-muted">:</span><span class="c-str">"123987"</span><span class="c-muted">,</span><span class="c-key">"summary"</span><span class="c-muted">:</span><span class="c-str">"Rollback checklist"</span><span class="c-muted">&#125;</span>
+<span class="c-muted">&#123;</span><span class="c-key">"id"</span><span class="c-muted">:</span><span class="c-str">"124018"</span><span class="c-muted">,</span><span class="c-key">"summary"</span><span class="c-muted">:</span><span class="c-str">"Rollback policy"</span><span class="c-muted">&#125;</span>
 </code></pre>
     </div>
   </div>

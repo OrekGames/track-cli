@@ -1,24 +1,32 @@
 ---
+const base = import.meta.env.BASE_URL;
+
+// Bodies are trusted, hand-written HTML so commands can use <code>.
 const workflows = [
   {
     stat: "--all",
     title: "Backlog-scale reads",
-    body: "Fetch every matching issue or article page in one command, then pipe JSON into jq, CI checks, reports, or notebooks.",
+    body: "Page through matching issues or wiki pages in one command with <code>--all</code>, up to 1000 results by default (<code>TRACK_MAX_RESULTS</code> raises the limit), then pipe JSON into jq, CI checks, reports, or notebooks.",
   },
   {
     stat: "dry-run",
     title: "Reviewable bulk changes",
-    body: "Turn create, update, comment, link, and guarded delete operations into a plan file that can be validated before it touches your project management tool or wiki.",
+    body: "Turn issue create, update, comment, link, and guarded delete operations into a plan file, then dry-run it with <code>track apply</code> to check it before anything changes in the connected service. GitHub cannot delete issues, and it links issues only as sub-issues.",
   },
   {
     stat: "resume",
     title: "Long-running execution",
-    body: "Use an explicit state file to continue after a network failure, auth refresh, or partial run instead of replaying completed operations.",
+    body: "Run <code>track apply</code> with <code>--resume</code> and a state file path. If the run stops partway, after a network failure or an expired token, run the same plan again with the same state file and it skips the operations already done.",
   },
   {
     stat: "JSON",
-    title: "Automation contracts",
-    body: "Every workflow can emit machine-readable output with stable exit behavior, so humans, scripts, and AI automation can act on structured results instead of chat text.",
+    title: "Predictable output",
+    body: "Commands print JSON or JSON Lines with <code>-o json</code> or <code>-o jsonl</code>. In JSON mode an error is one JSON object on stderr with a code, a hint where one is known, and a retryable flag, and exit codes 1–7 say what kind of failure it was.",
+  },
+  {
+    stat: "agent",
+    title: "Ready for coding agents",
+    body: "<code>track agent install</code> sets up Claude Code, Codex, Cursor, Gemini CLI, and other coding agents with a skill for using track, plus a session-start hook and instructions where the agent supports them. <code>track prime</code> briefs the agent on the project's states, fields, and users, and <code>-o agent</code> keeps output compact.",
   },
 ];
 ---
@@ -27,12 +35,15 @@ const workflows = [
   <div class="container agent-workflows-inner">
     <div class="agent-workflows-copy">
       <p class="section-label">Why a CLI still matters</p>
-      <h2>MCP is an interface. <code>track</code> is an execution surface.</h2>
+      <h2>MCP is for interactive lookups. <code>track</code> is for repeatable work.</h2>
       <p>
-        MCP integrations are useful for interactive lookup and one-off edits.
-        <code>track</code> covers the work that needs a contract: repeatable
-        commands, shell pipelines, dry-runs, resumable state, and auditable JSON
-        that can move from an interactive session into a script, PR, or CI job.
+        MCP servers for project management and issue tracking tools are useful
+        for interactive lookup and one-off edits. <code>track</code> covers the
+        work that needs predictable results: repeatable commands, shell
+        pipelines, dry-run and resumable bulk issue changes, and auditable JSON
+        that can move from an interactive session into a script, a pull or
+        merge request, or a CI job. To set it up for a coding agent,
+        see <a href={`${base}ai-agents/`}>For AI Agents</a>.
       </p>
     </div>
 
@@ -43,7 +54,7 @@ const workflows = [
             <span class="workflow-stat">{workflow.stat}</span>
             <div>
               <h3>{workflow.title}</h3>
-              <p>{workflow.body}</p>
+              <p set:html={workflow.body} />
             </div>
           </article>
         ))

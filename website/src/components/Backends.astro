@@ -1,4 +1,6 @@
 ---
+const base = import.meta.env.BASE_URL;
+
 const backends = [
   { name: "YouTrack", color: "#5c5cff" },
   { name: "Jira", color: "#2684ff" },
@@ -12,10 +14,14 @@ const backends = [
   <div class="container">
     <h2>Compatible with the tools you already use</h2>
     <p class="section-sub">
-      Switch backends with a config file, an environment variable, or a single
-      <code>-b</code> flag. Documentation included — YouTrack Knowledge Base and
-      Jira/Confluence articles work through the same commands. More backends on
-      the way.
+      Switch between them with a config file, an environment variable, or a
+      single <code>-b</code> flag. Documentation included: YouTrack Knowledge
+      Base articles, Confluence pages (through your Jira connection), and
+      GitHub and GitLab wiki pages all work with the
+      same <code>track wiki</code> commands. Jira and Confluence are supported
+      on Atlassian Cloud only. Support for more services is on the way.
+      See <a href={`${base}backends/`}>Supported Services</a> for what works
+      with each one.
     </p>
     <div class="backend-row">
       {

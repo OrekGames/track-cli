@@ -11,22 +11,30 @@
         <span class="dot green"></span>
         <span class="title">zsh — track</span>
       </div>
-      <pre><code><span class="c-muted"># Pull every unresolved issue into a repeatable audit</span>
-<span class="c-prompt">$</span> <span class="c-cmd">track</span> <span class="c-flag">-o</span> json i s <span class="c-str">"project: PROJ #Unresolved"</span> <span class="c-flag">--all</span> \
-  <span class="c-muted">| jq</span> <span class="c-str">'group_by(.state.name)[] | "\(.[0].state.name) \(length)"'</span>
-<span class="c-key">Open</span>         84
-<span class="c-key">In Progress</span>  12
-<span class="c-key">Review</span>        7
+      <pre><code><span class="c-muted"># Count unresolved YouTrack issues by state, with no manual paging</span>
+<span class="c-prompt">$</span> <span class="c-cmd">track</span> <span class="c-flag">-o</span> json <span class="c-flag">--select</span> fields.State \
+  i s <span class="c-str">"project: PROJ #Unresolved"</span> <span class="c-flag">--all</span> \
+  <span class="c-muted">| jq -r</span> <span class="c-str">'group_by(.fields.State)[] | "\(.[0].fields.State): \(length)"'</span>
+<span class="c-key">In Progress</span>: 12
+<span class="c-key">Open</span>: 84
+<span class="c-key">Review</span>: 7
 
-<span class="c-muted"># Preview a multi-step change plan before it mutates anything</span>
+<span class="c-muted"># Preview a change plan before it changes anything</span>
 <span class="c-prompt">$</span> <span class="c-cmd">track</span> apply cleanup-plan.json <span class="c-flag">--dry-run</span> <span class="c-flag">--validate</span>
 <span class="c-key">Apply completed</span> <span class="c-muted">(dry run)</span>
-  14 operations: 6 update_issue, 5 comment, 3 link
+5 operation(s)
+[0] update_issue <span class="c-muted">dry_run</span> PROJ-101
+[1] comment <span class="c-muted">dry_run</span> PROJ-101
+[2] update_issue <span class="c-muted">dry_run</span> PROJ-102
+[3] comment <span class="c-muted">dry_run</span> PROJ-102
+[4] link <span class="c-muted">dry_run</span> PROJ-103
 
-<span class="c-muted"># Resume the same plan after an interrupted run</span>
-<span class="c-prompt">$</span> <span class="c-cmd">track</span> <span class="c-flag">-o</span> json apply cleanup-plan.json \
-  <span class="c-flag">--resume</span> /tmp/track-apply-state.json
-<span class="c-muted">&#123;</span> <span class="c-key">"resumed"</span><span class="c-muted">:</span> true<span class="c-muted">,</span> <span class="c-key">"succeeded"</span><span class="c-muted">:</span> 14<span class="c-muted">,</span> <span class="c-key">"failed"</span><span class="c-muted">:</span> 0 <span class="c-muted">&#125;</span>
+<span class="c-muted"># Keep a state file, so an interrupted run can pick up where it stopped</span>
+<span class="c-prompt">$</span> <span class="c-cmd">track</span> apply cleanup-plan.json <span class="c-flag">--resume</span> apply-state.json
+<span class="c-muted"># ...the run stops after operation [1]; run it again with the same state file</span>
+<span class="c-prompt">$</span> <span class="c-cmd">track</span> <span class="c-flag">-o</span> json apply cleanup-plan.json <span class="c-flag">--resume</span> apply-state.json \
+  <span class="c-muted">| jq -c</span> <span class="c-str">'.summary.by_status'</span>
+<span class="c-muted">&#123;</span><span class="c-key">"commented"</span><span class="c-muted">:</span>1<span class="c-muted">,</span><span class="c-key">"linked"</span><span class="c-muted">:</span>1<span class="c-muted">,</span><span class="c-key">"skipped"</span><span class="c-muted">:</span>2<span class="c-muted">,</span><span class="c-key">"updated"</span><span class="c-muted">:</span>1<span class="c-muted">&#125;</span>
 </code></pre>
     </div>
   </div>

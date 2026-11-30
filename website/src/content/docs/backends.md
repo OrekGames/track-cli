@@ -1,12 +1,15 @@
 ---
-title: Backends
-description: Backend-specific behavior, capabilities, configuration, and examples for YouTrack, Jira, GitHub, GitLab, and Linear.
+title: Supported Services
+description: "How track works with each supported project management and issue tracking tool (YouTrack, Jira (with Confluence), GitHub, GitLab, and Linear): what works, how to configure it, and example commands."
 ---
 
-`track` keeps the day-to-day commands consistent, but each backend has different
-authentication, identifier rules, search syntax, and capability boundaries. Use
-this page to decide which backend mode you are in, what the CLI can do there,
-and which backend-native quirks matter before automating a workflow.
+`track` wraps the APIs of five project management and issue tracking tools
+behind one set of commands: YouTrack, Jira (with Confluence), GitHub, GitLab,
+and Linear. The command names stay the same, but each service has its own
+authentication, identifier rules, search syntax, and limits. Use this page to
+see what `track` can do with the service you use (chosen with `-b`/`--backend`
+or the `backend` key in your config file) and which of that service's quirks
+matter before you automate a workflow.
 
 ## At a glance
 
@@ -17,7 +20,7 @@ and which backend-native quirks matter before automating a workflow.
     <p class="backend-card-meta">IDs: <code>PROJ-123</code>, articles like <code>KB-A-1</code></p>
   </article>
   <article class="backend-card">
-    <h3>Jira + Confluence</h3>
+    <h3>Jira (with Confluence)</h3>
     <p>Best for Jira Cloud teams that also want Markdown-authored documentation published into Confluence pages.</p>
     <p class="backend-card-meta">IDs: issue keys, numeric Confluence page/space IDs</p>
   </article>
@@ -41,22 +44,22 @@ and which backend-native quirks matter before automating a workflow.
 ## Feature + command compatibility
 
 <p class="backend-matrix-intro">
-  The shared command names are the selling point. The matrix shows where that
-  surface stays consistent and where the backend's native model changes the
-  behavior.
+  The command names are the same for every service. The matrix shows where
+  they behave the same everywhere and where a service's own data model changes
+  what they do.
 </p>
 
 <div class="backend-matrix-legend" aria-label="Compatibility legend">
-  <span><strong class="backend-status-token" data-status="full">Full</strong> native or complete support</span>
-  <span><strong class="backend-status-token" data-status="limited">Limited</strong> command works with backend-specific limits</span>
-  <span><strong class="backend-status-token" data-status="none">No</strong> unsupported or intentionally empty</span>
+  <span><strong class="backend-status-token" data-status="full">Full</strong> command works completely with that service</span>
+  <span><strong class="backend-status-token" data-status="limited">Limited</strong> command works, with limits set by that service</span>
+  <span><strong class="backend-status-token" data-status="none">No</strong> not supported for that service: the command fails or returns nothing</span>
 </div>
 
-<section class="backend-feature-matrix" aria-label="Backend feature and command compatibility">
+<section class="backend-feature-matrix" aria-label="Feature and command support by service">
   <article class="backend-feature-row">
     <div class="backend-feature-head">
       <h3>Issue lifecycle</h3>
-      <p>Create, inspect, update, close, or delete work items.</p>
+      <p>Create, inspect, update, close, or delete issues.</p>
       <div class="backend-feature-command"><code>track i c</code><code>track i u</code><code>track i rm</code></div>
     </div>
     <div class="backend-feature-cells">
@@ -116,7 +119,7 @@ and which backend-native quirks matter before automating a workflow.
   <article class="backend-feature-row">
     <div class="backend-feature-head">
       <h3>Tags and labels</h3>
-      <p>Normalize backend labels as CLI tags for filtering, reporting, and updates.</p>
+      <p>Each service's tags or labels appear as <code>track</code> tags, for filtering, reporting, and updates.</p>
       <div class="backend-feature-command"><code>track tags ls</code><code>track i u --tag</code></div>
     </div>
     <div class="backend-feature-cells">
@@ -131,13 +134,13 @@ and which backend-native quirks matter before automating a workflow.
   <article class="backend-feature-row">
     <div class="backend-feature-head">
       <h3>Projects and scope</h3>
-      <p>List or resolve the container that gives issue commands their default scope.</p>
+      <p>List, look up, or (where the service allows it) create the project that issue commands use by default. On GitHub this is a repository; on Linear, a team.</p>
       <div class="backend-feature-command"><code>track p ls</code><code>track p g</code><code>track p c</code></div>
     </div>
     <div class="backend-feature-cells">
       <div class="backend-feature-cell" data-status="full"><span>YouTrack</span><strong>Full</strong><em>projects</em></div>
       <div class="backend-feature-cell" data-status="limited"><span>Jira</span><strong>Limited</strong><em>no create</em></div>
-      <div class="backend-feature-cell" data-status="limited"><span>GitHub</span><strong>Limited</strong><em>repo scope</em></div>
+      <div class="backend-feature-cell" data-status="limited"><span>GitHub</span><strong>Limited</strong><em>repository scope</em></div>
       <div class="backend-feature-cell" data-status="limited"><span>GitLab</span><strong>Limited</strong><em>project scope</em></div>
       <div class="backend-feature-cell" data-status="limited"><span>Linear</span><strong>Limited</strong><em>team scope</em></div>
     </div>
@@ -146,7 +149,7 @@ and which backend-native quirks matter before automating a workflow.
   <article class="backend-feature-row">
     <div class="backend-feature-head">
       <h3>Fields</h3>
-      <p>Read or update typed issue metadata while preserving backend-specific field names.</p>
+      <p>Read or update issue fields, keeping each service's own field names.</p>
       <div class="backend-feature-command"><code>track p fields PROJ</code><code>track i u --field</code></div>
     </div>
     <div class="backend-feature-cells">
@@ -161,13 +164,13 @@ and which backend-native quirks matter before automating a workflow.
   <article class="backend-feature-row">
     <div class="backend-feature-head">
       <h3>Wiki and docs</h3>
-      <p>Use one article command surface for platform-native docs (Knowledge Base, Confluence) and repository wiki pages.</p>
+      <p>Use the same <code>track wiki</code> commands (also available as <code>track article</code>) for each service's own documentation pages (the YouTrack Knowledge Base, and Confluence through your Jira connection) and for GitHub repository wikis and GitLab project wikis.</p>
       <div class="backend-feature-command"><code>track wiki c --body-file</code><code>track wiki u</code></div>
     </div>
     <div class="backend-feature-cells">
       <div class="backend-feature-cell" data-status="full"><span>YouTrack</span><strong>Full</strong><em>Knowledge Base</em></div>
-      <div class="backend-feature-cell" data-status="full"><span>Jira</span><strong>Full</strong><em>Markdown to Confluence</em></div>
-      <div class="backend-feature-cell" data-status="full"><span>GitHub</span><strong>Full</strong><em>Markdown wiki</em></div>
+      <div class="backend-feature-cell" data-status="limited"><span>Jira</span><strong>Limited</strong><em>Confluence, no move</em></div>
+      <div class="backend-feature-cell" data-status="limited"><span>GitHub</span><strong>Limited</strong><em>no comments</em></div>
       <div class="backend-feature-cell" data-status="limited"><span>GitLab</span><strong>Limited</strong><em>no comments or move</em></div>
       <div class="backend-feature-cell" data-status="none"><span>Linear</span><strong>No</strong><em>unsupported</em></div>
     </div>
@@ -176,14 +179,14 @@ and which backend-native quirks matter before automating a workflow.
   <article class="backend-feature-row">
     <div class="backend-feature-head">
       <h3>Attachments</h3>
-      <p>Upload supporting files to issues, issue comments, wiki pages, or wiki comments where the backend exposes it.</p>
+      <p>Upload supporting files to issues, issue comments, wiki pages, or wiki comments where the service allows it.</p>
       <div class="backend-feature-command"><code>track i attach</code><code>track wiki attach</code></div>
     </div>
     <div class="backend-feature-cells">
       <div class="backend-feature-cell" data-status="full"><span>YouTrack</span><strong>Full</strong><em>issue + wiki</em></div>
       <div class="backend-feature-cell" data-status="full"><span>Jira</span><strong>Full</strong><em>issue + wiki</em></div>
       <div class="backend-feature-cell" data-status="limited"><span>GitHub</span><strong>Limited</strong><em>wiki only</em></div>
-      <div class="backend-feature-cell" data-status="limited"><span>GitLab</span><strong>Limited</strong><em>issue + wiki block</em></div>
+      <div class="backend-feature-cell" data-status="limited"><span>GitLab</span><strong>Limited</strong><em>issue + wiki, linked in page</em></div>
       <div class="backend-feature-cell" data-status="none"><span>Linear</span><strong>No</strong><em>unsupported</em></div>
     </div>
   </article>
@@ -191,7 +194,7 @@ and which backend-native quirks matter before automating a workflow.
   <article class="backend-feature-row">
     <div class="backend-feature-head">
       <h3>Automation & scripting</h3>
-      <p>Return structured output, cache context, and preview declarative changes before mutation.</p>
+      <p>Get structured (JSON) output, cache project details locally, and preview changes from a file before applying them.</p>
       <div class="backend-feature-command"><code>track -o json</code><code>track cache refresh</code><code>track apply --dry-run</code></div>
     </div>
     <div class="backend-feature-cells">
@@ -209,9 +212,9 @@ and which backend-native quirks matter before automating a workflow.
 <section class="backend-detail">
   <div class="backend-detail-main">
     <p>
-      YouTrack is the most complete backend in <code>track</code>: issue CRUD,
+      YouTrack has the most complete support in <code>track</code>. Issues,
       comments, links, tags, custom fields, field administration, projects, and
-      Knowledge Base articles all use first-party YouTrack APIs.
+      Knowledge Base articles all work through YouTrack's own APIs.
     </p>
     <div class="backend-fact-grid">
       <div>
@@ -228,7 +231,7 @@ and which backend-native quirks matter before automating a workflow.
       </div>
       <div>
         <h3>Good fit</h3>
-        <p>Automation that needs issue state, custom fields, tags, links, articles, and project metadata from one system.</p>
+        <p>Automation that needs issue state, custom fields, tags, links, articles, and project metadata from a single service.</p>
       </div>
     </div>
   </div>
@@ -244,17 +247,17 @@ track -b yt field list</code></pre>
 <section class="backend-detail backend-detail-featured">
   <div class="backend-detail-main">
     <p>
-      Jira support targets Jira Cloud and uses Confluence for article commands.
-      It is especially useful when teams want issue workflows and wiki
-      publishing from the same unified command interface — for people or
-      automation.
+      Jira support targets Jira Cloud and uses Confluence Cloud for the
+      <code>track wiki</code> commands. It is especially useful when teams want
+      to manage issues and publish documentation with the same commands,
+      whether a person or an automated workflow runs them.
     </p>
     <div class="backend-callout">
-      <strong>Markdown wiki publishing:</strong> article content passed with
-      <code>--body-file</code> can be authored as Markdown and converted to
-      Confluence storage format when creating or updating pages. Teams can
-      draft a runbook in the repo, review it as a normal file, then publish it
-      without writing Confluence XML by hand.
+      <strong>Markdown publishing to Confluence:</strong> page content passed
+      with <code>--body-file</code> can be written in Markdown; <code>track</code>
+      converts it to Confluence storage format when creating or updating pages.
+      Teams can draft a runbook in a code repository, review it as a normal
+      file, then publish it without writing Confluence XML by hand.
     </div>
     <div class="backend-fact-grid">
       <div>
@@ -271,7 +274,7 @@ track -b yt field list</code></pre>
       </div>
       <div>
         <h3>Fields and labels</h3>
-        <p>System and custom fields are preserved in <code>custom_fields</code>. Jira labels map to common CLI tags.</p>
+        <p>System and custom fields are preserved in <code>custom_fields</code>. Jira labels appear as <code>track</code> tags.</p>
       </div>
     </div>
   </div>
@@ -286,9 +289,9 @@ track -b j wiki update 123456 --body-file ./runbook.md</code></pre>
 ### Jira quirks to know
 
 <div class="backend-note-list">
-  <p><strong>Confluence path:</strong> Jira article commands use Confluence at the same Atlassian domain with a <code>/wiki</code> path.</p>
+  <p><strong>Confluence path:</strong> for Jira, the <code>track wiki</code> commands use Confluence on the same Atlassian domain, under the <code>/wiki</code> path. Moving Confluence pages with <code>track wiki move</code> is not supported.</p>
   <p><strong>Components:</strong> surfaced as a <code>Components</code> multi-value custom field. Filter by area with JQL such as <code>component = "Rendering"</code>.</p>
-  <p><strong>Project creation:</strong> generally requires administrator workflows in Jira; use the web interface for project setup.</p>
+  <p><strong>Project creation:</strong> <code>track p c</code> does not work for Jira, because creating a Jira project needs administrator workflows; set up projects in the Jira web interface.</p>
   <p><strong>Subtasks:</strong> create new subtasks with <code>--parent</code>, or link existing issues with <code>issue link -t subtask</code>.</p>
 </div>
 
@@ -297,9 +300,9 @@ track -b j wiki update 123456 --body-file ./runbook.md</code></pre>
 <section class="backend-detail">
   <div class="backend-detail-main">
     <p>
-      GitHub support is repository-scoped and maps GitHub Issues into the common
-      issue model. It filters pull requests out of issue listings so searches
-      behave like issue-only workflows.
+      GitHub support is repository-scoped and presents GitHub Issues the same
+      way as issues from the other services. Pull requests are left out of
+      issue lists, so search results contain only issues.
     </p>
     <div class="backend-fact-grid">
       <div>
@@ -312,7 +315,7 @@ track -b j wiki update 123456 --body-file ./runbook.md</code></pre>
       </div>
       <div>
         <h3>Labels</h3>
-        <p>GitHub labels map to common CLI tags, including label colors.</p>
+        <p>GitHub labels appear as <code>track</code> tags, including label colors.</p>
       </div>
       <div>
         <h3>Hierarchy</h3>
@@ -321,7 +324,7 @@ track -b j wiki update 123456 --body-file ./runbook.md</code></pre>
     </div>
   </div>
   <aside class="backend-command-panel" aria-label="GitHub examples">
-    <pre><code>track -b gh 42 --full
+    <pre><code>track -b gh i g 42 --full
 track -b gh i s "is:open label:bug" --all
 track -b gh i link 42 43 -t subtask</code></pre>
   </aside>
@@ -332,7 +335,7 @@ track -b gh i link 42 43 -t subtask</code></pre>
 <div class="backend-note-list">
   <p><strong>No issue deletion:</strong> GitHub does not support deleting issues through the Issues API; close them instead.</p>
   <p><strong>No general issue links:</strong> use comments such as <code>#42</code> for related references unless you are using sub-issues.</p>
-  <p><strong>Wiki support:</strong> article commands use the repository wiki and Markdown pages. GitHub wiki pages do not support comments.</p>
+  <p><strong>Wiki support:</strong> the <code>track wiki</code> commands use the repository wiki and its Markdown pages. GitHub wiki pages do not support comments.</p>
   <p><strong>Rate limits:</strong> use authenticated requests for reliable automation.</p>
 </div>
 
@@ -356,7 +359,7 @@ track -b gh i link 42 43 -t subtask</code></pre>
       </div>
       <div>
         <h3>Labels and notes</h3>
-        <p>Labels map to common CLI tags. GitLab comments are notes; system notes are filtered from comment lists.</p>
+        <p>Labels appear as <code>track</code> tags. GitLab comments are notes; system notes are filtered from comment lists.</p>
       </div>
       <div>
         <h3>Links</h3>
@@ -365,7 +368,7 @@ track -b gh i link 42 43 -t subtask</code></pre>
     </div>
   </div>
   <aside class="backend-command-panel" aria-label="GitLab examples">
-    <pre><code>track -b gl 42 --full
+    <pre><code>track -b gl i g 42 --full
 track -b gl i s "state=opened" --all
 track -b gl i link 42 43 -t depends</code></pre>
   </aside>
@@ -375,7 +378,7 @@ track -b gl i link 42 43 -t depends</code></pre>
 
 <div class="backend-note-list">
   <p><strong>No project creation:</strong> configure an existing project with <code>gitlab.project_id</code>.</p>
-  <p><strong>Wiki support:</strong> article commands use GitLab project wiki pages. Wiki comments and moving wiki pages are not supported.</p>
+  <p><strong>Wiki support:</strong> the <code>track wiki</code> commands use GitLab project wiki pages. Wiki comments and moving wiki pages are not supported.</p>
   <p><strong>Project path IDs:</strong> numeric project IDs are simplest, but URL-encoded project paths can also be used where configured.</p>
 </div>
 
@@ -399,7 +402,7 @@ track -b gl i link 42 43 -t depends</code></pre>
       </div>
       <div>
         <h3>Labels and projects</h3>
-        <p>Labels map to tags. Unknown labels on create/update are rejected. Linear Project can be set with <code>--field "Project=Track CLI"</code>.</p>
+        <p>Labels appear as <code>track</code> tags. Unknown labels on create/update are rejected. Linear Project can be set with <code>--field "Project=Track CLI"</code>.</p>
       </div>
       <div>
         <h3>Links</h3>
@@ -418,6 +421,6 @@ track -b lin i u ORE-123 --field "Project=Track CLI"</code></pre>
 
 <div class="backend-note-list">
   <p><strong>No team creation:</strong> configure an existing Linear team for CLI project scope.</p>
-  <p><strong>No Knowledge Base:</strong> article and wiki commands are not available for Linear.</p>
+  <p><strong>No wiki support:</strong> for Linear, <code>track wiki list</code>, <code>track wiki search</code>, and <code>track wiki comments</code> return no results, and the other <code>track wiki</code> commands fail.</p>
   <p><strong>Project naming:</strong> Linear Project is not the same thing as the CLI project selector; use the Project field when you mean Linear's native project association.</p>
 </div>

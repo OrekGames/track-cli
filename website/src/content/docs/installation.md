@@ -34,17 +34,23 @@ The native installers download the latest GitHub release archive, verify it with
 `checksums-sha256.txt`, install `track` into a user-owned directory, and install
 shell completions where supported.
 
+On Linux, the release binaries need glibc 2.39 or newer (for example Ubuntu
+24.04, Debian 13, Fedora 40 or RHEL 10). This applies to the native installer,
+Homebrew on Linux and the downloaded archives. On an older distribution, build
+from source instead (see [From Source](#from-source)).
+
 Override the install directory with `TRACK_INSTALL_DIR`, or set
 `TRACK_SKIP_PATH=1` to skip shell startup file or user PATH changes.
 
-Pin a release with `TRACK_VERSION`:
+Pin a release with `TRACK_VERSION`. Replace `2.0.0` in both places with the
+version you want:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/OrekGames/track-cli/v1.15.1/scripts/install.sh | TRACK_VERSION=1.15.1 bash
+curl -fsSL https://raw.githubusercontent.com/OrekGames/track-cli/v2.0.0/scripts/install.sh | TRACK_VERSION=2.0.0 bash
 ```
 
 ```powershell
-$env:TRACK_VERSION = "1.15.1"; irm https://raw.githubusercontent.com/OrekGames/track-cli/v1.15.1/scripts/install.ps1 | iex
+$env:TRACK_VERSION = "2.0.0"; irm https://raw.githubusercontent.com/OrekGames/track-cli/v2.0.0/scripts/install.ps1 | iex
 ```
 
 Optional editor skills install after the CLI is available (useful for
@@ -53,7 +59,7 @@ for Orek.ai, Claude Code, Codex, Cursor, Antigravity, Gemini CLI and Copilot:
 
 ```bash
 track init --skills     # the skills only
-track agent install     # the skills, session-start hooks and instructions
+track agent install     # the skills, plus session-start hooks and instructions where the tool has them
 ```
 
 ## From Source

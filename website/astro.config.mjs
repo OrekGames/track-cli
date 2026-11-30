@@ -15,7 +15,7 @@ export default defineConfig({
     starlight({
       title: "track",
       description:
-        "One CLI for project management tools and wikis — YouTrack, Jira, GitHub, GitLab, and Linear.",
+        "One CLI for project management and issue tracking tools. track wraps the APIs of YouTrack, Jira (with Confluence), GitHub, GitLab, and Linear behind a single set of commands.",
       logo: {
         src: "./src/assets/orek-logo.png",
         alt: "OrekGames",
@@ -44,7 +44,8 @@ export default defineConfig({
           items: [
             { label: "Commands", slug: "commands" },
             { label: "Query Syntax", slug: "query-syntax" },
-            { label: "Backends", slug: "backends" },
+            // The slug stays "backends" so existing links keep working.
+            { label: "Supported Services", slug: "backends" },
           ],
         },
         {
