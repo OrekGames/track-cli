@@ -1,19 +1,35 @@
 version: 2
 updates:
+  # Patch updates are grouped into one PR per ecosystem (GitHub Actions:
+  # minor and patch). Other minor and major updates stay separate: for 0.x
+  # crates and packages a minor bump can break the API (rcgen 0.13 -> 0.14,
+  # @astrojs/starlight 0.42 -> 0.43), so each gets its own PR and CI run.
   - package-ecosystem: cargo
     directory: "/"
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    groups:
+      cargo-patch:
+        patterns: ["*"]
+        update-types: ["patch"]
 
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    groups:
+      github-actions:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: npm
     directory: "/website"
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    groups:
+      website-patch:
+        patterns: ["*"]
+        update-types: ["patch"]
