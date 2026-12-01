@@ -39,6 +39,10 @@ pub trait IssueTracker: Send + Sync {
     /// `/search/jql`, Linear) should override this with a native cursor walk
     /// so a full scan costs O(pages) requests instead of O(pages²) through
     /// offset emulation.
+    ///
+    /// Returns fewer than `max_results` items only when the results run out:
+    /// [`crate::pagination::fetch_capped`] relies on this to tell a result cut
+    /// at the cap from a complete one, so overrides must keep it.
     fn search_all_issues(&self, query: &str, max_results: usize) -> Result<Vec<Issue>> {
         crate::pagination::fetch_all_pages_keyed(
             |offset, limit| self.search_issues(query, limit, offset).map(|r| r.items),
@@ -210,7 +214,8 @@ pub trait IssueTracker: Send + Sync {
     /// Add a comment to an issue
     fn add_comment(&self, issue_id: &str, text: &str) -> Result<Comment>;
 
-    /// Get comments for an issue
+    /// Get an issue's comments: on the built-in backends, only the first page
+    /// (up to 100). For the whole thread use [`Self::get_all_comments`].
     fn get_comments(&self, issue_id: &str) -> Result<Vec<Comment>>;
 
     /// Get a page of comments for an issue using offset pagination.
@@ -234,6 +239,10 @@ pub trait IssueTracker: Send + Sync {
     /// comments. Backends whose native APIs are cursor-based, or whose
     /// `get_comments_page` emulates offsets client-side, should override this
     /// with a native one-pass walk.
+    ///
+    /// Returns fewer than `max_results` items only when the results run out:
+    /// [`crate::pagination::fetch_capped`] relies on this to tell a result cut
+    /// at the cap from a complete one, so overrides must keep it.
     fn get_all_comments(&self, issue_id: &str, max_results: usize) -> Result<Vec<Comment>> {
         crate::pagination::fetch_all_pages_keyed(
             |offset, limit| self.get_comments_page(issue_id, limit, offset),
@@ -356,6 +365,10 @@ pub trait KnowledgeBase: Send + Sync {
     /// [`crate::TrackerError::PaginationStalled`] if a full page yields no
     /// new articles. Backends with native cursor or full-scan APIs should
     /// override this to avoid replaying earlier pages through offset emulation.
+    ///
+    /// Returns fewer than `max_results` items only when the results run out:
+    /// [`crate::pagination::fetch_capped`] relies on this to tell a result cut
+    /// at the cap from a complete one, so overrides must keep it.
     fn list_all_articles(
         &self,
         project_id: Option<&str>,
@@ -375,6 +388,10 @@ pub trait KnowledgeBase: Send + Sync {
     /// offset windows of 100, deduplicating by article id and failing with
     /// [`crate::TrackerError::PaginationStalled`] if a full page yields no
     /// new articles.
+    ///
+    /// Returns fewer than `max_results` items only when the results run out:
+    /// [`crate::pagination::fetch_capped`] relies on this to tell a result cut
+    /// at the cap from a complete one, so overrides must keep it.
     fn search_all_articles(&self, query: &str, max_results: usize) -> Result<Vec<Article>> {
         crate::pagination::fetch_all_pages_keyed(
             |offset, limit| self.search_articles(query, limit, offset),
@@ -417,7 +434,9 @@ pub trait KnowledgeBase: Send + Sync {
 
     // ========== Comment Operations ==========
 
-    /// Get comments on an article
+    /// Get every comment on an article, paging through the backend's API as
+    /// needed. `article comments --all` caps this list itself, so a backend
+    /// that stopped at its first page would cut it silently.
     fn get_article_comments(&self, article_id: &str) -> Result<Vec<Comment>>;
 
     /// Add a comment to an article

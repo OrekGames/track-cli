@@ -1,8 +1,13 @@
 use crate::cli::{ArticleCommands, OutputFormat};
-use crate::output::{output_json, output_list, output_page_hint, output_progress, output_result};
+use crate::output::{
+    Fetched, output_cap_notice, output_json, output_list, output_page_hint, output_progress,
+    output_result,
+};
 use anyhow::{Context, Result, anyhow};
 use colored::Colorize;
-use tracker_core::{CreateArticle, IssueTracker, KnowledgeBase, UpdateArticle, get_max_results};
+use tracker_core::{
+    CreateArticle, IssueTracker, KnowledgeBase, UpdateArticle, fetch_capped, get_max_results,
+};
 
 pub fn handle_article(
     issue_client: &dyn IssueTracker,
@@ -135,20 +140,23 @@ fn handle_list(
     all: bool,
     format: OutputFormat,
 ) -> Result<()> {
-    let articles = if all {
-        let res = client
-            .list_all_articles(project, get_max_results())
-            .context("Failed to list articles (pagination)")?;
-        output_progress(&format!("Fetched {} articles", res.len()), format);
-        res
+    let (articles, fetched) = if all {
+        let res = fetch_capped(get_max_results(), |max| {
+            client.list_all_articles(project, max)
+        })
+        .context("Failed to list articles (pagination)")?;
+        output_progress(&format!("Fetched {} articles", res.items.len()), format);
+        let fetched = Fetched::from_all(Some(&res));
+        (res.items, fetched)
     } else {
-        client
+        let articles = client
             .list_articles(project, limit, skip)
-            .context("Failed to list articles")?
+            .context("Failed to list articles")?;
+        (articles, Fetched::Page)
     };
 
     output_list(&articles, format)?;
-    output_page_hint(articles.len(), limit, skip, None, all);
+    output_page_hint(articles.len(), limit, skip, None, fetched);
     Ok(())
 }
 
@@ -160,25 +168,28 @@ fn handle_search(
     all: bool,
     format: OutputFormat,
 ) -> Result<()> {
-    let articles = if all {
-        let res = client
-            .search_all_articles(query, get_max_results())
-            .with_context(|| {
-                format!(
-                    "Failed to search articles with query '{}' (pagination)",
-                    query
-                )
-            })?;
-        output_progress(&format!("Fetched {} articles", res.len()), format);
-        res
+    let (articles, fetched) = if all {
+        let res = fetch_capped(get_max_results(), |max| {
+            client.search_all_articles(query, max)
+        })
+        .with_context(|| {
+            format!(
+                "Failed to search articles with query '{}' (pagination)",
+                query
+            )
+        })?;
+        output_progress(&format!("Fetched {} articles", res.items.len()), format);
+        let fetched = Fetched::from_all(Some(&res));
+        (res.items, fetched)
     } else {
-        client
+        let articles = client
             .search_articles(query, limit, skip)
-            .with_context(|| format!("Failed to search articles with query '{}'", query))?
+            .with_context(|| format!("Failed to search articles with query '{}'", query))?;
+        (articles, Fetched::Page)
     };
 
     output_list(&articles, format)?;
-    output_page_hint(articles.len(), limit, skip, None, all);
+    output_page_hint(articles.len(), limit, skip, None, fetched);
     Ok(())
 }
 
@@ -412,16 +423,21 @@ fn handle_comments(
     all: bool,
     format: OutputFormat,
 ) -> Result<()> {
-    let comments = client
-        .get_article_comments(id)
-        .with_context(|| format!("Failed to fetch comments for article '{}'", id))?;
+    let context = || format!("Failed to fetch comments for article '{}'", id);
 
-    let comments: Vec<_> = if all {
-        comments
+    // Backends return an article's comments in one call, so --all applies
+    // the cap to that list, like every other --all.
+    let (comments, fetched) = if all {
+        let res = fetch_capped(get_max_results(), |_| client.get_article_comments(id))
+            .with_context(context)?;
+        let fetched = Fetched::from_all(Some(&res));
+        (res.items, fetched)
     } else {
-        comments.into_iter().take(limit).collect()
+        let comments = client.get_article_comments(id).with_context(context)?;
+        (comments.into_iter().take(limit).collect(), Fetched::Page)
     };
 
     output_list(&comments, format)?;
+    output_cap_notice(comments.len(), fetched);
     Ok(())
 }

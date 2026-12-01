@@ -72,10 +72,28 @@ track article list -p PROJ --all                  # All wiki pages in a project
 ```
 
 For these four commands, `--all` stops at a safety cap of **1000 results** by
-default; raise it with the `TRACK_MAX_RESULTS` environment variable. track does
-not say when it stops at the cap, so raise the cap if you might have more
-results than that. `--all` conflicts with `--limit` and `--skip`.
+default; raise it with the `TRACK_MAX_RESULTS` environment variable. `--all`
+conflicts with `--limit` and `--skip`.
 
-`article comments` also takes `--all`. There it shows every comment the service
-returns for one request, instead of only the first `--limit` comments; it does
-not fetch further pages.
+When `--all` stops at the cap with more results left, track says so instead of
+presenting the list as complete: a hint on stderr in text, JSON and JSONL
+output, and the last line of `-o agent` output:
+
+```
+  ┄┄ 1000 results shown (--all stopped at the 1000-result cap)  ·  more exist: narrow the query or raise TRACK_MAX_RESULTS
+# 1000 shown, cut at TRACK_MAX_RESULTS=1000; more exist: narrow the query or raise TRACK_MAX_RESULTS
+```
+
+A result of exactly the cap is still reported complete.
+
+`article comments` also takes `--all`. There it shows every comment on the
+wiki page instead of only the first `--limit` comments, under the same cap. Comments
+have no query to narrow, so their hint says only to raise `TRACK_MAX_RESULTS`.
+
+`issue inspect --all` caps the issue set and each issue's comments the same
+way: a capped issue set adds `capped_at` to the JSON report (plus the stderr
+hint) and a note to the text report, and an issue whose comments were cut gets
+a `comments` entry in its `warnings`. `issue get --full` reads the whole
+comment thread under the same cap; when the cap cut it, the JSON envelope adds
+`comments_capped_at` (with the stderr hint) and the text and agent views stop
+calling the comments they show the newest.

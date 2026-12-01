@@ -60,7 +60,8 @@ accepts. Jira, GitHub and GitLab each take their own query language; see
 [Query Syntax](/track-cli/query-syntax/). `--template unresolved` (short
 `-T unresolved`) works on every service once `track cache refresh` has stored
 the built-in templates for it. `--all` stops at 1000 results unless
-`TRACK_MAX_RESULTS` sets a higher cap, and it does not say when it stops there.
+`TRACK_MAX_RESULTS` sets a higher cap, and it says so when it stops there with
+more results left.
 
 `--select` (JSON/JSONL only) works with every command that prints JSON. It
 takes comma-separated dotted paths and keeps only those fields;
@@ -128,7 +129,10 @@ JSON report is shaped for automation:
 `query_total`, the total number of matches reported by the service, so a
 limited page is not mistaken for the full result set. Context the service does
 not support appears as per-issue `warnings`; other failures to fetch the
-requested context become per-issue errors.
+requested context become per-issue errors. `--all` and comments stop at the
+`TRACK_MAX_RESULTS` cap (1000 by default) and say so: a capped issue set adds
+`capped_at` to the report (with a stderr hint, and a note in text mode), and an
+issue whose comments were cut gets a `comments` warning.
 Pass `--strict` when a script should exit non-zero if any issue failed after
 the full report is emitted. Use `--jsonl` for streaming one compact JSON object
 per issue result.

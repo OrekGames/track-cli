@@ -12,6 +12,36 @@ pub fn get_max_results() -> usize {
         .unwrap_or(DEFAULT_MAX_RESULTS)
 }
 
+/// What an `--all` fetch returned, and whether it stopped at the cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capped<T> {
+    /// At most the cap's worth of items.
+    pub items: Vec<T>,
+    /// More items exist than were returned: the fetch stopped because it
+    /// reached the cap, not because it ran out of results.
+    pub capped: bool,
+}
+
+/// Fetch up to `max_results` items through `fetch_all`, and say whether more
+/// exist.
+///
+/// `fetch_all` is one of the backends' `*_all` paginators, which return up to
+/// the count they are given. It is asked for one item past the cap: getting
+/// that item back proves the result goes on, so the extra item is dropped and
+/// the result is marked [`Capped::capped`]. Getting the cap or fewer means the
+/// fetch ran out of results, so an exact-cap result is still complete. The
+/// probe costs at most one small extra request, and only when the cap is
+/// reached.
+pub fn fetch_capped<T, F>(max_results: usize, fetch_all: F) -> Result<Capped<T>>
+where
+    F: FnOnce(usize) -> Result<Vec<T>>,
+{
+    let mut items = fetch_all(max_results.saturating_add(1))?;
+    let capped = items.len() > max_results;
+    items.truncate(max_results);
+    Ok(Capped { items, capped })
+}
+
 /// Fetch all pages of an offset-paged resource, deduplicating items by `key`
 /// and failing loudly when pagination stalls.
 ///
@@ -253,6 +283,75 @@ mod tests {
         // Assert: capped at 15; second request shrank to the remainder
         assert_eq!(result.len(), 15);
         assert_eq!(limits, vec![10, 5]);
+    }
+
+    /// [`fetch_capped`] over [`fetch_all_pages_keyed`] on `total` items,
+    /// returning the result and the page sizes requested.
+    fn capped_fetch(total: i32, cap: usize) -> (Capped<i32>, Vec<usize>) {
+        let data: Vec<i32> = (1..=total).collect();
+        let mut limits = Vec::new();
+        let result = fetch_capped(cap, |max| {
+            fetch_all_pages_keyed(
+                |offset, limit| {
+                    limits.push(limit);
+                    Ok(data.iter().skip(offset).copied().take(limit).collect())
+                },
+                10,
+                max,
+                |item| item.to_string(),
+            )
+        })
+        .unwrap();
+        (result, limits)
+    }
+
+    #[test]
+    fn fetch_capped_is_complete_below_the_cap() {
+        let (result, limits) = capped_fetch(15, 20);
+        assert_eq!(result.items, (1..=15).collect::<Vec<_>>());
+        assert!(!result.capped);
+        assert_eq!(limits, vec![10, 10]);
+    }
+
+    #[test]
+    fn fetch_capped_is_complete_at_exactly_the_cap() {
+        // The probe for item 21 comes back empty: nothing was left out.
+        let (result, limits) = capped_fetch(20, 20);
+        assert_eq!(result.items, (1..=20).collect::<Vec<_>>());
+        assert!(!result.capped);
+        assert_eq!(limits, vec![10, 10, 1]);
+    }
+
+    #[test]
+    fn fetch_capped_reports_a_result_cut_at_the_cap() {
+        let (result, limits) = capped_fetch(21, 20);
+        assert_eq!(result.items, (1..=20).collect::<Vec<_>>());
+        assert!(result.capped);
+        assert_eq!(limits, vec![10, 10, 1]);
+
+        let (result, _) = capped_fetch(100, 20);
+        assert_eq!(result.items.len(), 20);
+        assert!(result.capped);
+    }
+
+    #[test]
+    fn fetch_capped_handles_the_extreme_caps() {
+        // A zero cap fetches one item to learn whether any exist.
+        let (result, limits) = capped_fetch(3, 0);
+        assert!(result.items.is_empty());
+        assert!(result.capped);
+        assert_eq!(limits, vec![1]);
+        let (result, _) = capped_fetch(0, 0);
+        assert!(!result.capped);
+
+        // The probe cannot overflow.
+        let result = fetch_capped(usize::MAX, |max| {
+            assert_eq!(max, usize::MAX);
+            Ok(vec![1, 2, 3])
+        })
+        .unwrap();
+        assert_eq!(result.items, vec![1, 2, 3]);
+        assert!(!result.capped);
     }
 
     #[test]

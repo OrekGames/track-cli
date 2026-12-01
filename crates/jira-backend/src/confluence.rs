@@ -189,13 +189,22 @@ impl ConfluenceClient {
 
     // ==================== Comment Operations ====================
 
-    /// Get footer comments on a page
-    pub fn get_page_comments(&self, page_id: &str, limit: usize) -> Result<ConfluenceCommentList> {
-        let url = format!(
+    /// Get one page of a page's footer comments, starting at `cursor` (from
+    /// the previous page's `next` link) or at the first comment.
+    pub fn get_page_comments(
+        &self,
+        page_id: &str,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<ConfluenceCommentList> {
+        let mut url = format!(
             "{}?limit={}&body-format=storage",
             self.api_v2_url(&format!("/pages/{}/footer-comments", page_id)),
             limit
         );
+        if let Some(c) = cursor {
+            url.push_str(&format!("&cursor={}", urlencoding::encode(c)));
+        }
         self.get_json(&url)
     }
 

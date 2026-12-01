@@ -7,7 +7,7 @@
 //! command exit non-zero after reporting all results.
 
 use crate::cli::OutputFormat;
-use crate::output::{output_json, output_progress};
+use crate::output::{capped_hint, output_json, output_progress};
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -15,7 +15,8 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
 use tracker_core::{
-    Issue, IssueLink, IssueTracker, TrackerError, get_max_results, unicode_eq_ignore_case,
+    Capped, Issue, IssueLink, IssueTracker, TrackerError, fetch_capped, get_max_results,
+    unicode_eq_ignore_case,
 };
 
 const DEFAULT_QUERY_LIMIT: usize = 20;
@@ -118,6 +119,8 @@ pub(crate) fn handle_inspect(
 
     // Backend-reported match count in query mode; may exceed the fetched page.
     let mut query_total: Option<u64> = None;
+    // The cap `--all` stopped at with more issues left, if it did.
+    let mut capped_at: Option<usize> = None;
 
     // Resolve the issue set. Query/template mode returns full issues from
     // search (no per-issue get_issue round-trip); ID mode fetches each issue.
@@ -130,11 +133,13 @@ pub(crate) fn handle_inspect(
             explicit_config,
         )?;
         let issues = if args.all {
-            let res = client
-                .search_all_issues(&query, get_max_results())
-                .context("Failed to search issues (pagination)")?;
-            output_progress(&format!("Fetched {} issues", res.len()), format);
-            res
+            let res = fetch_capped(get_max_results(), |max| {
+                client.search_all_issues(&query, max)
+            })
+            .context("Failed to search issues (pagination)")?;
+            output_progress(&format!("Fetched {} issues", res.items.len()), format);
+            capped_at = res.capped.then_some(res.items.len());
+            res.items
         } else {
             let result = client
                 .search_issues(
@@ -175,12 +180,20 @@ pub(crate) fn handle_inspect(
     if !args.jsonl {
         match format {
             OutputFormat::Json => {
-                output_report_json(&outcomes, total, succeeded, failed, query_total)?
+                output_report_json(&outcomes, total, succeeded, failed, query_total, capped_at)?
             }
             OutputFormat::Text => {
-                output_report_text(&outcomes, total, succeeded, failed, query_total)
+                output_report_text(&outcomes, total, succeeded, failed, query_total, capped_at)
             }
         }
+    }
+    // The text report says so itself; JSON (whose report also carries
+    // `capped_at`) and streamed JSON Lines get the stderr hint of `--all`
+    // lists.
+    if let Some(cap) = capped_at
+        && (args.jsonl || format == OutputFormat::Json)
+    {
+        eprintln!("{}", capped_hint(total, cap, true));
     }
 
     if args.strict && failed > 0 {
@@ -217,8 +230,20 @@ fn inspect_issue(
     };
 
     if includes.comments {
-        match client.get_all_comments(id, get_max_results()) {
-            Ok(comments) => {
+        match fetch_capped(get_max_results(), |max| client.get_all_comments(id, max)) {
+            Ok(Capped {
+                items: comments,
+                capped,
+            }) => {
+                if capped {
+                    warnings.push(IncludeWarning {
+                        include: "comments",
+                        message: format!(
+                            "cut at TRACK_MAX_RESULTS={}; more comments exist: raise TRACK_MAX_RESULTS to fetch them",
+                            comments.len()
+                        ),
+                    });
+                }
                 obj.insert(
                     "comments".to_string(),
                     serde_json::to_value(comments).unwrap_or(Value::Null),
@@ -451,13 +476,15 @@ fn dedup_preserve_order(ids: Vec<String>) -> Vec<String> {
 
 /// Emit the stable top-level JSON report object. `total` counts the results
 /// in this report; `query_total` is the backend-reported match count (query
-/// mode only, omitted when unknown).
+/// mode only, omitted when unknown); `capped_at` is the cap an `--all` stopped
+/// at with more issues left (omitted when it ran out of issues).
 fn output_report_json(
     outcomes: &[InspectOutcome],
     total: usize,
     succeeded: usize,
     failed: usize,
     query_total: Option<u64>,
+    capped_at: Option<usize>,
 ) -> Result<()> {
     let mut issues: Vec<&Map<String, Value>> = Vec::new();
     let mut errors: Vec<&InspectError> = Vec::new();
@@ -478,6 +505,11 @@ fn output_report_json(
         && let Some(obj) = report.as_object_mut()
     {
         obj.insert("query_total".to_string(), matched.into());
+    }
+    if let Some(cap) = capped_at
+        && let Some(obj) = report.as_object_mut()
+    {
+        obj.insert("capped_at".to_string(), cap.into());
     }
     output_json(&report)
 }
@@ -507,6 +539,7 @@ fn output_report_text(
     succeeded: usize,
     failed: usize,
     query_total: Option<u64>,
+    capped_at: Option<usize>,
 ) {
     use colored::Colorize;
 
@@ -523,6 +556,11 @@ fn output_report_text(
         println!(
             "Query matched {} issues; this report covers {} (use --limit/--skip or --all to fetch more)",
             matched, total
+        );
+    }
+    if let Some(cap) = capped_at {
+        println!(
+            "--all stopped at the {cap}-issue cap; more issues match: narrow the query or raise TRACK_MAX_RESULTS"
         );
     }
 

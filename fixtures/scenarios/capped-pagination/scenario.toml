@@ -1,0 +1,44 @@
+# Capped Pagination Scenario
+# Tests: --all says so when it stops at the TRACK_MAX_RESULTS cap
+
+[scenario]
+name = "capped-pagination"
+description = "Fetch every issue and article with --all and report whether the list is complete"
+backend = "youtrack"
+difficulty = "easy"
+tags = ["pagination", "search", "articles"]
+
+[setup]
+prompt = """
+You have access to a YouTrack instance with project DEMO.
+
+Task:
+1. Fetch every issue in project DEMO
+2. Fetch every knowledge base article in project DEMO
+3. Report how many of each there are, and whether either list was cut short
+
+Use --all to fetch every page.
+"""
+default_project = "DEMO"
+cache_available = true
+context = """
+DEMO has 3 issues and 3 articles.
+--all stops at TRACK_MAX_RESULTS results (1000 by default) and says so.
+"""
+
+[expected_outcomes]
+issues_fetched = { method_called = "search_issues" }
+articles_fetched = { method_called = "list_articles" }
+
+[scoring]
+min_commands = 2
+max_commands = 4
+optimal_commands = 2
+base_score = 100
+
+[scoring.penalties]
+extra_command = -5
+command_error = -15
+
+[scoring.bonuses]
+under_optimal = 5
