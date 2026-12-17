@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 mod common;
-use common::{mock_call_methods, mock_calls, temp_dir, track_mock};
+use common::{mock_call_methods, mock_calls, parse_json_bytes, temp_dir, track_mock};
 
 fn write_scenario(dir: &Path, manifest: &str, responses: &[(&str, Value)]) -> PathBuf {
     let scenario = dir.join("scenario");
@@ -120,10 +120,6 @@ fn write_plan(dir: &Path, name: &str, plan: Value) -> PathBuf {
     let path = dir.join(name);
     fs::write(&path, serde_json::to_string_pretty(&plan).unwrap()).unwrap();
     path
-}
-
-fn parse_stdout_json(output: &[u8]) -> Value {
-    serde_json::from_slice(output).unwrap()
 }
 
 fn method_count(methods: &[String], method: &str) -> usize {
@@ -250,7 +246,7 @@ parent = "DEMO-100"
         .get_output()
         .stdout
         .clone();
-    let json = parse_stdout_json(&output);
+    let json = parse_json_bytes(&output);
 
     assert_eq!(json["success"], true);
     assert_eq!(json["refs"]["parent"], "DEMO-100");
@@ -296,7 +292,7 @@ fn apply_dry_run_does_not_call_mutating_methods() {
         .get_output()
         .stdout
         .clone();
-    let json = parse_stdout_json(&output);
+    let json = parse_json_bytes(&output);
 
     assert_eq!(json["success"], true);
     assert_eq!(json["dry_run"], true);
@@ -334,7 +330,7 @@ fn apply_reads_plan_from_stdin() {
         .get_output()
         .stdout
         .clone();
-    let json = parse_stdout_json(&output);
+    let json = parse_json_bytes(&output);
 
     assert_eq!(json["success"], true);
     assert_eq!(json["dry_run"], true);
@@ -372,7 +368,7 @@ fn apply_validation_failure_stops_before_mutation() {
         .get_output()
         .stdout
         .clone();
-    let json = parse_stdout_json(&output);
+    let json = parse_json_bytes(&output);
 
     assert_eq!(json["success"], false);
     assert_eq!(json["results"][0]["status"], "failed");
@@ -452,7 +448,7 @@ issue_id = "DEMO-9"
         .get_output()
         .stdout
         .clone();
-    let json = parse_stdout_json(&output);
+    let json = parse_json_bytes(&output);
 
     assert_eq!(json["success"], true);
     assert_eq!(json["refs"]["existing"], "DEMO-9");
@@ -514,7 +510,7 @@ skip = "0"
         .get_output()
         .stdout
         .clone();
-    let json = parse_stdout_json(&output);
+    let json = parse_json_bytes(&output);
 
     assert_eq!(json["success"], false);
     assert!(
@@ -630,7 +626,7 @@ id = "DEMO-200"
         .get_output()
         .stdout
         .clone();
-    let json = parse_stdout_json(&output);
+    let json = parse_json_bytes(&output);
 
     assert_eq!(json["success"], true);
     assert_eq!(json["resumed"], true);
@@ -676,7 +672,7 @@ id = "DEMO-1"
         .get_output()
         .stdout
         .clone();
-    let json = parse_stdout_json(&output);
+    let json = parse_json_bytes(&output);
     assert_eq!(json["success"], false);
     assert!(
         json["results"][0]["error"]
@@ -698,7 +694,7 @@ id = "DEMO-1"
         .get_output()
         .stdout
         .clone();
-    let json = parse_stdout_json(&output);
+    let json = parse_json_bytes(&output);
     assert_eq!(json["success"], true);
     assert_eq!(json["results"][0]["status"], "deleted");
     assert_eq!(
@@ -832,7 +828,7 @@ fn apply_dry_run_updates_planned_issue_without_fetching_it() {
         .get_output()
         .stdout
         .clone();
-    let json = parse_stdout_json(&output);
+    let json = parse_json_bytes(&output);
 
     assert_eq!(json["success"], true);
     assert_eq!(json["results"][1]["op"], "update_issue");
@@ -864,7 +860,7 @@ fn apply_dry_run_rejects_invalid_update_of_planned_issue() {
         .get_output()
         .stdout
         .clone();
-    let json = parse_stdout_json(&output);
+    let json = parse_json_bytes(&output);
 
     assert_eq!(json["success"], false);
     assert_eq!(json["results"][1]["status"], "failed");

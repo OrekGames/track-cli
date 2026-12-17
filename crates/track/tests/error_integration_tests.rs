@@ -6,13 +6,11 @@ use std::path::Path;
 mod common;
 use common::{copy_scenario, temp_dir, track_in};
 
-/// [`common::track_mock`] against a copy of the scenario `name` in `dir`,
+/// [`common::track_mock_demo`] against a copy of the scenario `name` in `dir`,
 /// with DEMO as the default project.
 fn track_mock(dir: &Path, name: &str) -> assert_cmd::Command {
     let scenario = copy_scenario(dir, name);
-    let mut cmd = common::track_mock(dir, &scenario);
-    cmd.env("TRACKER_DEFAULT_PROJECT", "DEMO");
-    cmd
+    common::track_mock_demo(dir, &scenario)
 }
 
 /// Run a command that must fail with `exit_code` and return its stderr.

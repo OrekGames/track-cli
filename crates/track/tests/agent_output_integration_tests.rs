@@ -3,17 +3,9 @@
 
 use predicates::prelude::*;
 use std::fs;
-use std::path::Path;
 
 mod common;
-use common::{copy_scenario, mock_call_methods, stdout_of, temp_dir, track_in};
-
-/// [`common::track_mock`] with DEMO as the default project.
-fn track_mock(dir: &Path, scenario: &Path) -> assert_cmd::Command {
-    let mut cmd = common::track_mock(dir, scenario);
-    cmd.env("TRACKER_DEFAULT_PROJECT", "DEMO");
-    cmd
-}
+use common::{copy_scenario, mock_call_methods, stdout_of, temp_dir, track_in, track_mock_demo};
 
 const SEARCH: [&str; 3] = ["issue", "search", "project: DEMO #Unresolved"];
 
@@ -23,7 +15,7 @@ fn agent_search_is_one_line_per_issue_with_a_verdict_on_completeness() {
     let scenario = copy_scenario(&dir, "issue-search-templates");
 
     let stdout = stdout_of(
-        track_mock(&dir, &scenario)
+        track_mock_demo(&dir, &scenario)
             .args(["-o", "agent"])
             .args(SEARCH),
     );
@@ -39,7 +31,7 @@ fn agent_search_is_one_line_per_issue_with_a_verdict_on_completeness() {
 
     // A full page is not presented as the whole result.
     let stdout = stdout_of(
-        track_mock(&dir, &scenario)
+        track_mock_demo(&dir, &scenario)
             .args(["-o", "agent"])
             .args(SEARCH)
             .args(["--limit", "2"]),
@@ -56,7 +48,7 @@ fn agent_article_lists_are_one_line_each_with_a_verdict_on_completeness() {
     let scenario = copy_scenario(&dir, "article-workflow");
 
     let stdout = stdout_of(
-        track_mock(&dir, &scenario).args(["-o", "agent", "article", "list", "-p", "DEMO"]),
+        track_mock_demo(&dir, &scenario).args(["-o", "agent", "article", "list", "-p", "DEMO"]),
     );
     assert_eq!(
         stdout.lines().collect::<Vec<_>>(),
@@ -72,7 +64,11 @@ fn agent_article_lists_are_one_line_each_with_a_verdict_on_completeness() {
         &["article", "list", "-p", "DEMO", "--limit", "2"][..],
         &["article", "search", "docs", "--limit", "1"],
     ] {
-        let stdout = stdout_of(track_mock(&dir, &scenario).args(["-o", "agent"]).args(list));
+        let stdout = stdout_of(
+            track_mock_demo(&dir, &scenario)
+                .args(["-o", "agent"])
+                .args(list),
+        );
         let skip = list.last().unwrap();
         assert_eq!(
             stdout.lines().last(),
@@ -96,7 +92,7 @@ fn a_select_that_misses_after_a_write_does_not_fail_the_write() {
     // `idReadable` is not a key of the JSON: the issue is created anyway, so
     // the command must not exit as if it failed and invite a second create.
     let scenario = copy_scenario(&dir, "cache-efficiency");
-    let output = track_mock(&dir, &scenario)
+    let output = track_mock_demo(&dir, &scenario)
         .args(["-o", "json", "--select", "idReadable"])
         .args(["issue", "create", "-s", "Fix login timeout bug"])
         .output()
@@ -116,7 +112,7 @@ fn a_select_that_misses_after_a_write_does_not_fail_the_write() {
     );
 
     let scenario = copy_scenario(&dir, "basic-workflow");
-    let output = track_mock(&dir, &scenario)
+    let output = track_mock_demo(&dir, &scenario)
         .args(["-o", "json", "--select", "idReadable"])
         .args(["issue", "update", "DEMO-1", "--summary", "x"])
         .output()
@@ -126,7 +122,7 @@ fn a_select_that_misses_after_a_write_does_not_fail_the_write() {
     assert_eq!(json["id_readable"], "DEMO-1", "{json}");
 
     // A read that selects nothing still fails: nothing was done.
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args([
             "-o",
             "json",
@@ -159,13 +155,15 @@ fn selecting_a_field_the_issue_has_without_a_value_gives_null() {
 
     let get = ["-o", "json", "issue", "get", "DEMO-1", "--select"];
     let json: serde_json::Value = serde_json::from_str(&stdout_of(
-        track_mock(&dir, &scenario).args(get).arg("fields.Assignee"),
+        track_mock_demo(&dir, &scenario)
+            .args(get)
+            .arg("fields.Assignee"),
     ))
     .unwrap();
     assert_eq!(json, serde_json::json!({"fields": {"Assignee": null}}));
 
     // A field the issue does not have is still a miss.
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(get)
         .arg("fields.Asignee")
         .assert()
@@ -178,7 +176,11 @@ fn agent_get_full_carries_everything_in_fewer_bytes() {
     let scenario = copy_scenario(&dir, "issue-get-full");
     let full = ["issue", "get", "DEMO-1", "--full"];
 
-    let agent = stdout_of(track_mock(&dir, &scenario).args(["-o", "agent"]).args(full));
+    let agent = stdout_of(
+        track_mock_demo(&dir, &scenario)
+            .args(["-o", "agent"])
+            .args(full),
+    );
     assert_eq!(
         agent.lines().collect::<Vec<_>>(),
         [
@@ -194,7 +196,11 @@ fn agent_get_full_carries_everything_in_fewer_bytes() {
         ]
     );
 
-    let json = stdout_of(track_mock(&dir, &scenario).args(["-o", "json"]).args(full));
+    let json = stdout_of(
+        track_mock_demo(&dir, &scenario)
+            .args(["-o", "json"])
+            .args(full),
+    );
     assert!(
         agent.len() * 3 < json.len(),
         "agent {} bytes, json {} bytes",
@@ -230,7 +236,7 @@ fn agent_get_full_names_the_comments_it_leaves_out() {
     }
 
     let agent = stdout_of(
-        track_mock(&dir, &scenario)
+        track_mock_demo(&dir, &scenario)
             .args(["-o", "agent"])
             .args(["issue", "get", "DEMO-1", "--full"]),
     );
@@ -250,7 +256,7 @@ fn agent_writes_are_acknowledged_in_one_line() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "cache-efficiency");
 
-    let stdout = stdout_of(track_mock(&dir, &scenario).args([
+    let stdout = stdout_of(track_mock_demo(&dir, &scenario).args([
         "-o",
         "agent",
         "issue",
@@ -274,8 +280,9 @@ fn agent_project_fields_include_the_values() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "issue-get-full");
 
-    let stdout =
-        stdout_of(track_mock(&dir, &scenario).args(["-o", "agent", "project", "fields", "DEMO"]));
+    let stdout = stdout_of(
+        track_mock_demo(&dir, &scenario).args(["-o", "agent", "project", "fields", "DEMO"]),
+    );
 
     // The terminal view lists names and types only.
     assert!(stdout.contains("State (state, required): Open, In Progress, Done*"));
@@ -289,14 +296,14 @@ fn track_output_env_sets_the_default_and_the_flag_wins() {
     let scenario = copy_scenario(&dir, "issue-search-templates");
 
     let from_env = stdout_of(
-        track_mock(&dir, &scenario)
+        track_mock_demo(&dir, &scenario)
             .env("TRACK_OUTPUT", "agent")
             .args(SEARCH),
     );
     assert!(from_env.starts_with("# id\tstate"), "{from_env}");
 
     let flag_wins = stdout_of(
-        track_mock(&dir, &scenario)
+        track_mock_demo(&dir, &scenario)
             .env("TRACK_OUTPUT", "agent")
             .args(["-o", "json"])
             .args(SEARCH),
@@ -306,7 +313,7 @@ fn track_output_env_sets_the_default_and_the_flag_wins() {
     // Empty or unknown values mean "not set", not an error.
     for value in ["", "nonsense"] {
         let text = stdout_of(
-            track_mock(&dir, &scenario)
+            track_mock_demo(&dir, &scenario)
                 .env("TRACK_OUTPUT", value)
                 .args(SEARCH),
         );
@@ -323,7 +330,7 @@ fn select_is_refused_for_text_output_including_agent() {
     let scenario = copy_scenario(&dir, "issue-search-templates");
 
     for format in ["text", "agent"] {
-        track_mock(&dir, &scenario)
+        track_mock_demo(&dir, &scenario)
             .args(["-o", format, "--select", "id"])
             .args(SEARCH)
             .assert()
@@ -339,7 +346,7 @@ fn transition_json_reports_what_the_tracker_did() {
     let scenario = copy_scenario(&dir, "issue-start-complete");
 
     // The fixture answers every update of DEMO-3 with a "Done" issue.
-    let output = track_mock(&dir, &scenario)
+    let output = track_mock_demo(&dir, &scenario)
         .args(["-o", "json", "issue", "complete", "DEMO-3"])
         .output()
         .unwrap();

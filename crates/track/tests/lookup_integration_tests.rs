@@ -12,15 +12,8 @@ use std::path::{Path, PathBuf};
 mod common;
 use common::{
     copy_dir_recursive, copy_scenario, mock_call_methods, mock_calls, read_json, temp_dir,
+    track_mock_demo,
 };
-
-/// [`common::track_mock`] with DEMO as the default project, and so its cache
-/// in `dir`.
-fn track_mock(dir: &Path, scenario: &Path) -> assert_cmd::Command {
-    let mut cmd = common::track_mock(dir, scenario);
-    cmd.env("TRACKER_DEFAULT_PROJECT", "DEMO");
-    cmd
-}
 
 /// The YouTrack cache of a `track` whose home is `dir`.
 fn cache_root(dir: &Path) -> PathBuf {
@@ -39,7 +32,7 @@ fn take_calls(scenario: &Path) -> Vec<String> {
 
 /// Populate the cache for `scenario` and forget the calls that took.
 fn warm_cache(dir: &Path, scenario: &Path) {
-    track_mock(dir, scenario)
+    track_mock_demo(dir, scenario)
         .args(["cache", "refresh"])
         .assert()
         .success();
@@ -73,7 +66,7 @@ fn cold_create_looks_up_what_it_needs_and_no_more() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "cache-efficiency");
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(create_args("Type=Bug"))
         .assert()
         .success();
@@ -92,7 +85,7 @@ fn warm_create_makes_only_the_write() {
     let scenario = copy_scenario(&dir, "cache-efficiency");
     warm_cache(&dir, &scenario);
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(create_args("Type=Bug"))
         .assert()
         .success();
@@ -107,14 +100,14 @@ fn no_cache_flag_and_env_look_everything_up_again() {
     warm_cache(&dir, &scenario);
     let live = ["list_projects", "get_project_custom_fields", "create_issue"];
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .arg("--no-cache")
         .args(create_args("Type=Bug"))
         .assert()
         .success();
     assert_eq!(take_calls(&scenario), live);
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .env("TRACK_NO_CACHE", "1")
         .args(create_args("Type=Bug"))
         .assert()
@@ -162,7 +155,7 @@ fn an_expired_schema_is_fetched_again() {
         "2020-01-01T00:00:00Z",
     );
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(create_args("Type=Bug"))
         .assert()
         .success();
@@ -180,7 +173,7 @@ fn an_expired_schema_is_fetched_again() {
         &cache.join("backend/resolved_projects.json"),
         "2020-01-01T00:00:00Z",
     );
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .env("TRACK_SCHEMA_TTL", "9999d")
         .args(create_args("Type=Bug"))
         .assert()
@@ -198,7 +191,7 @@ fn a_cache_from_another_instance_is_not_used() {
     copy_dir_recursive(&first, &second);
     fs::write(tracker_mock::call_log_path(&second), "").unwrap();
 
-    track_mock(&dir, &second)
+    track_mock_demo(&dir, &second)
         .args(create_args("Type=Bug"))
         .assert()
         .success();
@@ -224,7 +217,7 @@ fn reading_fields_refreshes_the_cached_schema() {
         .replace("\"Critical\"", "\"Critical\", \"Blocker\"");
     fs::write(&fields, updated).unwrap();
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(["project", "fields", "DEMO"])
         .assert()
         .success();
@@ -244,7 +237,7 @@ fn an_invalid_value_is_refused_before_the_write() {
     let scenario = copy_scenario(&dir, "cache-efficiency");
     warm_cache(&dir, &scenario);
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(create_args("Type=Bugg"))
         .assert()
         .failure()
@@ -263,7 +256,7 @@ fn an_unknown_field_names_the_likely_one() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "cache-efficiency");
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args([
             "issue", "create", "-p", "DEMO", "-s", "x", "--field", "Prio=High",
         ])
@@ -288,7 +281,7 @@ fn a_value_added_after_caching_is_accepted_after_one_refetch() {
         .replace("\"Improvement\"", "\"Improvement\", \"Spike\"");
     fs::write(&fields, updated).unwrap();
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(create_args("Type=Spike"))
         .assert()
         .success();
@@ -298,7 +291,7 @@ fn a_value_added_after_caching_is_accepted_after_one_refetch() {
     );
 
     // The refetch was written back: the next one is a single call again.
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(create_args("Type=Spike"))
         .assert()
         .success();
@@ -322,7 +315,7 @@ fn shorthand_flags_are_checked_only_when_it_is_free() {
 
     // Cold: nothing in the old flow read the schema for a shorthand, and the
     // default check must not add a request. The value goes to the tracker.
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(shorthand)
         .assert()
         .success();
@@ -330,7 +323,7 @@ fn shorthand_flags_are_checked_only_when_it_is_free() {
 
     // Warm: the schema is at hand, so the same command is refused.
     warm_cache(&dir, &scenario);
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(shorthand)
         .assert()
         .failure()
@@ -345,7 +338,7 @@ fn no_validate_sends_fields_as_given() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "cache-efficiency");
 
-    let output = track_mock(&dir, &scenario)
+    let output = track_mock_demo(&dir, &scenario)
         .args([
             "issue",
             "create",
@@ -377,7 +370,7 @@ fn dry_run_checks_without_validate_and_never_writes() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "cache-efficiency");
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(create_args("Type=Bug"))
         .arg("--dry-run")
         .assert()
@@ -385,7 +378,7 @@ fn dry_run_checks_without_validate_and_never_writes() {
         .stdout(predicate::str::contains("Validation passed"));
     assert!(!take_calls(&scenario).contains(&"create_issue".to_string()));
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(create_args("Type=Nope"))
         .arg("--dry-run")
         .assert()
@@ -403,7 +396,7 @@ fn start_refuses_a_default_state_the_project_does_not_have() {
     let scenario = copy_scenario(&dir, "issue-start-complete");
 
     // The backend default is "Develop"; this project has Open, In Progress, Done.
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(["issue", "start", "DEMO-1"])
         .assert()
         .failure()
@@ -421,7 +414,7 @@ fn warm_start_with_a_valid_state_is_one_call() {
     let scenario = copy_scenario(&dir, "issue-start-complete");
     warm_cache(&dir, &scenario);
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(["issue", "start", "DEMO-1", "--state", "In Progress"])
         .assert()
         .success()
@@ -441,14 +434,14 @@ fn complete_settles_on_the_only_resolved_state() {
         .replace("\"Done\"", "\"Fixed\"");
     fs::write(&fields, updated).unwrap();
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(["issue", "complete", "DEMO-3"])
         .assert()
         .success()
         .stdout(predicate::str::contains("State=Fixed"));
 
     // An explicit state is never second-guessed into another one.
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(["issue", "complete", "DEMO-3", "--state", "Done"])
         .assert()
         .failure()
@@ -462,7 +455,7 @@ fn an_explicit_field_is_sent_without_any_lookup() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "issue-start-complete");
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args([
             "issue", "start", "DEMO-2", "--field", "Stage", "--state", "Develop",
         ])
@@ -480,7 +473,7 @@ fn an_explicit_field_is_sent_without_any_lookup() {
 fn tag_changes_reach_the_cached_tag_list() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "tags-operations");
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(["cache", "refresh"])
         .assert()
         .success();
@@ -488,7 +481,7 @@ fn tag_changes_reach_the_cached_tag_list() {
     let before = read_json(&tags);
     let count = before.as_array().unwrap().len();
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(["tags", "list"])
         .assert()
         .success();
@@ -543,7 +536,7 @@ fn a_project_recreated_under_a_new_id_is_found_again() {
     fs::write(&projects, recreated).unwrap();
     refuse_creates_in(&scenario, "0-1", 404);
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(create_args("Type=Bug"))
         .assert()
         .success();
@@ -555,7 +548,7 @@ fn a_project_recreated_under_a_new_id_is_found_again() {
     );
 
     // The cache learned the new id: the next run does not try the old one.
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(create_args("Type=Bug"))
         .assert()
         .success();
@@ -571,7 +564,7 @@ fn a_cached_id_that_was_right_is_not_written_to_twice() {
     // The tracker refuses the create for another reason.
     refuse_creates_in(&scenario, "0-1", 400);
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(create_args("Type=Bug"))
         .assert()
         .failure();
@@ -589,7 +582,7 @@ fn a_deleted_project_is_reported_and_forgotten() {
     fs::write(scenario.join("responses/list_projects.json"), "[]").unwrap();
     refuse_creates_in(&scenario, "0-1", 404);
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(create_args("Type=Bug"))
         .assert()
         .failure()
@@ -628,7 +621,7 @@ fn a_plan_resolves_each_project_once() {
     .unwrap();
 
     // Without the cache every answer comes from the backend, once.
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .arg("--no-cache")
         .arg("apply")
         .arg(&plan)
@@ -654,7 +647,7 @@ fn no_cache_env_values_that_mean_off_keep_the_cache() {
     warm_cache(&dir, &scenario);
 
     for value in ["0", "false", "off", ""] {
-        track_mock(&dir, &scenario)
+        track_mock_demo(&dir, &scenario)
             .env("TRACK_NO_CACHE", value)
             .args(create_args("Type=Bug"))
             .assert()
@@ -673,7 +666,7 @@ fn changes_reach_the_cache_even_without_cached_lookups() {
     let scenario = copy_scenario(&dir, "project-operations");
     warm_cache(&dir, &scenario);
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args([
             "--no-cache",
             "project",
@@ -699,7 +692,7 @@ fn project_fields_uses_the_cached_project_id() {
     let scenario = copy_scenario(&dir, "cache-efficiency");
     warm_cache(&dir, &scenario);
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(["project", "fields", "DEMO"])
         .assert()
         .success();
@@ -715,7 +708,7 @@ fn a_failed_project_fields_names_the_project_as_given() {
     warm_cache(&dir, &scenario);
     fail_with(&scenario, "get_project_custom_fields", 403);
 
-    let output = track_mock(&dir, &scenario)
+    let output = track_mock_demo(&dir, &scenario)
         .args(["project", "fields", "DEMO"])
         .output()
         .unwrap();
@@ -763,7 +756,7 @@ fn a_dry_run_that_cannot_read_the_schema_fails_instead_of_passing() {
     fail_with(&scenario, "get_project_custom_fields", 403);
 
     // Nothing could be checked, so a dry run cannot say the check passed.
-    let output = track_mock(&dir, &scenario)
+    let output = track_mock_demo(&dir, &scenario)
         .args(create_args("Priorty=High"))
         .arg("--dry-run")
         .output()
@@ -780,7 +773,7 @@ fn a_dry_run_that_cannot_read_the_schema_fails_instead_of_passing() {
 
     // The write itself is not stopped for want of a schema: the tracker
     // decides, as the default mode promises.
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(create_args("Type=Bug"))
         .assert()
         .success();
@@ -808,7 +801,7 @@ fn a_dry_run_plan_reports_an_update_of_an_issue_that_does_not_exist() {
 
     // In the default mode and the strict one alike.
     for validation in [&[][..], &["--validate"][..]] {
-        let output = track_mock(&dir, &scenario)
+        let output = track_mock_demo(&dir, &scenario)
             .args(["-o", "json", "apply"])
             .arg(&plan)
             .arg("--dry-run")
@@ -840,13 +833,19 @@ fn a_failed_update_is_rechecked_only_when_the_tracker_could_answer() {
     // Unreachable or rate limited: asking where the issue is would fail the
     // same way, so the failure is reported after one request.
     fail_with(&scenario, "update_issue", 503);
-    track_mock(&dir, &scenario).args(UPDATE).assert().code(7);
+    track_mock_demo(&dir, &scenario)
+        .args(UPDATE)
+        .assert()
+        .code(7);
     assert_eq!(take_calls(&scenario), ["update_issue"]);
 
     // Refused as put: the issue may have moved, so the tracker is asked. It
     // is still in DEMO, so the refusal stands and nothing is sent again.
     fail_with(&scenario, "update_issue", 400);
-    track_mock(&dir, &scenario).args(UPDATE).assert().failure();
+    track_mock_demo(&dir, &scenario)
+        .args(UPDATE)
+        .assert()
+        .failure();
     assert_eq!(take_calls(&scenario), ["update_issue", "get_issue"]);
 }
 
@@ -875,7 +874,7 @@ fn fields_refused_for_a_moved_issue_are_checked_against_its_new_project() {
          [responses.args]\nproject_id = \"0-2\"\n",
     );
 
-    track_mock(&dir, &scenario)
+    track_mock_demo(&dir, &scenario)
         .args(["issue", "update", "DEMO-10", "--field", "Severity=High"])
         .assert()
         .success();

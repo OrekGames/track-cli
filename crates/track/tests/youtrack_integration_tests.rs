@@ -1,100 +1,11 @@
 use predicates::prelude::*;
 use serde_json::Value;
 use std::fs;
-use std::net::TcpListener;
-use std::path::PathBuf;
-use std::thread;
 use std::time::Duration;
 
 mod common;
-use common::{temp_dir, track, track_in, workspace_root};
-
-// Helper to create a mock server that returns the bound port
-fn start_mock_server(response_body: String) -> (thread::JoinHandle<()>, u16) {
-    // Bind to port 0 to let the OS assign an available port
-    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind to port");
-    let port = listener.local_addr().unwrap().port();
-
-    let handle = thread::spawn(move || {
-        use std::io::{Read, Write};
-
-        // Accept multiple connections (some endpoints chain count + search)
-        listener
-            .set_nonblocking(false)
-            .expect("Failed to set blocking");
-        let timeout = Duration::from_secs(3);
-        for stream in listener.incoming().flatten().take(3) {
-            let mut stream = stream;
-            let _ = stream.set_read_timeout(Some(timeout));
-            let mut buffer = [0; 4096];
-            // Read headers
-            let _ = stream.read(&mut buffer);
-
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                response_body.len(),
-                response_body
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-
-            // Draining the request body before closing is important on Windows
-            // to avoid "Connection forcibly closed by remote host" errors (RST).
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-            let mut discard = [0; 1024];
-            while let Ok(n) = stream.read(&mut discard) {
-                if n == 0 {
-                    break;
-                }
-            }
-        }
-    });
-
-    (handle, port)
-}
-
-/// Helper to create a mock server that handles multiple sequential requests.
-/// Each element in `responses` is served in order; extra connections are ignored.
-fn start_mock_server_multi(responses: Vec<String>) -> (thread::JoinHandle<()>, u16) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind to port");
-    let port = listener.local_addr().unwrap().port();
-
-    let handle = thread::spawn(move || {
-        use std::io::{Read, Write};
-
-        listener
-            .set_nonblocking(false)
-            .expect("Failed to set blocking");
-
-        for body in &responses {
-            if let Some(mut stream) = listener.incoming().flatten().next() {
-                let mut buffer = [0; 4096];
-                // Read headers
-                let _ = stream.read(&mut buffer);
-
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
-
-                // Draining the request body before closing is important on Windows
-                // to avoid "Connection forcibly closed by remote host" errors (RST).
-                let _ = stream.shutdown(std::net::Shutdown::Write);
-                let mut discard = [0; 1024];
-                while let Ok(n) = stream.read(&mut discard) {
-                    if n == 0 {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    (handle, port)
-}
+use common::http::MockHttp;
+use common::{attachment_file, temp_dir, track, track_in, track_live};
 
 #[test]
 fn test_issue_get_with_json_output() {
@@ -115,8 +26,8 @@ fn test_issue_get_with_json_output() {
         "updated": 1640000000000i64
     });
 
-    let (_server, port) = start_mock_server(mock_response.to_string());
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_response.to_string());
+    let port = server.port();
 
     let output = track_in(&dir)
         .args(["--format", "json", "issue", "get", "PROJ-123"])
@@ -153,8 +64,8 @@ fn test_issue_get_with_text_output() {
         "updated": 1640000000000i64
     });
 
-    let (_server, port) = start_mock_server(mock_response.to_string());
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_response.to_string());
+    let port = server.port();
 
     track_in(&dir)
         .args(["issue", "get", "PROJ-456"])
@@ -196,8 +107,8 @@ fn test_issue_search_with_results() {
     ])
     .to_string();
 
-    let (_server, port) = start_mock_server_multi(vec![search_response]);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::sequence(vec![search_response]);
+    let port = server.port();
 
     let output = track_in(&dir)
         .args([
@@ -236,8 +147,8 @@ fn test_project_list_json() {
         }
     ]);
 
-    let (_server, port) = start_mock_server(mock_response.to_string());
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_response.to_string());
+    let port = server.port();
 
     let output = track_in(&dir)
         .args(["-o", "json", "project", "list"])
@@ -511,8 +422,8 @@ fn test_article_get_with_json_output() {
         "updated": 1640000000000i64
     });
 
-    let (_server, port) = start_mock_server(mock_response.to_string());
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_response.to_string());
+    let port = server.port();
 
     let output = track_in(&dir)
         .args(["--format", "json", "article", "get", "KB-A-1"])
@@ -548,8 +459,8 @@ fn test_article_get_with_text_output() {
         "updated": 1640000000000i64
     });
 
-    let (_server, port) = start_mock_server(mock_response.to_string());
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_response.to_string());
+    let port = server.port();
 
     track_in(&dir)
         .args(["article", "get", "KB-A-2"])
@@ -588,8 +499,8 @@ fn test_article_list_with_results() {
         }
     ]);
 
-    let (_server, port) = start_mock_server(mock_response.to_string());
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_response.to_string());
+    let port = server.port();
 
     let output = track_in(&dir)
         .args(["--format", "json", "article", "list", "--limit", "10"])
@@ -721,8 +632,8 @@ fn test_pagination_hint_on_full_page() {
     ])
     .to_string();
 
-    let (_server, port) = start_mock_server_multi(vec![search_response, count_response]);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::sequence(vec![search_response, count_response]);
+    let port = server.port();
 
     let output = track_in(&dir)
         .args(["issue", "search", "project: PROJ", "--limit", "2"])
@@ -767,8 +678,8 @@ fn test_no_pagination_hint_on_partial_page() {
     ])
     .to_string();
 
-    let (_server, port) = start_mock_server_multi(vec![search_response]);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::sequence(vec![search_response]);
+    let port = server.port();
 
     let output = track_in(&dir)
         .args(["issue", "search", "project: PROJ", "--limit", "10"])
@@ -808,8 +719,8 @@ fn test_json_mode_says_when_a_page_is_full() {
     ])
     .to_string();
 
-    let (_server, port) = start_mock_server_multi(vec![search_response, count_response]);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::sequence(vec![search_response, count_response]);
+    let port = server.port();
 
     let output = track_in(&dir)
         .args([
@@ -861,8 +772,8 @@ fn test_pagination_hint_shows_total() {
     ])
     .to_string();
 
-    let (_server, port) = start_mock_server_multi(vec![search_response, count_response]);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::sequence(vec![search_response, count_response]);
+    let port = server.port();
 
     let output = track_in(&dir)
         .args(["issue", "search", "project: PROJ", "--limit", "2"])
@@ -898,44 +809,17 @@ fn test_pagination_hint_shows_total() {
 //   - Have at least one project (e.g., "track-cli")
 // ============================================================================
 
-/// Get the path to the .track.toml config file at project root
-fn config_path() -> PathBuf {
-    workspace_root().join(".track.toml")
-}
-
-/// Check if the config file exists (skip tests if not)
-fn config_exists() -> bool {
-    config_path().exists()
-}
-
 /// The default project shortName for YouTrack tests
 const YOUTRACK_PROJECT: &str = "OGIT";
 
 /// Helper to build a track command with YouTrack config (default backend)
 fn track_yt() -> assert_cmd::Command {
-    let mut cmd = track();
-    cmd.args(["--config"])
-        .arg(config_path())
-        .timeout(Duration::from_secs(30));
-    cmd
+    track_live(None, false)
 }
 
 /// Helper to build a track command with YouTrack config + JSON output
 fn track_yt_json() -> assert_cmd::Command {
-    let mut cmd = track();
-    cmd.args(["-o", "json", "--config"])
-        .arg(config_path())
-        .timeout(Duration::from_secs(30));
-    cmd
-}
-
-fn temp_attachment_file(prefix: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "track-youtrack-{prefix}-{}-attachment.txt",
-        std::process::id()
-    ));
-    fs::write(&path, b"attachment test content").expect("failed to write attachment file");
-    path
+    track_live(None, true)
 }
 
 // ============================================================================
@@ -945,10 +829,7 @@ fn temp_attachment_file(prefix: &str) -> PathBuf {
 #[test]
 #[ignore]
 fn test_youtrack_config_test_command() {
-    if !config_exists() {
-        eprintln!("Skipping: .track.toml not found");
-        return;
-    }
+    require_live_config!();
 
     track_yt()
         .args(["config", "test"])
@@ -964,9 +845,7 @@ fn test_youtrack_config_test_command() {
 #[test]
 #[ignore]
 fn test_youtrack_project_list() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_yt_json()
         .args(["project", "list"])
@@ -996,9 +875,7 @@ fn test_youtrack_project_list() {
 #[test]
 #[ignore]
 fn test_youtrack_project_list_text_output() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track_yt()
         .args(["project", "list"])
@@ -1010,9 +887,7 @@ fn test_youtrack_project_list_text_output() {
 #[test]
 #[ignore]
 fn test_youtrack_project_get() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_yt_json()
         .args(["project", "get", YOUTRACK_PROJECT])
@@ -1032,9 +907,7 @@ fn test_youtrack_project_get() {
 #[test]
 #[ignore]
 fn test_youtrack_project_custom_fields() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_yt_json()
         .args(["project", "fields", YOUTRACK_PROJECT])
@@ -1057,9 +930,7 @@ fn test_youtrack_project_custom_fields() {
 #[test]
 #[ignore]
 fn test_youtrack_issue_create_and_delete() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue
     let create_output = track_yt_json()
@@ -1117,11 +988,9 @@ fn test_youtrack_issue_create_and_delete() {
 #[test]
 #[ignore]
 fn test_youtrack_issue_attachment_upload_and_list() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
-    let file = temp_attachment_file("issue");
+    let file = attachment_file("youtrack", "issue");
 
     let create_output = track_yt_json()
         .args([
@@ -1180,9 +1049,7 @@ fn test_youtrack_issue_attachment_upload_and_list() {
 #[test]
 #[ignore]
 fn test_youtrack_issue_update() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue
     let create_output = track_yt_json()
@@ -1241,9 +1108,7 @@ fn test_youtrack_issue_update() {
 #[test]
 #[ignore]
 fn test_youtrack_issue_search() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_yt_json()
         .args([
@@ -1268,9 +1133,7 @@ fn test_youtrack_issue_search() {
 #[test]
 #[ignore]
 fn test_youtrack_issue_search_pagination() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_yt_json()
         .args([
@@ -1301,9 +1164,7 @@ fn test_youtrack_issue_search_pagination() {
 #[test]
 #[ignore]
 fn test_youtrack_issue_get_shortcut() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue
     let create_output = track_yt_json()
@@ -1342,9 +1203,7 @@ fn test_youtrack_issue_get_shortcut() {
 #[test]
 #[ignore]
 fn test_youtrack_issue_get_with_full_flag() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue
     let create_output = track_yt_json()
@@ -1394,9 +1253,7 @@ fn test_youtrack_issue_get_with_full_flag() {
 #[test]
 #[ignore]
 fn test_youtrack_issue_get_not_found() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track_yt()
         .args(["issue", "get", "NONEXIST-99999"])
@@ -1412,9 +1269,7 @@ fn test_youtrack_issue_get_not_found() {
 #[test]
 #[ignore]
 fn test_youtrack_invalid_project() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track_yt()
         .args([
@@ -1436,9 +1291,7 @@ fn test_youtrack_invalid_project() {
 #[test]
 #[ignore]
 fn test_youtrack_issue_link() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create two issues
     let create1_output = track_yt_json()
@@ -1506,9 +1359,7 @@ fn test_youtrack_issue_link() {
 #[test]
 #[ignore]
 fn test_youtrack_issue_link_subtask() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create parent and child
     let parent_output = track_yt_json()
@@ -1561,9 +1412,7 @@ fn test_youtrack_issue_link_subtask() {
 #[test]
 #[ignore]
 fn test_youtrack_issue_link_parent() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create parent and child
     let parent_output = track_yt_json()
@@ -1620,9 +1469,7 @@ fn test_youtrack_issue_link_parent() {
 #[test]
 #[ignore]
 fn test_youtrack_issue_comments() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue
     let create_output = track_yt_json()
@@ -1693,9 +1540,7 @@ fn test_youtrack_issue_comments() {
 #[test]
 #[ignore]
 fn test_youtrack_tags_list() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_yt_json()
         .args(["tags", "list"])
@@ -1714,9 +1559,7 @@ fn test_youtrack_tags_list() {
 #[test]
 #[ignore]
 fn test_youtrack_tags_list_text_output() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track_yt().args(["tags", "list"]).assert().success();
 }
@@ -1724,9 +1567,7 @@ fn test_youtrack_tags_list_text_output() {
 #[test]
 #[ignore]
 fn test_youtrack_tags_create_and_delete() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let tag_name = format!(
         "test-tag-{}",
@@ -1790,9 +1631,7 @@ fn test_youtrack_tags_create_and_delete() {
 #[test]
 #[ignore]
 fn test_youtrack_tags_update() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let tag_name = format!(
         "test-upd-{}",
@@ -1846,9 +1685,7 @@ fn test_youtrack_tags_update() {
 #[test]
 #[ignore]
 fn test_youtrack_article_create_and_delete() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an article
     let create_output = track_yt_json()
@@ -1896,9 +1733,7 @@ fn test_youtrack_article_create_and_delete() {
 #[test]
 #[ignore]
 fn test_youtrack_article_search() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_yt_json()
         .args([
@@ -1923,9 +1758,7 @@ fn test_youtrack_article_search() {
 #[test]
 #[ignore]
 fn test_youtrack_article_comments() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an article
     let create_output = track_yt_json()
@@ -1993,9 +1826,7 @@ fn test_youtrack_article_comments() {
 #[test]
 #[ignore]
 fn test_youtrack_cli_aliases() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // `p ls` should work as alias for `project list`
     track_yt()
@@ -2024,9 +1855,7 @@ fn test_youtrack_cli_aliases() {
 #[test]
 #[ignore]
 fn test_youtrack_json_output_parseable() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_yt_json()
         .args(["project", "list"])
@@ -2044,9 +1873,7 @@ fn test_youtrack_json_output_parseable() {
 #[test]
 #[ignore]
 fn test_youtrack_text_output_readable() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Text output for project list should contain parentheses (short_name)
     track_yt()
@@ -2063,9 +1890,7 @@ fn test_youtrack_text_output_readable() {
 #[test]
 #[ignore]
 fn test_youtrack_issue_structure() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue
     let create_output = track_yt_json()
@@ -2108,9 +1933,7 @@ fn test_youtrack_issue_structure() {
 #[test]
 #[ignore]
 fn test_youtrack_project_structure() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_yt_json()
         .args(["project", "get", YOUTRACK_PROJECT])
@@ -2134,9 +1957,7 @@ fn test_youtrack_project_structure() {
 #[test]
 #[ignore]
 fn test_youtrack_comment_structure() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue and add a comment
     let create_output = track_yt_json()
@@ -2211,8 +2032,8 @@ fn test_unlink_text_output() {
     let dir = temp_dir();
     // The DELETE endpoint returns 200 with empty body
     let mock_response = String::new();
-    let (_server, port) = start_mock_server(mock_response);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_response);
+    let port = server.port();
 
     track_in(&dir)
         .args(["issue", "unlink", "PROJ-123", "142-3t/PROJ-456"])
@@ -2230,8 +2051,8 @@ fn test_unlink_text_output() {
 fn test_unlink_json_output() {
     let dir = temp_dir();
     let mock_response = String::new();
-    let (_server, port) = start_mock_server(mock_response);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_response);
+    let port = server.port();
 
     let output = track_in(&dir)
         .args([
@@ -2277,8 +2098,8 @@ fn test_unlink_invalid_link_id_format() {
 fn test_unlink_alias_ul() {
     let dir = temp_dir();
     let mock_response = String::new();
-    let (_server, port) = start_mock_server(mock_response);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_response);
+    let port = server.port();
 
     track_in(&dir)
         .args(["issue", "ul", "PROJ-123", "142-3t/PROJ-456"])
@@ -2370,8 +2191,8 @@ fn test_youtrack_link_relates_text_output() {
         mock_link_buckets_response(), // GET /api/issues/PROJ-1/links
         String::new(),                // POST /api/issues/PROJ-1/links/100-0b/issues
     ];
-    let (_server, port) = start_mock_server_multi(responses);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::sequence(responses);
+    let port = server.port();
 
     track_in(&dir)
         .args(["issue", "link", "PROJ-1", "PROJ-2", "-t", "relates"])
@@ -2392,8 +2213,8 @@ fn test_youtrack_link_depends_json_output() {
         mock_link_buckets_response(), // GET /api/issues/PROJ-1/links
         String::new(),                // POST /api/issues/PROJ-1/links/101-0o/issues
     ];
-    let (_server, port) = start_mock_server_multi(responses);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::sequence(responses);
+    let port = server.port();
 
     let output = track_in(&dir)
         .args([
@@ -2424,8 +2245,8 @@ fn test_youtrack_link_required_uses_inward_direction() {
         mock_link_buckets_response(), // GET /api/issues/PROJ-1/links
         String::new(),                // POST /api/issues/PROJ-1/links/101-0i/issues
     ];
-    let (_server, port) = start_mock_server_multi(responses);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::sequence(responses);
+    let port = server.port();
 
     let output = track_in(&dir)
         .args([
@@ -2455,8 +2276,8 @@ fn test_youtrack_link_custom_type_passthrough() {
         mock_link_buckets_response(), // GET links — "clones" has BOTH direction
         String::new(),                // POST add issue
     ];
-    let (_server, port) = start_mock_server_multi(responses);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::sequence(responses);
+    let port = server.port();
 
     let output = track_in(&dir)
         .args([
@@ -2474,65 +2295,6 @@ fn test_youtrack_link_custom_type_passthrough() {
     let json: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
     assert_eq!(json["success"], true);
     assert_eq!(json["linkType"], "clones");
-}
-
-/// Start a mock server that answers each request with the body of the first
-/// route whose pattern the request target contains, and 404 otherwise. More
-/// specific patterns go first. Each request target is captured.
-fn start_routing_mock_server(
-    routes: Vec<(&'static str, String)>,
-    max_requests: usize,
-) -> (
-    thread::JoinHandle<()>,
-    u16,
-    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind to port");
-    let port = listener.local_addr().unwrap().port();
-    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let captured_for_thread = std::sync::Arc::clone(&captured);
-
-    let handle = thread::spawn(move || {
-        use std::io::{Read, Write};
-
-        let timeout = Duration::from_secs(3);
-        for stream in listener.incoming().flatten().take(max_requests) {
-            let mut stream = stream;
-            let _ = stream.set_read_timeout(Some(timeout));
-            let mut buffer = [0; 8192];
-            let size = stream.read(&mut buffer).unwrap_or(0);
-            let request = String::from_utf8_lossy(&buffer[..size]);
-            let target = request
-                .lines()
-                .next()
-                .and_then(|line| line.split_whitespace().nth(1))
-                .unwrap_or("")
-                .to_string();
-            captured_for_thread.lock().unwrap().push(target.clone());
-
-            let response = match routes.iter().find(|(pattern, _)| target.contains(pattern)) {
-                Some((_, body)) => format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                ),
-                None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    .to_string(),
-            };
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-            let mut discard = [0; 1024];
-            while let Ok(n) = stream.read(&mut discard) {
-                if n == 0 {
-                    break;
-                }
-            }
-        }
-    });
-
-    (handle, port, captured)
 }
 
 #[test]
@@ -2564,16 +2326,16 @@ fn test_get_full_reads_comments_past_the_first_page() {
     .to_string();
 
     // Only comment requests carry `$skip`.
-    let (_server, port, captured) = start_routing_mock_server(
+    let server = MockHttp::routes(
+        8,
         vec![
             ("$skip=100", comments(101..=130)),
             ("$skip=0", comments(1..=100)),
             ("/links?", "[]".to_string()),
             ("/api/issues/PROJ-1?", issue),
         ],
-        8,
     );
-    thread::sleep(Duration::from_millis(50));
+    let port = server.port();
 
     let output = track_in(&dir)
         .args(["-o", "agent", "issue", "get", "PROJ-1", "--full"])
@@ -2594,9 +2356,8 @@ fn test_get_full_reads_comments_past_the_first_page() {
     assert!(stdout.contains("john.doe: comment 130"), "{stdout}");
     assert!(stdout.contains("john.doe: comment 111\n"), "{stdout}");
     assert!(!stdout.contains("john.doe: comment 110\n"), "{stdout}");
-    let comment_requests = captured
-        .lock()
-        .unwrap()
+    let comment_requests = server
+        .targets()
         .iter()
         .filter(|target| target.contains("/comments?"))
         .count();
