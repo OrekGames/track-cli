@@ -43,7 +43,17 @@ fn json_answers_three_requests_with_crlf_responses_then_closes_its_port() {
     let port = server.port();
     let requests = server.join();
     assert_eq!(requests.len(), 3);
-    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    // A `track` child spawned by a concurrent test can hold a copy of the
+    // listener between fork and exec, so the port may accept briefly.
+    assert_port_closes(port);
+}
+
+fn assert_port_closes(port: u16) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        assert!(std::time::Instant::now() < deadline, "port still open");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -141,11 +151,7 @@ fn dropping_the_server_closes_its_port() {
     let port = server.port();
     drop(server);
     // The thread closes the listener once woken; give it a moment.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while TcpStream::connect(("127.0.0.1", port)).is_ok() {
-        assert!(std::time::Instant::now() < deadline, "port still open");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    assert_port_closes(port);
 }
 
 #[test]

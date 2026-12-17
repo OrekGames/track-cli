@@ -5,8 +5,10 @@
 //! answers each request with the handler's [`Response`] and records the
 //! [`Request`] before it answers, so once `track` has exited,
 //! [`MockHttp::requests`] holds every request it sent. After `max_requests`
-//! requests the server stops and closes its port, so a further request is
-//! refused, and [`MockHttp::join`] waits for that point. Dropping the handle
+//! requests the server stops and closes its port, so further requests are
+//! refused once it has shut down, and [`MockHttp::join`] waits for that point.
+//! `join` only returns once all `max_requests` have arrived, so use
+//! [`MockHttp::requests`] instead with a server that may get fewer. Dropping the handle
 //! stops the server too.
 //!
 //! The constructors cover the common cases: [`MockHttp::json`] (one body for
@@ -348,11 +350,13 @@ impl MockHttp {
     pub fn join(mut self) -> Vec<Request> {
         let done = self.done.take().unwrap();
         if let Err(mpsc::RecvTimeoutError::Timeout) = done.recv_timeout(JOIN_TIMEOUT) {
+            // One snapshot: locking `self.requests` again while a guard from
+            // the format arguments is alive would deadlock this thread.
+            let requests = self.requests();
             panic!(
-                "mock HTTP server expected {} requests but got {} within {JOIN_TIMEOUT:?}: {:#?}",
+                "mock HTTP server expected {} requests but got {} within {JOIN_TIMEOUT:?}: {requests:#?}",
                 self.max_requests,
-                self.requests.lock().unwrap().len(),
-                self.requests()
+                requests.len(),
             );
         }
         if let Err(panic) = self.thread.take().unwrap().join() {
