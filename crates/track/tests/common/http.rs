@@ -8,8 +8,8 @@
 //! requests the server stops and closes its port, so further requests are
 //! refused once it has shut down, and [`MockHttp::join`] waits for that point.
 //! `join` only returns once all `max_requests` have arrived, so use
-//! [`MockHttp::requests`] instead with a server that may get fewer. Dropping the handle
-//! stops the server too.
+//! [`MockHttp::requests`] instead with a server that may get fewer. Dropping
+//! the handle stops the server too, and re-raises a panic from the handler.
 //!
 //! The constructors cover the common cases: [`MockHttp::json`] (one body for
 //! up to three requests), [`MockHttp::once`] (one response),
@@ -30,6 +30,11 @@ const READ_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long [`MockHttp::join`] waits for the server's last request.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long dropping a [`MockHttp`] waits for its thread to end, so that a
+/// handler panic can be re-raised. Covers a request still being read and
+/// answered (two [`READ_TIMEOUT`]s); an idle server ends at once.
+const DROP_WAIT: Duration = Duration::from_secs(10);
 
 /// A request the server received.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -373,6 +378,22 @@ impl Drop for MockHttp {
         // while it runs: connecting to a closed port takes seconds on Windows.
         if self.running.load(Ordering::SeqCst) {
             let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
+        }
+        // `join` already took both and reported any panic.
+        let (Some(done), Some(thread)) = (self.done.take(), self.thread.take()) else {
+            return;
+        };
+        // Wait a bounded time for the thread to end (it may be finishing a
+        // request), then re-raise a handler panic, which would otherwise
+        // reach the test only as a dropped connection. Not while the test is
+        // already panicking: a second panic aborts the process.
+        if let Err(mpsc::RecvTimeoutError::Timeout) = done.recv_timeout(DROP_WAIT) {
+            return;
+        }
+        if let Err(panic) = thread.join()
+            && !thread::panicking()
+        {
+            std::panic::resume_unwind(panic);
         }
     }
 }

@@ -164,6 +164,24 @@ fn join_reports_a_handler_panic() {
 }
 
 #[test]
+#[should_panic(expected = "handler failed")]
+fn dropping_the_server_reports_a_handler_panic() {
+    let server = MockHttp::start(1, |_| panic!("handler failed"));
+    let _ = TcpStream::connect(("127.0.0.1", server.port()))
+        .and_then(|mut stream| stream.write_all(b"GET / HTTP/1.1\r\n\r\n"));
+    // Let the request reach the handler before the drop stops the server.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while server.requests().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "request never arrived"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(server);
+}
+
+#[test]
 fn track_reads_an_issue_from_the_server() {
     let dir = temp_dir();
     let server = MockHttp::json(ISSUE_JSON);
