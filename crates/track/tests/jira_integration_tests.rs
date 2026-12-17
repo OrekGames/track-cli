@@ -15,33 +15,12 @@
 
 use predicates::prelude::*;
 use serde_json::Value;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::Duration;
 
 mod common;
-use common::{temp_dir, track, track_in, workspace_root};
-
-/// Get the path to the .track.toml config file at project root
-fn jira_config_path() -> PathBuf {
-    workspace_root().join(".track.toml")
-}
-
-/// Check if the config file exists (skip tests if not)
-fn config_exists() -> bool {
-    jira_config_path().exists()
-}
-
-fn temp_attachment_file(prefix: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "track-jira-{prefix}-{}-attachment.txt",
-        std::process::id()
-    ));
-    std::fs::write(&path, b"attachment test content").expect("failed to write attachment file");
-    path
-}
+use common::http::{MockHttp, Request, Response};
+use common::{attachment_file, live_config_path, temp_dir, track, track_in};
 
 // ============================================================================
 // Connection & Configuration Tests
@@ -50,14 +29,11 @@ fn temp_attachment_file(prefix: &str) -> PathBuf {
 #[test]
 #[ignore]
 fn test_jira_config_test_command() {
-    if !config_exists() {
-        eprintln!("Skipping: .track.toml not found");
-        return;
-    }
+    require_live_config!();
 
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["config", "test"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -86,13 +62,11 @@ fn test_jira_missing_email_error() {
 #[test]
 #[ignore]
 fn test_jira_project_list() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["project", "list"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -121,13 +95,11 @@ fn test_jira_project_list() {
 #[test]
 #[ignore]
 fn test_jira_project_list_text_output() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["project", "list"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -138,13 +110,11 @@ fn test_jira_project_list_text_output() {
 #[test]
 #[ignore]
 fn test_jira_project_get() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["project", "get", "SMS"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -167,13 +137,11 @@ fn test_jira_project_get() {
 #[test]
 #[ignore]
 fn test_jira_issue_search_jql() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "search", "project = SMS", "--limit", "5"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -191,14 +159,12 @@ fn test_jira_issue_search_jql() {
 #[test]
 #[ignore]
 fn test_jira_issue_search_with_status() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Test JQL with status filter
     track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "search",
@@ -214,14 +180,12 @@ fn test_jira_issue_search_with_status() {
 #[test]
 #[ignore]
 fn test_jira_issue_search_unresolved() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Test JQL for unresolved issues
     track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "search",
@@ -237,14 +201,12 @@ fn test_jira_issue_search_unresolved() {
 #[test]
 #[ignore]
 fn test_jira_issue_search_pagination() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Test pagination with skip
     track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "search",
@@ -266,14 +228,12 @@ fn test_jira_issue_search_pagination() {
 #[test]
 #[ignore]
 fn test_jira_issue_create_and_delete() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue
     let create_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "create",
@@ -303,7 +263,7 @@ fn test_jira_issue_create_and_delete() {
     // Get the issue we just created
     let get_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "get", issue_key])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -319,7 +279,7 @@ fn test_jira_issue_create_and_delete() {
     // Delete the issue
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "delete", issue_key])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -328,7 +288,7 @@ fn test_jira_issue_create_and_delete() {
     // Verify deletion - should fail to get
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "get", issue_key])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -338,15 +298,13 @@ fn test_jira_issue_create_and_delete() {
 #[test]
 #[ignore]
 fn test_jira_issue_attachment_upload_and_list() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
-    let file = temp_attachment_file("issue");
+    let file = attachment_file("jira", "issue");
 
     let create_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "create",
@@ -368,7 +326,7 @@ fn test_jira_issue_attachment_upload_and_list() {
 
     let upload_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "attach", issue_key])
         .arg(&file)
         .args(["--name", "track-live-jira-attachment.txt"])
@@ -385,7 +343,7 @@ fn test_jira_issue_attachment_upload_and_list() {
 
     let list_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "attachments", issue_key])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -406,7 +364,7 @@ fn test_jira_issue_attachment_upload_and_list() {
     let _ = std::fs::remove_file(&file);
     let _ = track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "delete", issue_key])
         .timeout(Duration::from_secs(30))
         .assert();
@@ -415,14 +373,12 @@ fn test_jira_issue_attachment_upload_and_list() {
 #[test]
 #[ignore]
 fn test_jira_issue_update() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue
     let create_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "create",
@@ -445,7 +401,7 @@ fn test_jira_issue_update() {
     // Update the issue
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "update",
@@ -462,7 +418,7 @@ fn test_jira_issue_update() {
     // Verify update
     let get_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "get", &issue_key])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -478,7 +434,7 @@ fn test_jira_issue_update() {
     // Clean up
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "delete", &issue_key])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -492,14 +448,12 @@ fn test_jira_issue_update() {
 #[test]
 #[ignore]
 fn test_jira_issue_get_shortcut() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // First create an issue to have something to get
     let create_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "create", "-p", "SMS", "-s", "Test Shortcut Access"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -515,7 +469,7 @@ fn test_jira_issue_get_shortcut() {
     // Test direct access shortcut (track SMS-123 instead of track issue get SMS-123)
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .arg(&issue_key)
         .timeout(Duration::from_secs(30))
         .assert()
@@ -526,7 +480,7 @@ fn test_jira_issue_get_shortcut() {
     // Clean up
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "delete", &issue_key])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -536,13 +490,11 @@ fn test_jira_issue_get_shortcut() {
 #[test]
 #[ignore]
 fn test_jira_issue_get_not_found() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "get", "SMS-99999"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -559,14 +511,12 @@ fn test_jira_issue_get_not_found() {
 #[test]
 #[ignore]
 fn test_jira_issue_comments() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue
     let create_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "create",
@@ -589,7 +539,7 @@ fn test_jira_issue_comments() {
     // Add a comment
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "comment",
@@ -604,7 +554,7 @@ fn test_jira_issue_comments() {
     // Get comments
     let comments_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "comments", &issue_key])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -630,7 +580,7 @@ fn test_jira_issue_comments() {
     // Clean up
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "delete", &issue_key])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -644,14 +594,12 @@ fn test_jira_issue_comments() {
 #[test]
 #[ignore]
 fn test_jira_issue_link() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create two issues
     let create1 = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "create", "-p", "SMS", "-s", "Link Test Issue 1"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -662,7 +610,7 @@ fn test_jira_issue_link() {
 
     let create2 = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "create", "-p", "SMS", "-s", "Link Test Issue 2"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -679,7 +627,7 @@ fn test_jira_issue_link() {
     // Link the issues
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "link", &key1, &key2, "-t", "Relates"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -689,7 +637,7 @@ fn test_jira_issue_link() {
     for key in [&key1, &key2] {
         track()
             .args(["-b", "jira", "--config"])
-            .arg(jira_config_path())
+            .arg(live_config_path())
             .args(["issue", "delete", key])
             .timeout(Duration::from_secs(30))
             .assert()
@@ -700,14 +648,12 @@ fn test_jira_issue_link() {
 #[test]
 #[ignore]
 fn test_jira_issue_link_subtask() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create parent as Epic (Jira requires parent to be Epic/Story for subtask hierarchy)
     let create_parent = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "create",
@@ -727,7 +673,7 @@ fn test_jira_issue_link_subtask() {
 
     let create_child = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "create", "-p", "SMS", "-s", "Subtask Link Child"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -744,7 +690,7 @@ fn test_jira_issue_link_subtask() {
     // Link child as subtask of parent: issue link CHILD PARENT -t subtask
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "link", &child_key, &parent_key, "-t", "subtask"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -754,7 +700,7 @@ fn test_jira_issue_link_subtask() {
     for key in [&child_key, &parent_key] {
         track()
             .args(["-b", "jira", "--config"])
-            .arg(jira_config_path())
+            .arg(live_config_path())
             .args(["issue", "delete", key])
             .timeout(Duration::from_secs(30))
             .assert()
@@ -765,14 +711,12 @@ fn test_jira_issue_link_subtask() {
 #[test]
 #[ignore]
 fn test_jira_issue_link_parent() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create parent as Epic (Jira requires parent to be Epic/Story for subtask hierarchy)
     let create_parent = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "create",
@@ -792,7 +736,7 @@ fn test_jira_issue_link_parent() {
 
     let create_child = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "create", "-p", "SMS", "-s", "Parent Link Child"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -809,7 +753,7 @@ fn test_jira_issue_link_parent() {
     // Link parent as parent of child: issue link PARENT CHILD -t parent
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "link", &parent_key, &child_key, "-t", "parent"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -819,7 +763,7 @@ fn test_jira_issue_link_parent() {
     for key in [&child_key, &parent_key] {
         track()
             .args(["-b", "jira", "--config"])
-            .arg(jira_config_path())
+            .arg(live_config_path())
             .args(["issue", "delete", key])
             .timeout(Duration::from_secs(30))
             .assert()
@@ -835,13 +779,11 @@ fn test_jira_issue_link_parent() {
 #[test]
 #[ignore]
 fn test_feature_parity_project_structure() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["project", "list"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -868,14 +810,12 @@ fn test_feature_parity_project_structure() {
 #[test]
 #[ignore]
 fn test_feature_parity_issue_structure() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue
     let create_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "create",
@@ -924,7 +864,7 @@ fn test_feature_parity_issue_structure() {
     // Clean up
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "delete", issue_key])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -935,14 +875,12 @@ fn test_feature_parity_issue_structure() {
 #[test]
 #[ignore]
 fn test_feature_parity_comment_structure() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue and add a comment
     let create_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "create", "-p", "SMS", "-s", "Comment Parity Test"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -958,7 +896,7 @@ fn test_feature_parity_comment_structure() {
     // Add comment
     let comment_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "comment",
@@ -991,7 +929,7 @@ fn test_feature_parity_comment_structure() {
     // Clean up
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "delete", &issue_key])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1005,13 +943,11 @@ fn test_feature_parity_comment_structure() {
 #[test]
 #[ignore]
 fn test_jira_invalid_project() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["project", "get", "NONEXISTENT_PROJECT_XYZ"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1021,13 +957,11 @@ fn test_jira_invalid_project() {
 #[test]
 #[ignore]
 fn test_jira_invalid_jql() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "search", "INVALID JQL SYNTAX ==="])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1041,14 +975,12 @@ fn test_jira_invalid_jql() {
 #[test]
 #[ignore]
 fn test_jira_issue_create_with_parent() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create a parent issue as an Epic (Jira hierarchy: Epic → Task → Subtask)
     let parent_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "create",
@@ -1072,7 +1004,7 @@ fn test_jira_issue_create_with_parent() {
     // Create a child Task with --parent pointing to the Epic
     let child_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "create",
@@ -1101,7 +1033,7 @@ fn test_jira_issue_create_with_parent() {
     for key in [&child_key, &parent_key] {
         track()
             .args(["-b", "jira", "--config"])
-            .arg(jira_config_path())
+            .arg(live_config_path())
             .args(["issue", "delete", key])
             .timeout(Duration::from_secs(30))
             .assert()
@@ -1112,14 +1044,12 @@ fn test_jira_issue_create_with_parent() {
 #[test]
 #[ignore]
 fn test_jira_issue_update_with_parent() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create a parent Epic
     let parent_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "create",
@@ -1143,7 +1073,7 @@ fn test_jira_issue_update_with_parent() {
     // Create a standalone Task (no parent)
     let child_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "create", "-p", "SMS", "-s", "Standalone Task"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1158,7 +1088,7 @@ fn test_jira_issue_update_with_parent() {
     // Update the Task to set --parent to the Epic
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "update", &child_key, "--parent", &parent_key])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1168,7 +1098,7 @@ fn test_jira_issue_update_with_parent() {
     for key in [&child_key, &parent_key] {
         track()
             .args(["-b", "jira", "--config"])
-            .arg(jira_config_path())
+            .arg(live_config_path())
             .args(["issue", "delete", key])
             .timeout(Duration::from_secs(30))
             .assert()
@@ -1179,14 +1109,12 @@ fn test_jira_issue_update_with_parent() {
 #[test]
 #[ignore]
 fn test_jira_issue_create_with_parent_json() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create a parent Epic
     let parent_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "create",
@@ -1215,7 +1143,7 @@ fn test_jira_issue_create_with_parent_json() {
 
     let child_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "create", "--json", &json_payload])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1235,7 +1163,7 @@ fn test_jira_issue_create_with_parent_json() {
     for key in [&child_key, &parent_key] {
         track()
             .args(["-b", "jira", "--config"])
-            .arg(jira_config_path())
+            .arg(live_config_path())
             .args(["issue", "delete", key])
             .timeout(Duration::from_secs(30))
             .assert()
@@ -1246,14 +1174,12 @@ fn test_jira_issue_create_with_parent_json() {
 #[test]
 #[ignore]
 fn test_jira_issue_update_with_parent_json() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create a parent Epic
     let parent_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "create",
@@ -1277,7 +1203,7 @@ fn test_jira_issue_update_with_parent_json() {
     // Create a standalone Task
     let child_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "create",
@@ -1301,7 +1227,7 @@ fn test_jira_issue_update_with_parent_json() {
 
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "update", &child_key, "--json", &json_payload])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1311,7 +1237,7 @@ fn test_jira_issue_update_with_parent_json() {
     for key in [&child_key, &parent_key] {
         track()
             .args(["-b", "jira", "--config"])
-            .arg(jira_config_path())
+            .arg(live_config_path())
             .args(["issue", "delete", key])
             .timeout(Duration::from_secs(30))
             .assert()
@@ -1322,14 +1248,12 @@ fn test_jira_issue_update_with_parent_json() {
 #[test]
 #[ignore]
 fn test_jira_issue_create_subtask_with_parent() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create a parent Task (in Jira: Task → Subtask hierarchy)
     let parent_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "create",
@@ -1351,7 +1275,7 @@ fn test_jira_issue_create_subtask_with_parent() {
     // Create a Subtask with --parent pointing to the Task
     let child_output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "create",
@@ -1398,7 +1322,7 @@ fn test_jira_issue_create_subtask_with_parent() {
     for key in [&child_key, &parent_key] {
         track()
             .args(["-b", "jira", "--config"])
-            .arg(jira_config_path())
+            .arg(live_config_path())
             .args(["issue", "delete", key])
             .timeout(Duration::from_secs(30))
             .assert()
@@ -1413,14 +1337,12 @@ fn test_jira_issue_create_subtask_with_parent() {
 #[test]
 #[ignore]
 fn test_jira_article_list_via_confluence() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Jira article commands are backed by Confluence
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["article", "list"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1430,14 +1352,12 @@ fn test_jira_article_list_via_confluence() {
 #[test]
 #[ignore]
 fn test_jira_project_create_not_supported() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Project creation should fail with helpful message
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["project", "create", "-n", "Test Project", "-s", "TEST"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1452,14 +1372,12 @@ fn test_jira_project_create_not_supported() {
 #[test]
 #[ignore]
 fn test_jira_cli_aliases() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Test -b j alias
     track()
         .args(["-b", "j", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["p", "ls"]) // project list aliases
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1468,7 +1386,7 @@ fn test_jira_cli_aliases() {
     // Test i s alias (issue search)
     track()
         .args(["-b", "j", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["i", "s", "project = SMS", "--limit", "1"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1482,13 +1400,11 @@ fn test_jira_cli_aliases() {
 #[test]
 #[ignore]
 fn test_jira_json_output_parseable() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["project", "list"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1511,13 +1427,11 @@ fn test_jira_json_output_parseable() {
 #[test]
 #[ignore]
 fn test_jira_text_output_readable() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["project", "list"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1529,45 +1443,6 @@ fn test_jira_text_output_readable() {
 // ============================================================================
 // Pagination Hint Tests (with mock server)
 // ============================================================================
-
-/// Helper to start a mock server for Jira tests.
-fn start_jira_mock_server(response_body: String) -> (thread::JoinHandle<()>, u16) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind to port");
-    let port = listener.local_addr().unwrap().port();
-
-    let handle = thread::spawn(move || {
-        use std::io::{Read, Write};
-
-        let timeout = Duration::from_secs(3);
-        for stream in listener.incoming().flatten().take(3) {
-            let mut stream = stream;
-            let _ = stream.set_read_timeout(Some(timeout));
-            let mut buffer = [0; 4096];
-            // Read headers
-            let _ = stream.read(&mut buffer);
-
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                response_body.len(),
-                response_body
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-
-            // Draining the request body before closing is important on Windows
-            // to avoid "Connection forcibly closed by remote host" errors (RST).
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-            let mut discard = [0; 1024];
-            while let Ok(n) = stream.read(&mut discard) {
-                if n == 0 {
-                    break;
-                }
-            }
-        }
-    });
-
-    (handle, port)
-}
 
 fn mock_jira_issue(key: &str, summary: &str) -> serde_json::Value {
     serde_json::json!({
@@ -1627,59 +1502,6 @@ token = {:?}
     config_path
 }
 
-fn start_jira_auth_capture_server(
-    response_body: String,
-) -> (thread::JoinHandle<()>, u16, Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind to port");
-    let port = listener.local_addr().unwrap().port();
-    let captured_headers = Arc::new(Mutex::new(Vec::new()));
-    let captured_headers_for_thread = Arc::clone(&captured_headers);
-
-    let handle = thread::spawn(move || {
-        use std::io::{Read, Write};
-
-        let timeout = Duration::from_secs(3);
-        if let Some(stream) = listener.incoming().flatten().next() {
-            let mut stream = stream;
-            let _ = stream.set_read_timeout(Some(timeout));
-            let mut buffer = [0; 4096];
-            if let Ok(size) = stream.read(&mut buffer) {
-                let request = String::from_utf8_lossy(&buffer[..size]);
-                if let Some(auth_header) = request.lines().find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("authorization")
-                        .then(|| value.trim().to_string())
-                }) {
-                    captured_headers_for_thread
-                        .lock()
-                        .unwrap()
-                        .push(auth_header);
-                }
-
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    response_body.len(),
-                    response_body
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
-
-                // Draining the request body before closing is important on Windows
-                // to avoid "Connection forcibly closed by remote host" errors (RST).
-                let _ = stream.shutdown(std::net::Shutdown::Write);
-                let mut discard = [0; 1024];
-                while let Ok(n) = stream.read(&mut discard) {
-                    if n == 0 {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    (handle, port, captured_headers)
-}
-
 #[test]
 fn test_jira_pagination_hint_on_full_page() {
     let dir = temp_dir();
@@ -1694,8 +1516,8 @@ fn test_jira_pagination_hint_on_full_page() {
         ]
     });
 
-    let (_server, port) = start_jira_mock_server(search_response.to_string());
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(search_response.to_string());
+    let port = server.port();
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)
@@ -1720,8 +1542,8 @@ fn test_jira_pagination_hint_on_full_page() {
 fn test_jira_cli_trims_whitespace_in_basic_auth_header() {
     let dir = temp_dir();
     let issue_response = mock_jira_issue("TEST-123", "Whitespace auth proof").to_string();
-    let (server, port, captured_headers) = start_jira_auth_capture_server(issue_response);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::once(Response::ok(issue_response));
+    let port = server.port();
 
     let cfg = write_jira_mock_config_with_credentials(
         &dir,
@@ -1740,9 +1562,12 @@ fn test_jira_cli_trims_whitespace_in_basic_auth_header() {
         .assert()
         .success();
 
-    server.join().unwrap();
+    let requests = server.join();
 
-    let headers = captured_headers.lock().unwrap();
+    let headers: Vec<&str> = requests
+        .iter()
+        .filter_map(|r| r.header("authorization"))
+        .collect();
     assert_eq!(
         headers.len(),
         1,
@@ -1767,8 +1592,8 @@ fn test_jira_no_hint_on_partial_page() {
         ]
     });
 
-    let (_server, port) = start_jira_mock_server(search_response.to_string());
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(search_response.to_string());
+    let port = server.port();
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)
@@ -1798,8 +1623,8 @@ fn test_jira_unlink_text_output() {
     let dir = temp_dir();
     // Jira returns 204 No Content on delete link — mock returns 200 which is also fine
     let mock_response = String::new();
-    let (_server, port) = start_jira_mock_server(mock_response);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_response);
+    let port = server.port();
 
     let cfg = write_jira_mock_config(&dir, port);
     track_in(&dir)
@@ -1818,8 +1643,8 @@ fn test_jira_unlink_text_output() {
 fn test_jira_unlink_json_output() {
     let dir = temp_dir();
     let mock_response = String::new();
-    let (_server, port) = start_jira_mock_server(mock_response);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_response);
+    let port = server.port();
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)
@@ -1849,8 +1674,8 @@ fn test_jira_link_depends_text_output() {
     let dir = temp_dir();
     // Jira returns 201 Created on POST /rest/api/3/issueLink
     let mock_response = String::new();
-    let (_server, port) = start_jira_mock_server(mock_response);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_response);
+    let port = server.port();
 
     let cfg = write_jira_mock_config(&dir, port);
     track_in(&dir)
@@ -1869,8 +1694,8 @@ fn test_jira_link_depends_text_output() {
 fn test_jira_link_depends_json_output() {
     let dir = temp_dir();
     let mock_response = String::new();
-    let (_server, port) = start_jira_mock_server(mock_response);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_response);
+    let port = server.port();
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)
@@ -1896,8 +1721,8 @@ fn test_jira_link_depends_json_output() {
 fn test_jira_link_relates_text_output() {
     let dir = temp_dir();
     let mock_response = String::new();
-    let (_server, port) = start_jira_mock_server(mock_response);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_response);
+    let port = server.port();
 
     let cfg = write_jira_mock_config(&dir, port);
     track_in(&dir)
@@ -1914,8 +1739,8 @@ fn test_jira_link_relates_text_output() {
 fn test_jira_link_duplicates_json_output() {
     let dir = temp_dir();
     let mock_response = String::new();
-    let (_server, port) = start_jira_mock_server(mock_response);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_response);
+    let port = server.port();
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)
@@ -1939,8 +1764,8 @@ fn test_jira_link_custom_type_passthrough() {
     let dir = temp_dir();
     // Custom/unknown link types should pass through to the backend
     let mock_response = String::new();
-    let (_server, port) = start_jira_mock_server(mock_response);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_response);
+    let port = server.port();
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)
@@ -1984,8 +1809,8 @@ fn test_jira_link_with_config_mappings() {
     // Even with custom mappings, the CLI-level behavior is the same
     // (the mapping happens inside the backend, transparent to the user)
     let mock_response = String::new();
-    let (_server, port) = start_jira_mock_server(mock_response);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_response);
+    let port = server.port();
 
     let cfg = write_jira_mock_config_with_mappings(&dir, port);
     let output = track_in(&dir)
@@ -2012,14 +1837,12 @@ fn test_jira_link_with_config_mappings() {
 #[test]
 #[ignore]
 fn test_jira_live_link_depends() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create two issues
     let create1 = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "create", "-p", "SMS", "-s", "Depends Link Test 1"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -2030,7 +1853,7 @@ fn test_jira_live_link_depends() {
 
     let create2 = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "create", "-p", "SMS", "-s", "Depends Link Test 2"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -2048,7 +1871,7 @@ fn test_jira_live_link_depends() {
     // The config has [jira.link_mappings] depends = "Blocks", confirming the mapping is used
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "link", &key1, &key2, "-t", "depends"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -2059,7 +1882,7 @@ fn test_jira_live_link_depends() {
     for key in [&key1, &key2] {
         track()
             .args(["-b", "jira", "--config"])
-            .arg(jira_config_path())
+            .arg(live_config_path())
             .args(["issue", "delete", key])
             .timeout(Duration::from_secs(30))
             .assert()
@@ -2070,14 +1893,12 @@ fn test_jira_live_link_depends() {
 #[test]
 #[ignore]
 fn test_jira_live_link_duplicates() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create two issues
     let create1 = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "create",
@@ -2095,7 +1916,7 @@ fn test_jira_live_link_duplicates() {
 
     let create2 = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args([
             "issue",
             "create",
@@ -2119,7 +1940,7 @@ fn test_jira_live_link_duplicates() {
     // Link with "duplicates" — should create a "Duplicate" link
     track()
         .args(["-b", "jira", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["issue", "link", &key1, &key2, "-t", "duplicates"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -2130,7 +1951,7 @@ fn test_jira_live_link_duplicates() {
     for key in [&key1, &key2] {
         track()
             .args(["-b", "jira", "--config"])
-            .arg(jira_config_path())
+            .arg(live_config_path())
             .args(["issue", "delete", key])
             .timeout(Duration::from_secs(30))
             .assert()
@@ -2145,13 +1966,11 @@ fn test_jira_live_link_duplicates() {
 #[test]
 #[ignore]
 fn test_jira_project_fields_includes_custom_fields() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["project", "fields", "SMS"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -2180,13 +1999,11 @@ fn test_jira_project_fields_includes_custom_fields() {
 #[test]
 #[ignore]
 fn test_jira_project_fields_shows_field_ids() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track()
         .args(["-b", "jira", "-o", "json", "--config"])
-        .arg(jira_config_path())
+        .arg(live_config_path())
         .args(["project", "fields", "SMS"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -2231,83 +2048,26 @@ fn mock_jira_issue_with_id(id: &str, key: &str, summary: &str) -> serde_json::Va
 fn start_jira_paged_mock_server(
     pages_by_token: Vec<(Option<&'static str>, String)>,
     max_requests: usize,
-) -> (thread::JoinHandle<()>, u16, Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind to port");
-    let port = listener.local_addr().unwrap().port();
-    let captured_targets = Arc::new(Mutex::new(Vec::new()));
-    let captured_for_thread = Arc::clone(&captured_targets);
-
-    let handle = thread::spawn(move || {
-        use std::io::{Read, Write};
-
-        let timeout = Duration::from_secs(3);
-        for stream in listener.incoming().flatten().take(max_requests) {
-            let mut stream = stream;
-            let _ = stream.set_read_timeout(Some(timeout));
-            let mut buffer = [0; 4096];
-            let size = stream.read(&mut buffer).unwrap_or(0);
-            let request = String::from_utf8_lossy(&buffer[..size]);
-
-            // Request line: "GET /rest/api/3/search/jql?... HTTP/1.1"
-            let target = request
-                .lines()
-                .next()
-                .and_then(|line| line.split_whitespace().nth(1))
-                .unwrap_or("")
-                .to_string();
-            captured_for_thread.lock().unwrap().push(target.clone());
-
-            let token = target.split_once('?').and_then(|(_, query)| {
-                query
-                    .split('&')
-                    .find_map(|part| part.strip_prefix("nextPageToken=").map(str::to_string))
-            });
-
-            // Only /search/jql is token-paged; other probes (e.g. /field)
-            // get a 404, which the backend tolerates.
-            let body = if target.contains("/search/jql") {
-                pages_by_token
-                    .iter()
-                    .find(|(expected, _)| *expected == token.as_deref())
-                    .map(|(_, body)| body.as_str())
-            } else {
-                None
-            };
-
-            let response = match body {
-                Some(body) => format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                ),
-                None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    .to_string(),
-            };
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-
-            // Draining the request body before closing is important on Windows
-            // to avoid "Connection forcibly closed by remote host" errors (RST).
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-            let mut discard = [0; 1024];
-            while let Ok(n) = stream.read(&mut discard) {
-                if n == 0 {
-                    break;
-                }
-            }
+) -> MockHttp {
+    MockHttp::start(max_requests, move |r| {
+        // Only /search/jql is token-paged; other probes (e.g. /field)
+        // get a 404, which the backend tolerates.
+        if !r.target.contains("/search/jql") {
+            return Response::not_found();
         }
-    });
-
-    (handle, port, captured_targets)
+        let token = r.query_param("nextPageToken");
+        pages_by_token
+            .iter()
+            .find(|(expected, _)| *expected == token)
+            .map_or_else(Response::not_found, |(_, body)| Response::ok(body.as_str()))
+    })
 }
 
-fn search_jql_requests(captured: &Mutex<Vec<String>>) -> Vec<String> {
-    captured
-        .lock()
-        .unwrap()
+fn search_jql_requests(requests: &[Request]) -> Vec<String> {
+    requests
         .iter()
+        .map(|r| r.target.clone())
         .filter(|t| t.contains("/search/jql"))
-        .cloned()
         .collect()
 }
 
@@ -2352,8 +2112,8 @@ fn test_jira_search_all_walks_token_chain() {
     ];
 
     // 3 search pages + headroom for non-search probes (/field etc.)
-    let (_server, port, captured) = start_jira_paged_mock_server(pages, 6);
-    thread::sleep(Duration::from_millis(50));
+    let server = start_jira_paged_mock_server(pages, 6);
+    let port = server.port();
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)
@@ -2378,7 +2138,7 @@ fn test_jira_search_all_walks_token_chain() {
         "expected every issue exactly once, in page order"
     );
 
-    let requests = search_jql_requests(&captured);
+    let requests = search_jql_requests(&server.requests());
     assert_eq!(
         requests.len(),
         3,
@@ -2418,8 +2178,8 @@ fn test_jira_search_all_fails_loudly_on_stalled_pagination() {
     .to_string();
     let pages = vec![(None, same_page.clone()), (Some("tok-1"), same_page)];
 
-    let (_server, port, _captured) = start_jira_paged_mock_server(pages, 4);
-    thread::sleep(Duration::from_millis(50));
+    let server = start_jira_paged_mock_server(pages, 4);
+    let port = server.port();
 
     let cfg = write_jira_mock_config(&dir, port);
     track_in(&dir)
@@ -2461,8 +2221,8 @@ fn test_jira_search_skip_shifts_window() {
         ),
     ];
 
-    let (_server, port, _captured) = start_jira_paged_mock_server(pages, 4);
-    thread::sleep(Duration::from_millis(50));
+    let server = start_jira_paged_mock_server(pages, 4);
+    let port = server.port();
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)
@@ -2529,8 +2289,8 @@ fn mock_changelog_body() -> String {
 #[test]
 fn test_jira_issue_history_json_envelope_orders_newest_first() {
     let dir = temp_dir();
-    let (_server, port) = start_jira_mock_server(mock_changelog_body());
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_changelog_body());
+    let port = server.port();
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)
@@ -2567,8 +2327,8 @@ fn test_jira_issue_history_json_envelope_orders_newest_first() {
 #[test]
 fn test_jira_issue_history_field_filter() {
     let dir = temp_dir();
-    let (_server, port) = start_jira_mock_server(mock_changelog_body());
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_changelog_body());
+    let port = server.port();
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)
@@ -2592,8 +2352,8 @@ fn test_jira_issue_history_field_filter() {
 #[test]
 fn test_jira_issue_history_since_filter_excludes_old() {
     let dir = temp_dir();
-    let (_server, port) = start_jira_mock_server(mock_changelog_body());
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(mock_changelog_body());
+    let port = server.port();
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)

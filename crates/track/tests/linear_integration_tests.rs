@@ -13,22 +13,13 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
-use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod common;
-use common::{track, workspace_root};
+use common::{live_config_path, track};
 
 const LINEAR_TEAM: &str = "ORE";
 const LINEAR_PROJECT: &str = "Track CLI";
-
-fn repo_config_path() -> PathBuf {
-    workspace_root().join(".track.toml")
-}
-
-fn config_exists() -> bool {
-    repo_config_path().exists()
-}
 
 fn unique_summary(prefix: &str) -> String {
     let ts = SystemTime::now()
@@ -57,7 +48,7 @@ fn add_linear_env(cmd: &mut assert_cmd::Command) {
 fn track_linear_json() -> assert_cmd::Command {
     let mut cmd = track();
     cmd.args(["-b", "linear", "-o", "json", "--config"])
-        .arg(repo_config_path());
+        .arg(live_config_path());
     add_linear_env(&mut cmd);
     cmd
 }
@@ -65,7 +56,7 @@ fn track_linear_json() -> assert_cmd::Command {
 fn track_linear() -> assert_cmd::Command {
     let mut cmd = track();
     cmd.args(["-b", "linear", "--config"])
-        .arg(repo_config_path());
+        .arg(live_config_path());
     add_linear_env(&mut cmd);
     cmd
 }
@@ -165,9 +156,7 @@ fn link_id_matching(full_issue: &Value, link_type: &str, other_issue: &str) -> O
 #[test]
 #[ignore]
 fn test_linear_config_test_command() -> Result<()> {
-    if !config_exists() {
-        return Ok(());
-    }
+    require_live_config!(Ok(()));
 
     let mut cmd = track_linear();
     cmd.args(["config", "test"]);
@@ -178,9 +167,7 @@ fn test_linear_config_test_command() -> Result<()> {
 #[test]
 #[ignore]
 fn test_linear_project_list_get_and_fields() -> Result<()> {
-    if !config_exists() {
-        return Ok(());
-    }
+    require_live_config!(Ok(()));
 
     let mut cmd = track_linear_json();
     cmd.args(["project", "list"]);
@@ -222,9 +209,7 @@ fn test_linear_project_list_get_and_fields() -> Result<()> {
 #[test]
 #[ignore]
 fn test_linear_issue_search_read_only() -> Result<()> {
-    if !config_exists() {
-        return Ok(());
-    }
+    require_live_config!(Ok(()));
 
     let mut cmd = track_linear_json();
     cmd.args([
@@ -258,9 +243,7 @@ fn test_linear_issue_search_read_only() -> Result<()> {
 #[test]
 #[ignore]
 fn test_linear_tag_lifecycle() -> Result<()> {
-    if !config_exists() {
-        return Ok(());
-    }
+    require_live_config!(Ok(()));
 
     let label = unique_slug("label");
     let renamed = format!("{label}-renamed");
@@ -320,9 +303,7 @@ fn test_linear_tag_lifecycle() -> Result<()> {
 #[test]
 #[ignore]
 fn test_linear_issue_lifecycle_fields_comments_states_and_delete() -> Result<()> {
-    if !config_exists() {
-        return Ok(());
-    }
+    require_live_config!(Ok(()));
 
     let summary = unique_summary("issue");
     let updated_summary = format!("{summary} updated");
@@ -441,9 +422,7 @@ fn test_linear_issue_lifecycle_fields_comments_states_and_delete() -> Result<()>
 #[test]
 #[ignore]
 fn test_linear_parent_relation_link_unlink_and_delete() -> Result<()> {
-    if !config_exists() {
-        return Ok(());
-    }
+    require_live_config!(Ok(()));
 
     let mut issues_to_cleanup = Vec::new();
 

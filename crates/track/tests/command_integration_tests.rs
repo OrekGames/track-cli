@@ -5,12 +5,11 @@
 
 use predicates::prelude::*;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::io::Write;
 use std::path::Path;
-use std::thread;
 
 mod common;
+use common::http::{MockHttp, Response};
 use common::{
     copy_scenario, mock_call_methods, mock_calls, parse_json_stdout, temp_dir, track, track_in,
     track_mock,
@@ -23,24 +22,6 @@ use common::{
 /// Write a minimal .track.toml in the given directory.
 fn write_config(dir: &Path, content: &str) {
     fs::write(dir.join(".track.toml"), content).unwrap();
-}
-
-fn start_one_request_json_server(body: &'static str) -> (thread::JoinHandle<()>, String) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut buffer = [0; 2048];
-        let _ = stream.read(&mut buffer);
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        stream.write_all(response.as_bytes()).unwrap();
-    });
-
-    (handle, format!("http://{}", addr))
 }
 
 fn add_second_basic_issue(scenario: &Path) {
@@ -722,9 +703,10 @@ fn test_init_github_requires_project() {
 #[test]
 fn test_init_github_writes_backend_specific_config() {
     let dir = temp_dir();
-    let (server, url) = start_one_request_json_server(
+    let server = MockHttp::once(Response::ok(
         r#"{"id":1,"name":"repo","full_name":"owner/repo","description":null,"owner":{"login":"owner","id":2}}"#,
-    );
+    ));
+    let url = server.url();
 
     track_in(&dir)
         .args([
@@ -740,7 +722,7 @@ fn test_init_github_writes_backend_specific_config() {
         ])
         .assert()
         .success();
-    server.join().unwrap();
+    server.join();
 
     let content = fs::read_to_string(dir.join(".track.toml")).unwrap();
     assert!(content.contains("backend = \"github\""));
@@ -773,9 +755,10 @@ fn test_init_gitlab_requires_project() {
 #[test]
 fn test_init_gitlab_writes_backend_specific_config() {
     let dir = temp_dir();
-    let (server, url) = start_one_request_json_server(
+    let server = MockHttp::once(Response::ok(
         r#"{"id":42,"name":"project","name_with_namespace":"group / project","path":"project","path_with_namespace":"group/project","description":null,"web_url":"https://gitlab.example/group/project"}"#,
-    );
+    ));
+    let url = server.url();
 
     track_in(&dir)
         .args([
@@ -791,7 +774,7 @@ fn test_init_gitlab_writes_backend_specific_config() {
         ])
         .assert()
         .success();
-    server.join().unwrap();
+    server.join();
 
     let content = fs::read_to_string(dir.join(".track.toml")).unwrap();
     assert!(content.contains("backend = \"gitlab\""));

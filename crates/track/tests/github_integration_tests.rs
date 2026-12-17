@@ -15,52 +15,24 @@
 
 use predicates::prelude::*;
 use serde_json::Value;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::thread;
 use std::time::Duration;
 
 mod common;
-use common::{temp_dir, track, track_in, workspace_root};
-
-/// Get the path to the .track.toml config file at project root
-fn config_path() -> PathBuf {
-    workspace_root().join(".track.toml")
-}
-
-/// Check if the config file exists (skip tests if not)
-fn config_exists() -> bool {
-    config_path().exists()
-}
+use common::http::MockHttp;
+use common::{attachment_file, live_config_path, temp_dir, track, track_in, track_live};
 
 /// The project identifier for issue creation (owner/repo from .track.toml)
 const GITHUB_PROJECT: &str = "OrekGames/track-cli";
 
-fn temp_attachment_file(prefix: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "track-github-{prefix}-{}-attachment.txt",
-        std::process::id()
-    ));
-    std::fs::write(&path, b"attachment test content").expect("failed to write attachment file");
-    path
-}
-
 /// Helper to build a track command with GitHub backend and config
 fn track_github() -> assert_cmd::Command {
-    let mut cmd = track();
-    cmd.args(["-b", "github", "--config"])
-        .arg(config_path())
-        .timeout(Duration::from_secs(30));
-    cmd
+    track_live(Some("github"), false)
 }
 
 /// Helper to build a track command with GitHub backend, JSON output, and config
 fn track_github_json() -> assert_cmd::Command {
-    let mut cmd = track();
-    cmd.args(["-b", "github", "-o", "json", "--config"])
-        .arg(config_path())
-        .timeout(Duration::from_secs(30));
-    cmd
+    track_live(Some("github"), true)
 }
 
 /// Check if the GitHub token has write access to Issues.
@@ -114,10 +86,7 @@ fn has_write_access() -> bool {
 #[test]
 #[ignore]
 fn test_github_config_test_command() {
-    if !config_exists() {
-        eprintln!("Skipping: .track.toml not found");
-        return;
-    }
+    require_live_config!();
 
     track_github()
         .args(["config", "test"])
@@ -133,9 +102,7 @@ fn test_github_config_test_command() {
 #[test]
 #[ignore]
 fn test_github_project_list() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_github_json()
         .args(["project", "list"])
@@ -165,9 +132,7 @@ fn test_github_project_list() {
 #[test]
 #[ignore]
 fn test_github_project_list_text_output() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track_github()
         .args(["project", "list"])
@@ -179,9 +144,7 @@ fn test_github_project_list_text_output() {
 #[test]
 #[ignore]
 fn test_github_project_get() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_github_json()
         .args(["project", "get", "OrekGames/track-cli"])
@@ -201,9 +164,7 @@ fn test_github_project_get() {
 #[test]
 #[ignore]
 fn test_github_project_get_repo_name_only() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Should resolve just repo name using configured owner
     let output = track_github_json()
@@ -223,9 +184,7 @@ fn test_github_project_get_repo_name_only() {
 #[test]
 #[ignore]
 fn test_github_project_custom_fields() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // GitHub returns standard custom fields (Status, Priority, Assignee)
     let output = track_github_json()
@@ -249,9 +208,7 @@ fn test_github_project_custom_fields() {
 #[test]
 #[ignore]
 fn test_github_issue_search() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_github_json()
         .args(["issue", "search", "is:open", "--limit", "5"])
@@ -270,9 +227,7 @@ fn test_github_issue_search() {
 #[test]
 #[ignore]
 fn test_github_issue_search_closed() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track_github_json()
         .args(["issue", "search", "is:closed", "--limit", "5"])
@@ -283,9 +238,7 @@ fn test_github_issue_search_closed() {
 #[test]
 #[ignore]
 fn test_github_issue_search_by_label() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Search with label filter
     track_github_json()
@@ -297,9 +250,7 @@ fn test_github_issue_search_by_label() {
 #[test]
 #[ignore]
 fn test_github_issue_search_pagination() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Test pagination with skip
     track_github_json()
@@ -315,7 +266,8 @@ fn test_github_issue_search_pagination() {
 #[test]
 #[ignore]
 fn test_github_issue_create_get_and_close() {
-    if !config_exists() || !has_write_access() {
+    require_live_config!();
+    if !has_write_access() {
         return;
     }
 
@@ -401,7 +353,8 @@ fn test_github_issue_create_get_and_close() {
 #[test]
 #[ignore]
 fn test_github_issue_update() {
-    if !config_exists() || !has_write_access() {
+    require_live_config!();
+    if !has_write_access() {
         return;
     }
 
@@ -468,7 +421,8 @@ fn test_github_issue_update() {
 #[test]
 #[ignore]
 fn test_github_issue_create_with_labels() {
-    if !config_exists() || !has_write_access() {
+    require_live_config!();
+    if !has_write_access() {
         return;
     }
 
@@ -521,7 +475,8 @@ fn test_github_issue_create_with_labels() {
 #[test]
 #[ignore]
 fn test_github_issue_get_shortcut() {
-    if !config_exists() || !has_write_access() {
+    require_live_config!();
+    if !has_write_access() {
         return;
     }
 
@@ -569,9 +524,7 @@ fn test_github_issue_get_shortcut() {
 #[test]
 #[ignore]
 fn test_github_issue_get_not_found() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track_github()
         .args(["issue", "get", "999999"])
@@ -587,7 +540,8 @@ fn test_github_issue_get_not_found() {
 #[test]
 #[ignore]
 fn test_github_issue_get_with_full_flag() {
-    if !config_exists() || !has_write_access() {
+    require_live_config!();
+    if !has_write_access() {
         return;
     }
 
@@ -637,7 +591,8 @@ fn test_github_issue_get_with_full_flag() {
 #[test]
 #[ignore]
 fn test_github_issue_comments() {
-    if !config_exists() || !has_write_access() {
+    require_live_config!();
+    if !has_write_access() {
         return;
     }
 
@@ -729,7 +684,8 @@ fn test_github_issue_comments() {
 #[test]
 #[ignore]
 fn test_github_tags_create_and_delete() {
-    if !config_exists() || !has_write_access() {
+    require_live_config!();
+    if !has_write_access() {
         return;
     }
 
@@ -803,7 +759,8 @@ fn test_github_tags_create_and_delete() {
 #[test]
 #[ignore]
 fn test_github_tags_update() {
-    if !config_exists() || !has_write_access() {
+    require_live_config!();
+    if !has_write_access() {
         return;
     }
 
@@ -852,9 +809,7 @@ fn test_github_tags_update() {
 #[test]
 #[ignore]
 fn test_github_tags_list() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_github_json()
         .args(["tags", "list"])
@@ -880,9 +835,7 @@ fn test_github_tags_list() {
 #[test]
 #[ignore]
 fn test_github_tags_list_text_output() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track_github().args(["tags", "list"]).assert().success();
 }
@@ -894,7 +847,8 @@ fn test_github_tags_list_text_output() {
 #[test]
 #[ignore]
 fn test_github_issue_links_returns_empty() {
-    if !config_exists() || !has_write_access() {
+    require_live_config!();
+    if !has_write_access() {
         return;
     }
 
@@ -946,9 +900,7 @@ fn test_github_issue_links_returns_empty() {
 #[test]
 #[ignore]
 fn test_github_link_issues_not_supported() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Linking issues should fail with a helpful message
     track_github()
@@ -963,7 +915,8 @@ fn test_github_link_issues_not_supported() {
 #[test]
 #[ignore]
 fn test_github_issue_link_subtask() {
-    if !config_exists() || !has_write_access() {
+    require_live_config!();
+    if !has_write_access() {
         return;
     }
 
@@ -1040,7 +993,8 @@ fn test_github_issue_link_subtask() {
 #[test]
 #[ignore]
 fn test_github_issue_link_parent() {
-    if !config_exists() || !has_write_access() {
+    require_live_config!();
+    if !has_write_access() {
         return;
     }
 
@@ -1121,9 +1075,7 @@ fn test_github_issue_link_parent() {
 #[test]
 #[ignore]
 fn test_github_delete_issue_not_supported() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Deleting issues should fail with a helpful message
     track_github()
@@ -1136,11 +1088,9 @@ fn test_github_delete_issue_not_supported() {
 #[test]
 #[ignore]
 fn test_github_issue_attachment_upload_not_supported() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
-    let file = temp_attachment_file("issue");
+    let file = attachment_file("github", "issue");
 
     track_github()
         .args(["issue", "attach", "1"])
@@ -1161,9 +1111,7 @@ fn test_github_issue_attachment_upload_not_supported() {
 #[test]
 #[ignore]
 fn test_github_wiki_article_commands() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Use a timestamp-based title so the derived slug is unique per run
     let ts = std::time::SystemTime::now()
@@ -1227,9 +1175,7 @@ fn test_github_wiki_article_commands() {
 #[test]
 #[ignore]
 fn test_github_project_create_not_supported() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Project creation should fail with helpful message
     track_github()
@@ -1242,7 +1188,8 @@ fn test_github_project_create_not_supported() {
 #[test]
 #[ignore]
 fn test_github_create_issue_with_parent() {
-    if !config_exists() || !has_write_access() {
+    require_live_config!();
+    if !has_write_access() {
         return;
     }
 
@@ -1310,7 +1257,8 @@ fn test_github_create_issue_with_parent() {
 #[test]
 #[ignore]
 fn test_github_update_issue_with_parent() {
-    if !config_exists() || !has_write_access() {
+    require_live_config!();
+    if !has_write_access() {
         return;
     }
 
@@ -1384,7 +1332,8 @@ fn test_github_update_issue_with_parent() {
 #[test]
 #[ignore]
 fn test_github_issue_structure() {
-    if !config_exists() || !has_write_access() {
+    require_live_config!();
+    if !has_write_access() {
         return;
     }
 
@@ -1450,9 +1399,7 @@ fn test_github_issue_structure() {
 #[test]
 #[ignore]
 fn test_github_project_structure() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_github_json()
         .args(["project", "list"])
@@ -1483,14 +1430,12 @@ fn test_github_project_structure() {
 #[test]
 #[ignore]
 fn test_github_cli_aliases() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Test -b gh alias
     let mut cmd = track();
     cmd.args(["-b", "gh", "-o", "json", "--config"])
-        .arg(config_path())
+        .arg(live_config_path())
         .args(["p", "ls"]) // project list aliases
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1499,7 +1444,7 @@ fn test_github_cli_aliases() {
     // Test i s alias (issue search)
     let mut cmd = track();
     cmd.args(["-b", "gh", "--config"])
-        .arg(config_path())
+        .arg(live_config_path())
         .args(["i", "s", "is:open", "--limit", "1"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1513,9 +1458,7 @@ fn test_github_cli_aliases() {
 #[test]
 #[ignore]
 fn test_github_json_output_parseable() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_github_json()
         .args(["project", "list"])
@@ -1539,9 +1482,7 @@ fn test_github_json_output_parseable() {
 #[test]
 #[ignore]
 fn test_github_text_output_readable() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track_github()
         .args(["project", "list"])
@@ -1557,9 +1498,7 @@ fn test_github_text_output_readable() {
 #[test]
 #[ignore]
 fn test_github_invalid_project() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track_github()
         .args(["project", "get", "nonexistent-org/nonexistent-repo-xyz"])
@@ -1570,9 +1509,7 @@ fn test_github_invalid_project() {
 #[test]
 #[ignore]
 fn test_github_invalid_issue_id() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track_github()
         .args(["issue", "get", "not-a-number"])
@@ -1584,46 +1521,6 @@ fn test_github_invalid_issue_id() {
 // ============================================================================
 // Pagination Hint Tests (with mock server)
 // ============================================================================
-
-/// Helper to start a mock server that responds to any request with the given body.
-/// Returns the join handle and port.
-fn start_github_mock_server(response_body: String) -> (thread::JoinHandle<()>, u16) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind to port");
-    let port = listener.local_addr().unwrap().port();
-
-    let handle = thread::spawn(move || {
-        use std::io::{Read, Write};
-
-        let timeout = Duration::from_secs(3);
-        for stream in listener.incoming().flatten().take(3) {
-            let mut stream = stream;
-            let _ = stream.set_read_timeout(Some(timeout));
-            let mut buffer = [0; 4096];
-            // Read headers
-            let _ = stream.read(&mut buffer);
-
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                response_body.len(),
-                response_body
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-
-            // Draining the request body before closing is important on Windows
-            // to avoid "Connection forcibly closed by remote host" errors (RST).
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-            let mut discard = [0; 1024];
-            while let Ok(n) = stream.read(&mut discard) {
-                if n == 0 {
-                    break;
-                }
-            }
-        }
-    });
-
-    (handle, port)
-}
 
 fn mock_github_issue_json(number: u64, title: &str) -> serde_json::Value {
     serde_json::json!({
@@ -1676,8 +1573,8 @@ fn test_github_pagination_hint_on_full_page() {
         ]
     });
 
-    let (_server, port) = start_github_mock_server(search_response.to_string());
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(search_response.to_string());
+    let port = server.port();
 
     let dir = temp_dir();
     let cfg = write_github_mock_config(&dir, port);
@@ -1710,8 +1607,8 @@ fn test_github_no_hint_on_partial_page() {
         ]
     });
 
-    let (_server, port) = start_github_mock_server(search_response.to_string());
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(search_response.to_string());
+    let port = server.port();
 
     let dir = temp_dir();
     let cfg = write_github_mock_config(&dir, port);
@@ -1772,8 +1669,8 @@ fn test_github_strict_validation_refuses_what_github_would_drop() {
 fn test_github_strict_validation_takes_the_state_shorthand() {
     let mut closed = mock_github_issue_json(42, "Issue 42");
     closed["state"] = "closed".into();
-    let (_server, port) = start_github_mock_server(closed.to_string());
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::json(closed.to_string());
+    let port = server.port();
 
     // State is GitHub's Status, and `done` is how it spells closed.
     let dir = temp_dir();

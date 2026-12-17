@@ -9,6 +9,8 @@
 
 #![allow(dead_code)]
 
+pub mod http;
+
 use assert_cmd::Command;
 use assert_cmd::cargo::cargo_bin_cmd;
 use serde_json::Value;
@@ -17,6 +19,7 @@ use std::fs;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::time::Duration;
 use tempfile::TempDir;
 
 // =============================================================================
@@ -154,6 +157,13 @@ pub fn track_mock(dir: &Path, scenario: &Path) -> Command {
     cmd
 }
 
+/// [`track_mock`] with `DEMO` as the default project.
+pub fn track_mock_demo(dir: &Path, scenario: &Path) -> Command {
+    let mut cmd = track_mock(dir, scenario);
+    cmd.env("TRACKER_DEFAULT_PROJECT", "DEMO");
+    cmd
+}
+
 // =============================================================================
 // Temporary directories
 // =============================================================================
@@ -279,6 +289,17 @@ pub fn parse_json_stdout(output: &Output) -> Value {
         .unwrap_or_else(|e| panic!("stdout is not valid JSON ({e}): {stdout}"))
 }
 
+/// `bytes` (a command's stdout, say) parsed as JSON. Panics with the text if
+/// it is not JSON.
+pub fn parse_json_bytes(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).unwrap_or_else(|e| {
+        panic!(
+            "output is not valid JSON ({e}): {}",
+            String::from_utf8_lossy(bytes)
+        )
+    })
+}
+
 /// Run `cmd`, which must succeed, and return its stdout.
 pub fn stdout_of(cmd: &mut Command) -> String {
     let output = cmd.output().unwrap();
@@ -288,4 +309,69 @@ pub fn stdout_of(cmd: &mut Command) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
+}
+
+// =============================================================================
+// Live backends
+// =============================================================================
+//
+// The `#[ignore]`d live tests read the real backends' settings from
+// `.track.toml` at the workspace root, and pass without doing anything when
+// it is missing.
+
+/// The live tests' config: `.track.toml` at the workspace root.
+pub fn live_config_path() -> PathBuf {
+    workspace_root().join(".track.toml")
+}
+
+/// Whether [`live_config_path`] exists.
+pub fn live_config_exists() -> bool {
+    live_config_path().exists()
+}
+
+/// Return from the calling test, after saying so on stderr, when the live
+/// tests' config ([`live_config_path`]) is missing. In a test that returns a
+/// value, pass the value to return: `require_live_config!(Ok(()))`.
+#[macro_export]
+macro_rules! require_live_config {
+    () => {
+        $crate::require_live_config!(())
+    };
+    ($ret:expr) => {
+        if !$crate::common::live_config_exists() {
+            eprintln!(
+                "Skipping: {} not found",
+                $crate::common::live_config_path().display()
+            );
+            return $ret;
+        }
+    };
+}
+
+/// A file with some text to attach, named for `backend` (`github`, ...),
+/// `prefix` and this process, in the system's temporary directory.
+pub fn attachment_file(backend: &str, prefix: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "track-{backend}-{prefix}-{}-attachment.txt",
+        std::process::id()
+    ));
+    fs::write(&path, b"attachment test content").expect("failed to write attachment file");
+    path
+}
+
+/// [`track`] against a live backend: `-b backend` when one is given (without
+/// one, the config's default backend), `-o json` when `json`, the live config,
+/// and a 30-second timeout.
+pub fn track_live(backend: Option<&str>, json: bool) -> Command {
+    let mut cmd = track();
+    if let Some(backend) = backend {
+        cmd.args(["-b", backend]);
+    }
+    if json {
+        cmd.args(["-o", "json"]);
+    }
+    cmd.arg("--config")
+        .arg(live_config_path())
+        .timeout(Duration::from_secs(30));
+    cmd
 }
