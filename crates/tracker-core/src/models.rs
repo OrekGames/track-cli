@@ -509,74 +509,19 @@ pub enum CustomFieldType {
 }
 
 impl CustomFieldType {
-    /// Convert to YouTrack field type ID
-    pub fn to_youtrack_id(&self) -> &'static str {
-        match self {
-            CustomFieldType::SingleEnum => "enum[1]",
-            CustomFieldType::MultiEnum => "enum[*]",
-            CustomFieldType::State => "state[1]",
-            CustomFieldType::Text => "text[1]",
-            CustomFieldType::Date => "date",
-            CustomFieldType::Integer => "integer",
-            CustomFieldType::Float => "float",
-            CustomFieldType::Period => "period",
-        }
-    }
-
-    /// Convert to YouTrack project custom field $type name
-    pub fn to_project_custom_field_type(&self) -> &'static str {
-        match self {
-            CustomFieldType::SingleEnum => "EnumProjectCustomField",
-            CustomFieldType::MultiEnum => "EnumProjectCustomField",
-            CustomFieldType::State => "StateProjectCustomField",
-            CustomFieldType::Text => "TextProjectCustomField",
-            CustomFieldType::Date => "DateProjectCustomField",
-            CustomFieldType::Integer => "SimpleProjectCustomField",
-            CustomFieldType::Float => "SimpleProjectCustomField",
-            CustomFieldType::Period => "PeriodProjectCustomField",
-        }
-    }
-
     /// Parse from string representation
     pub fn parse(s: &str) -> Option<Self> {
-        if s.eq_ignore_ascii_case("enum")
-            || s.eq_ignore_ascii_case("single-enum")
-            || s.eq_ignore_ascii_case("singleenum")
-        {
-            Some(CustomFieldType::SingleEnum)
-        } else if s.eq_ignore_ascii_case("multi-enum") || s.eq_ignore_ascii_case("multienum") {
-            Some(CustomFieldType::MultiEnum)
-        } else if s.eq_ignore_ascii_case("state") {
-            Some(CustomFieldType::State)
-        } else if s.eq_ignore_ascii_case("text") {
-            Some(CustomFieldType::Text)
-        } else if s.eq_ignore_ascii_case("date") {
-            Some(CustomFieldType::Date)
-        } else if s.eq_ignore_ascii_case("integer") || s.eq_ignore_ascii_case("int") {
-            Some(CustomFieldType::Integer)
-        } else if s.eq_ignore_ascii_case("float") {
-            Some(CustomFieldType::Float)
-        } else if s.eq_ignore_ascii_case("period") {
-            Some(CustomFieldType::Period)
-        } else {
-            None
+        match s.to_ascii_lowercase().as_str() {
+            "enum" | "single-enum" | "singleenum" => Some(CustomFieldType::SingleEnum),
+            "multi-enum" | "multienum" => Some(CustomFieldType::MultiEnum),
+            "state" => Some(CustomFieldType::State),
+            "text" => Some(CustomFieldType::Text),
+            "date" => Some(CustomFieldType::Date),
+            "integer" | "int" => Some(CustomFieldType::Integer),
+            "float" => Some(CustomFieldType::Float),
+            "period" => Some(CustomFieldType::Period),
+            _ => None,
         }
-    }
-}
-
-impl std::fmt::Display for CustomFieldType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            CustomFieldType::SingleEnum => "enum",
-            CustomFieldType::MultiEnum => "multi-enum",
-            CustomFieldType::State => "state",
-            CustomFieldType::Text => "text",
-            CustomFieldType::Date => "date",
-            CustomFieldType::Integer => "integer",
-            CustomFieldType::Float => "float",
-            CustomFieldType::Period => "period",
-        };
-        write!(f, "{}", s)
     }
 }
 
@@ -596,59 +541,16 @@ pub enum BundleType {
 }
 
 impl BundleType {
-    /// Convert to YouTrack API path segment
-    pub fn to_api_path(&self) -> &'static str {
-        match self {
-            BundleType::Enum => "enum",
-            BundleType::State => "state",
-            BundleType::OwnedField => "ownedField",
-            BundleType::Version => "version",
-            BundleType::Build => "build",
-        }
-    }
-
-    /// Convert to YouTrack $type name for API references
-    pub fn to_youtrack_type(&self) -> &'static str {
-        match self {
-            BundleType::Enum => "EnumBundle",
-            BundleType::State => "StateBundle",
-            BundleType::OwnedField => "OwnedFieldBundle",
-            BundleType::Version => "VersionBundle",
-            BundleType::Build => "BuildBundle",
-        }
-    }
-
     /// Parse from string representation
     pub fn parse(s: &str) -> Option<Self> {
-        if s.eq_ignore_ascii_case("enum") {
-            Some(BundleType::Enum)
-        } else if s.eq_ignore_ascii_case("state") {
-            Some(BundleType::State)
-        } else if s.eq_ignore_ascii_case("ownedfield")
-            || s.eq_ignore_ascii_case("owned")
-            || s.eq_ignore_ascii_case("owned-field")
-        {
-            Some(BundleType::OwnedField)
-        } else if s.eq_ignore_ascii_case("version") {
-            Some(BundleType::Version)
-        } else if s.eq_ignore_ascii_case("build") {
-            Some(BundleType::Build)
-        } else {
-            None
+        match s.to_ascii_lowercase().as_str() {
+            "enum" => Some(BundleType::Enum),
+            "state" => Some(BundleType::State),
+            "ownedfield" | "owned" | "owned-field" => Some(BundleType::OwnedField),
+            "version" => Some(BundleType::Version),
+            "build" => Some(BundleType::Build),
+            _ => None,
         }
-    }
-}
-
-impl std::fmt::Display for BundleType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            BundleType::Enum => "enum",
-            BundleType::State => "state",
-            BundleType::OwnedField => "ownedField",
-            BundleType::Version => "version",
-            BundleType::Build => "build",
-        };
-        write!(f, "{}", s)
     }
 }
 
