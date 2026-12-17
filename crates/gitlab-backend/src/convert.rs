@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use tracker_core::{
     Comment, CommentAuthor, CustomField, IssueHistoryEvent, IssueLink, IssueLinkType, IssueTag,
-    LinkedIssue, Project, ProjectCustomField, ProjectRef, StateValueInfo, Tag, TagColor, User,
+    LinkedIssue, Project, ProjectCustomField, ProjectRef, Tag, TagColor, User,
     canonical_field_name,
 };
 
@@ -386,53 +386,12 @@ fn is_blocked_by_link_type() -> IssueLinkType {
 /// Get standard GitLab custom fields for a project
 pub fn get_standard_custom_fields() -> Vec<ProjectCustomField> {
     vec![
-        ProjectCustomField {
-            id: "status".to_string(),
-            name: "Status".to_string(),
-            field_type: "state[1]".to_string(),
-            required: true,
-            values: vec!["Open".to_string(), "Closed".to_string()],
-            state_values: vec![
-                StateValueInfo {
-                    name: "Open".to_string(),
-                    is_resolved: false,
-                    ordinal: 0,
-                },
-                StateValueInfo {
-                    name: "Closed".to_string(),
-                    is_resolved: true,
-                    ordinal: 1,
-                },
-            ],
-            values_complete: false,
-        },
-        ProjectCustomField {
-            id: "assignee".to_string(),
-            name: "Assignee".to_string(),
-            field_type: "user[1]".to_string(),
-            required: false,
-            values: vec![],
-            state_values: vec![],
-            values_complete: false,
-        },
-        ProjectCustomField {
-            id: "labels".to_string(),
-            name: "Labels".to_string(),
-            field_type: "enum[*]".to_string(),
-            required: false,
-            values: vec![],
-            state_values: vec![],
-            values_complete: false,
-        },
-        ProjectCustomField {
-            id: "milestone".to_string(),
-            name: "Milestone".to_string(),
-            field_type: "enum[1]".to_string(),
-            required: false,
-            values: vec![],
-            state_values: vec![],
-            values_complete: false,
-        },
+        ProjectCustomField::new("status", "Status", "state[1]")
+            .required()
+            .with_states([("Open", false), ("Closed", true)]),
+        ProjectCustomField::new("assignee", "Assignee", "user[1]"),
+        ProjectCustomField::new("labels", "Labels", "enum[*]"),
+        ProjectCustomField::new("milestone", "Milestone", "enum[1]"),
     ]
 }
 

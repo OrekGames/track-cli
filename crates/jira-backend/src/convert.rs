@@ -642,92 +642,20 @@ pub(crate) fn parse_jira_datetime(dt: &Option<String>) -> Option<DateTime<Utc>> 
 /// Get standard Jira custom fields for a project
 pub fn get_standard_custom_fields() -> Vec<ProjectCustomField> {
     vec![
-        ProjectCustomField {
-            id: "priority".to_string(),
-            name: "Priority".to_string(),
-            field_type: "enum[1]".to_string(),
-            required: false,
-            values: vec![
-                "Highest".to_string(),
-                "High".to_string(),
-                "Medium".to_string(),
-                "Low".to_string(),
-                "Lowest".to_string(),
-            ],
-            state_values: vec![],
-            values_complete: false,
-        },
-        ProjectCustomField {
-            id: "assignee".to_string(),
-            name: "Assignee".to_string(),
-            field_type: "user[1]".to_string(),
-            required: false,
-            values: vec![], // Users are fetched separately
-            state_values: vec![],
-            values_complete: false,
-        },
-        ProjectCustomField {
-            id: "components".to_string(),
-            name: "Components".to_string(),
-            field_type: "enum[*]".to_string(),
-            required: false,
-            values: vec![], // Per-project components are spliced in by the caller
-            state_values: vec![],
-            values_complete: false,
-        },
-        ProjectCustomField {
-            id: "status".to_string(),
-            name: "Status".to_string(),
-            field_type: "state[1]".to_string(),
-            required: true,
-            values: vec![
-                "To Do".to_string(),
-                "In Progress".to_string(),
-                "Done".to_string(),
-            ],
-            state_values: vec![
-                StateValueInfo {
-                    name: "To Do".to_string(),
-                    is_resolved: false,
-                    ordinal: 0,
-                },
-                StateValueInfo {
-                    name: "In Progress".to_string(),
-                    is_resolved: false,
-                    ordinal: 1,
-                },
-                StateValueInfo {
-                    name: "Done".to_string(),
-                    is_resolved: true,
-                    ordinal: 2,
-                },
-            ],
-            values_complete: false,
-        },
-        ProjectCustomField {
-            id: "issuetype".to_string(),
-            name: "Type".to_string(),
-            field_type: "enum[1]".to_string(),
-            required: true,
-            values: vec![
-                "Task".to_string(),
-                "Bug".to_string(),
-                "Story".to_string(),
-                "Epic".to_string(),
-                "Subtask".to_string(),
-            ],
-            state_values: vec![],
-            values_complete: false,
-        },
-        ProjectCustomField {
-            id: "labels".to_string(),
-            name: "Labels".to_string(),
-            field_type: "enum[*]".to_string(),
-            required: false,
-            values: vec![], // Labels are created dynamically
-            state_values: vec![],
-            values_complete: false,
-        },
+        ProjectCustomField::new("priority", "Priority", "enum[1]")
+            .with_values(["Highest", "High", "Medium", "Low", "Lowest"]),
+        // Users are fetched separately
+        ProjectCustomField::new("assignee", "Assignee", "user[1]"),
+        // Per-project components are spliced in by the caller
+        ProjectCustomField::new("components", "Components", "enum[*]"),
+        ProjectCustomField::new("status", "Status", "state[1]")
+            .required()
+            .with_states([("To Do", false), ("In Progress", false), ("Done", true)]),
+        ProjectCustomField::new("issuetype", "Type", "enum[1]")
+            .required()
+            .with_values(["Task", "Bug", "Story", "Epic", "Subtask"]),
+        // Labels are created dynamically
+        ProjectCustomField::new("labels", "Labels", "enum[*]"),
     ]
 }
 
@@ -736,30 +664,22 @@ pub fn get_standard_custom_fields() -> Vec<ProjectCustomField> {
 pub fn jira_field_to_project_custom_field(field: &JiraField) -> ProjectCustomField {
     let field_type = match &field.schema {
         Some(schema) => match schema.field_type.as_str() {
-            "number" => "number".to_string(),
-            "string" => "string".to_string(),
-            "user" => "user[1]".to_string(),
+            "number" => "number",
+            "string" => "string",
+            "user" => "user[1]",
             "array" => match schema.items.as_deref() {
-                Some("string") => "enum[*]".to_string(),
-                Some("option") => "enum[*]".to_string(),
-                Some("user") => "user[*]".to_string(),
-                _ => "enum[*]".to_string(),
+                Some("string") => "enum[*]",
+                Some("option") => "enum[*]",
+                Some("user") => "user[*]",
+                _ => "enum[*]",
             },
-            "option" => "enum[1]".to_string(),
-            _ => schema.field_type.clone(),
+            "option" => "enum[1]",
+            _ => schema.field_type.as_str(),
         },
-        None => "string".to_string(),
+        None => "string",
     };
 
-    ProjectCustomField {
-        id: field.id.clone(),
-        name: field.name.clone(),
-        field_type,
-        required: false,
-        values: vec![],
-        state_values: vec![],
-        values_complete: false,
-    }
+    ProjectCustomField::new(&field.id, &field.name, field_type)
 }
 
 /// Merge standard (hardcoded) fields with instance-level fields from the API.
@@ -1670,24 +1590,8 @@ mod tests {
     fn merge_fields_deduplicates_by_name() {
         let standard = get_standard_custom_fields();
         let instance = vec![
-            ProjectCustomField {
-                id: "priority".to_string(),
-                name: "Priority".to_string(), // duplicate
-                field_type: "option".to_string(),
-                required: false,
-                values: vec![],
-                state_values: vec![],
-                values_complete: false,
-            },
-            ProjectCustomField {
-                id: "customfield_10016".to_string(),
-                name: "Story Points".to_string(), // new
-                field_type: "number".to_string(),
-                required: false,
-                values: vec![],
-                state_values: vec![],
-                values_complete: false,
-            },
+            ProjectCustomField::new("priority", "Priority", "option"), // duplicate
+            ProjectCustomField::new("customfield_10016", "Story Points", "number"), // new
         ];
         let merged = merge_fields(standard, instance);
         // Should have standard 5 + Story Points = 6

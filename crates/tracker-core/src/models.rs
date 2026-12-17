@@ -148,7 +148,7 @@ pub struct Project {
 }
 
 /// Custom field definition for a project
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProjectCustomField {
     pub id: String,
     pub name: String,
@@ -165,6 +165,50 @@ pub struct ProjectCustomField {
     /// for hardcoded or partial lists.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub values_complete: bool,
+}
+
+impl ProjectCustomField {
+    /// An optional field with no values listed.
+    pub fn new(id: &str, name: &str, field_type: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            name: name.to_string(),
+            field_type: field_type.to_string(),
+            ..Self::default()
+        }
+    }
+
+    pub fn required(mut self) -> Self {
+        self.required = true;
+        self
+    }
+
+    pub fn with_values<S: Into<String>>(mut self, values: impl IntoIterator<Item = S>) -> Self {
+        self.values = values.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets `values` and `state_values` from `(name, is_resolved)` pairs,
+    /// numbering ordinals from 0 in the order given.
+    pub fn with_states<S: Into<String>>(
+        mut self,
+        states: impl IntoIterator<Item = (S, bool)>,
+    ) -> Self {
+        (self.values, self.state_values) = states
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, (name, is_resolved))| {
+                let name = name.into();
+                let state = StateValueInfo {
+                    name: name.clone(),
+                    is_resolved,
+                    ordinal: ordinal as i32,
+                };
+                (name, state)
+            })
+            .unzip();
+        self
+    }
 }
 
 /// State value with workflow metadata
@@ -683,6 +727,37 @@ mod tests {
         let result = SearchResult::from_items(vec![1, 2, 3]);
         assert_eq!(result.items, vec![1, 2, 3]);
         assert_eq!(result.total, None);
+    }
+
+    #[test]
+    fn project_custom_field_builder_matches_the_hand_written_field() {
+        let field = ProjectCustomField::new("status", "Status", "state[1]")
+            .required()
+            .with_states([("Open", false), ("Closed", true)]);
+        let literal = ProjectCustomField {
+            id: "status".to_string(),
+            name: "Status".to_string(),
+            field_type: "state[1]".to_string(),
+            required: true,
+            values: vec!["Open".to_string(), "Closed".to_string()],
+            state_values: vec![
+                StateValueInfo {
+                    name: "Open".to_string(),
+                    is_resolved: false,
+                    ordinal: 0,
+                },
+                StateValueInfo {
+                    name: "Closed".to_string(),
+                    is_resolved: true,
+                    ordinal: 1,
+                },
+            ],
+            values_complete: false,
+        };
+        assert_eq!(
+            serde_json::to_string(&field).unwrap(),
+            serde_json::to_string(&literal).unwrap()
+        );
     }
 
     #[test]

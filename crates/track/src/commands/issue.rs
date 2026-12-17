@@ -2541,46 +2541,16 @@ mod tests {
         use tracker_core::ProjectCustomField;
 
         let schema = vec![
-            ProjectCustomField {
-                id: "1".to_string(),
-                name: "Phase".to_string(),
-                field_type: "state[1]".to_string(),
-                required: true,
-                values: vec!["Planning".to_string(), "Development".to_string()],
-                state_values: vec![],
-                values_complete: false,
-            },
-            ProjectCustomField {
-                id: "2".to_string(),
-                name: "System".to_string(),
-                field_type: "enum[1]".to_string(),
-                required: true,
-                values: vec!["Web".to_string(), "Mobile".to_string()],
-                state_values: vec![],
-                values_complete: false,
-            },
-            ProjectCustomField {
-                id: "3".to_string(),
-                name: "Reviewer".to_string(),
-                field_type: "user[1]".to_string(),
-                required: false,
-                values: vec![],
-                state_values: vec![],
-                values_complete: false,
-            },
-            ProjectCustomField {
-                id: "4".to_string(),
-                name: "Platform".to_string(),
-                field_type: "enum[*]".to_string(),
-                required: true,
-                values: vec![
-                    "Windows".to_string(),
-                    "macOS".to_string(),
-                    "Linux".to_string(),
-                ],
-                state_values: vec![],
-                values_complete: false,
-            },
+            ProjectCustomField::new("1", "Phase", "state[1]")
+                .required()
+                .with_values(["Planning", "Development"]),
+            ProjectCustomField::new("2", "System", "enum[1]")
+                .required()
+                .with_values(["Web", "Mobile"]),
+            ProjectCustomField::new("3", "Reviewer", "user[1]"),
+            ProjectCustomField::new("4", "Platform", "enum[*]")
+                .required()
+                .with_values(["Windows", "macOS", "Linux"]),
         ];
 
         let fields = vec![
@@ -2617,15 +2587,7 @@ mod tests {
     }
 
     fn schema_field(name: &str, field_type: &str) -> ProjectCustomField {
-        ProjectCustomField {
-            id: name.to_lowercase(),
-            name: name.to_string(),
-            field_type: field_type.to_string(),
-            required: false,
-            values: vec![],
-            state_values: vec![],
-            values_complete: false,
-        }
+        ProjectCustomField::new(&name.to_lowercase(), name, field_type)
     }
 
     #[test]
@@ -2798,15 +2760,7 @@ query = "state=opened"
     fn build_custom_fields_passes_an_unknown_field_through() {
         use tracker_core::ProjectCustomField;
 
-        let schema = vec![ProjectCustomField {
-            id: "1".to_string(),
-            name: "Priority".to_string(),
-            field_type: "enum[1]".to_string(),
-            required: false,
-            values: vec![],
-            state_values: vec![],
-            values_complete: false,
-        }];
+        let schema = vec![ProjectCustomField::new("1", "Priority", "enum[1]")];
 
         // "Story Points" is not in the schema: building is not checking, so
         // it is built as a plain enum and left for validation to judge.
