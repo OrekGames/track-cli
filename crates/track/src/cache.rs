@@ -2668,26 +2668,15 @@ mod tests {
         values: &[&str],
         resolved: &[&str],
     ) -> tracker_core::ProjectCustomField {
+        let field = tracker_core::ProjectCustomField::new(&name.to_lowercase(), name, field_type);
+        let field = if field_type.contains("state") {
+            field.with_states(values.iter().map(|v| (*v, resolved.contains(v))))
+        } else {
+            field.with_values(values.iter().copied())
+        };
         tracker_core::ProjectCustomField {
-            id: name.to_lowercase(),
-            name: name.to_string(),
-            field_type: field_type.to_string(),
-            required: false,
-            values: values.iter().map(|v| v.to_string()).collect(),
-            state_values: if field_type.contains("state") {
-                values
-                    .iter()
-                    .enumerate()
-                    .map(|(ordinal, value)| tracker_core::StateValueInfo {
-                        name: value.to_string(),
-                        is_resolved: resolved.contains(value),
-                        ordinal: ordinal as i32,
-                    })
-                    .collect()
-            } else {
-                vec![]
-            },
             values_complete: !values.is_empty(),
+            ..field
         }
     }
 

@@ -1549,14 +1549,9 @@ mod tests {
         use tracker_core::{CustomFieldUpdate, ProjectCustomField};
 
         let client = LinearClient::with_base_url("http://localhost", "token");
-        let field = |name: &str, field_type: &str, values: &[&str]| ProjectCustomField {
-            id: name.to_lowercase(),
-            name: name.to_string(),
-            field_type: field_type.to_string(),
-            required: false,
-            values: values.iter().map(|v| v.to_string()).collect(),
-            state_values: vec![],
-            values_complete: false,
+        let field = |name: &str, field_type: &str, values: &[&str]| {
+            ProjectCustomField::new(&name.to_lowercase(), name, field_type)
+                .with_values(values.iter().copied())
         };
         let schema = vec![
             field("Status", "state[1]", &["Backlog", "Building", "Shipped"]),
