@@ -307,34 +307,18 @@ impl IssueTracker for JiraClient {
                     types.push(group.name.clone());
                 }
             }
-            if !types.is_empty()
-                && let Some(type_field) = standard.iter_mut().find(|f| f.id == "issuetype")
-            {
-                type_field.values = types;
-                type_field.values_complete = true;
-            }
+            splice_complete_values(&mut standard, "issuetype", types);
         }
 
         // Priorities are defined per instance, so they are fetched once per
         // client. Without them the built-in names stay, as a guess that is
         // never used to reject a value.
-        let priorities = self.get_priorities_cached();
-        if !priorities.is_empty()
-            && let Some(priority_field) = standard.iter_mut().find(|f| f.id == "priority")
-        {
-            priority_field.values = priorities;
-            priority_field.values_complete = true;
-        }
+        splice_complete_values(&mut standard, "priority", self.get_priorities_cached());
 
         // Try to fetch real project components and splice them into the "components" field
         if let Ok(components) = self.list_project_components(project_id) {
-            let values: Vec<String> = components.into_iter().map(|c| c.name).collect();
-            if !values.is_empty()
-                && let Some(components_field) = standard.iter_mut().find(|f| f.id == "components")
-            {
-                components_field.values = values;
-                components_field.values_complete = true;
-            }
+            let values = components.into_iter().map(|c| c.name).collect();
+            splice_complete_values(&mut standard, "components", values);
         }
 
         let instance_fields: Vec<ProjectCustomField> = self
@@ -498,6 +482,17 @@ impl IssueTracker for JiraClient {
 
     fn default_complete_state(&self) -> &'static str {
         "Done"
+    }
+}
+
+/// Replace a standard field's guessed values with the full list the
+/// project accepts; an empty list keeps the guess.
+fn splice_complete_values(fields: &mut [ProjectCustomField], id: &str, values: Vec<String>) {
+    if !values.is_empty()
+        && let Some(field) = fields.iter_mut().find(|f| f.id == id)
+    {
+        field.values = values;
+        field.values_complete = true;
     }
 }
 

@@ -314,14 +314,10 @@ mod tests {
     use super::*;
 
     fn field(name: &str, values: &[&str]) -> ProjectCustomField {
+        let field = ProjectCustomField::new(&name.to_lowercase(), name, "enum[1]");
         ProjectCustomField {
-            id: name.to_lowercase(),
-            name: name.to_string(),
-            field_type: "enum[1]".to_string(),
-            required: false,
-            values: values.iter().map(|v| v.to_string()).collect(),
-            state_values: vec![],
             values_complete: true,
+            ..field.with_values(values.iter().copied())
         }
     }
 

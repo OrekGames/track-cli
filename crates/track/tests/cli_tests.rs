@@ -2,52 +2,11 @@ use predicates::prelude::*;
 use serde_json::json;
 
 use std::path::{Path, PathBuf};
-use std::thread;
 use std::time::Duration;
 
 mod common;
+use common::http::{MockHttp, Response};
 use common::{TestDir, canonical_temp_dir, track, track_in};
-
-fn start_mock_server(response_body: String) -> (u16, thread::JoinHandle<()>) {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    let handle = thread::spawn(move || {
-        if let Some(mut stream) = listener.incoming().flatten().next() {
-            let mut buffer = [0; 4096];
-            // Read headers
-            let _ = stream.read(&mut buffer);
-
-            let response = format!(
-                "HTTP/1.1 200 OK
-Content-Type: application/json
-Content-Length: {}
-Connection: close
-
-{}",
-                response_body.len(),
-                response_body
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-
-            // Draining the request body before closing is important on Windows
-            // to avoid "Connection forcibly closed by remote host" errors (RST).
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-            let mut discard = [0; 1024];
-            while let Ok(n) = stream.read(&mut discard) {
-                if n == 0 {
-                    break;
-                }
-            }
-        }
-    });
-
-    (port, handle)
-}
 
 fn global_config_path(temp_home: &Path) -> PathBuf {
     temp_home.join(".tracker-cli").join(".track.toml")
@@ -225,8 +184,8 @@ fn test_config_file_is_used_for_defaults() {
         "shortName": "PROJ",
         "description": "A test project"
     }]);
-    let (port, _server) = start_mock_server(mock_response.to_string());
-    let url = format!("http://127.0.0.1:{}", port);
+    let server = MockHttp::once(Response::ok(mock_response.to_string()));
+    let url = server.url();
 
     let config_contents = format!("url = \"{}\"\ntoken = \"test-token\"\n", url);
     std::fs::write(&config_path, config_contents).unwrap();

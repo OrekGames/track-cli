@@ -4,14 +4,13 @@
 //! next action). They are expected to fail on current main until Optimizer
 //! rewrites the messages. Do not lock in today's accidental wording.
 
-use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::thread;
 use std::time::Duration;
 
 mod common;
+use common::http::{MockHttp, Response};
 use common::{temp_dir, track_in};
 
 const FIXTURE_OWNER: &str = "acme";
@@ -26,42 +25,19 @@ fn track_with_home(temp_home: &Path) -> assert_cmd::Command {
     cmd
 }
 
+/// A server that answers one request with `status reason`, `extra_headers`
+/// and `body` as `application/json`.
 fn start_mock_http(
     status: u16,
     reason: &str,
     extra_headers: &[(&str, &str)],
     body: &str,
-) -> (u16, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let status_line = format!("HTTP/1.1 {status} {reason}");
-    let header_block = extra_headers
-        .iter()
-        .map(|(name, value)| format!("{name}: {value}\r\n"))
-        .collect::<String>();
-    let body = body.to_string();
-
-    let handle = thread::spawn(move || {
-        if let Some(mut stream) = listener.incoming().flatten().next() {
-            let mut buffer = [0; 4096];
-            let _ = stream.read(&mut buffer);
-            let response = format!(
-                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{header_block}\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-            let mut discard = [0; 1024];
-            while let Ok(n) = stream.read(&mut discard) {
-                if n == 0 {
-                    break;
-                }
-            }
-        }
-    });
-
-    (port, handle)
+) -> MockHttp {
+    MockHttp::once(
+        Response::status(status, body)
+            .with_reason(reason)
+            .with_headers(extra_headers.iter().copied()),
+    )
 }
 
 fn closed_localhost_url() -> String {
@@ -363,8 +339,8 @@ fn github_probe_status_errors_use_catalog_copy() {
 
     for case in cases {
         let dir = temp_dir();
-        let (port, _server) = start_mock_http(case.status, case.reason, case.headers, case.body);
-        let url = format!("http://127.0.0.1:{port}");
+        let server = start_mock_http(case.status, case.reason, case.headers, case.body);
+        let url = server.url();
         let output = run_github_init(&dir, &url, &["--project", FIXTURE_PROJECT]);
         let stderr = failed_stderr(&output);
         let line = primary_error_line(&stderr);
@@ -408,8 +384,8 @@ fn github_probe_transport_uses_catalog_copy() {
 #[test]
 fn github_probe_invalid_success_body_is_parse_not_http() {
     let dir = temp_dir();
-    let (port, _server) = start_mock_http(200, "OK", &[], "not-json");
-    let url = format!("http://127.0.0.1:{port}");
+    let server = start_mock_http(200, "OK", &[], "not-json");
+    let url = server.url();
     let output = run_github_init(&dir, &url, &["--project", FIXTURE_PROJECT]);
     let stderr = failed_stderr(&output);
     let line = primary_error_line(&stderr);
@@ -437,13 +413,13 @@ fn github_probe_invalid_success_body_is_parse_not_http() {
 #[test]
 fn github_probe_plain_429_keeps_generic_copy() {
     let dir = temp_dir();
-    let (port, _server) = start_mock_http(
+    let server = start_mock_http(
         429,
         "Too Many Requests",
         &[],
         r#"{"message":"You have exceeded a secondary rate limit"}"#,
     );
-    let url = format!("http://127.0.0.1:{port}");
+    let url = server.url();
     let output = run_github_init(&dir, &url, &["--project", FIXTURE_PROJECT]);
     let stderr = failed_stderr(&output);
     assert_eq!(
@@ -463,8 +439,8 @@ fn github_probe_plain_429_keeps_generic_copy() {
 #[test]
 fn gitlab_probe_invalid_success_body_is_parse() {
     let dir = temp_dir();
-    let (port, _server) = start_mock_http(200, "OK", &[], "not-json");
-    let url = format!("http://127.0.0.1:{port}");
+    let server = start_mock_http(200, "OK", &[], "not-json");
+    let url = server.url();
     let output = run_gitlab_init(&dir, &url, &["--project", FIXTURE_PROJECT]);
     let stderr = failed_stderr(&output);
     let line = primary_error_line(&stderr);
@@ -508,8 +484,8 @@ fn gitlab_probe_status_errors_keep_their_text() {
 
     for (status, reason, body, expected) in cases {
         let dir = temp_dir();
-        let (port, _server) = start_mock_http(status, reason, &[], body);
-        let url = format!("http://127.0.0.1:{port}");
+        let server = start_mock_http(status, reason, &[], body);
+        let url = server.url();
         let output = run_gitlab_init(&dir, &url, &["--project", FIXTURE_PROJECT]);
         let stderr = failed_stderr(&output);
         assert_eq!(
@@ -593,9 +569,8 @@ fn github_config_test_names_github() {
             "backend = \"github\"\n\n[github]\nowner = \"{FIXTURE_OWNER}\"\nrepo = \"{FIXTURE_REPO}\"\n"
         ),
     );
-    let (port, _server) =
-        start_mock_http(401, "Unauthorized", &[], r#"{"message":"Bad credentials"}"#);
-    let url = format!("http://127.0.0.1:{port}");
+    let server = start_mock_http(401, "Unauthorized", &[], r#"{"message":"Bad credentials"}"#);
+    let url = server.url();
     let output = track_with_home(&dir)
         .args([
             "-b",
@@ -661,8 +636,8 @@ fn github_config_test_does_not_print_token_when_wrapping_error() {
         ),
     );
     let body = format!(r#"{{"message":"token {DUMMY_CREDENTIAL} rejected"}}"#);
-    let (port, _server) = start_mock_http(403, "Forbidden", &[], &body);
-    let url = format!("http://127.0.0.1:{port}");
+    let server = start_mock_http(403, "Forbidden", &[], &body);
+    let url = server.url();
     let output = track_with_home(&dir)
         .args([
             "-b",

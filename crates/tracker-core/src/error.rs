@@ -68,18 +68,8 @@ impl TrackerError {
     /// Whether running the same request again later may succeed: the
     /// tracker was unreachable, overloaded or rate limiting.
     pub fn retryable(&self) -> bool {
-        is_retryable_code(self.code())
+        matches!(self.code(), "network" | "rate_limited" | "server")
     }
-}
-
-/// The [`TrackerError::code`]s whose failure may go away on its own.
-pub const RETRYABLE_CODES: &[&str] = &["network", "rate_limited", "server"];
-
-/// Whether an error with this code may succeed if tried again later: the
-/// tracker was unreachable, overloaded or rate limiting. The one definition
-/// behind [`TrackerError::retryable`], for callers that only hold the code.
-pub fn is_retryable_code(code: &str) -> bool {
-    RETRYABLE_CODES.contains(&code)
 }
 
 pub type Result<T> = std::result::Result<T, TrackerError>;
@@ -144,12 +134,11 @@ mod tests {
             ),
             (TrackerError::Unauthorized, false),
             (TrackerError::InvalidInput("x".into()), false),
+            (TrackerError::IssueNotFound("X-1".into()), false),
         ];
         for (err, retryable) in cases {
             assert_eq!(err.retryable(), retryable, "{err:?}");
-            assert_eq!(is_retryable_code(err.code()), retryable, "{err:?}");
         }
-        assert!(!is_retryable_code("issue_not_found"));
     }
 
     #[test]

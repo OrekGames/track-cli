@@ -43,18 +43,22 @@ impl InspectingProxy {
             .unwrap()
             .signed_by(&server_key, &issuer)
             .unwrap();
+        // rustls 0.23.48 deprecates the ring provider (no post-quantum key
+        // exchange), but ring is the provider this workspace builds rustls
+        // with, and naming it keeps the choice from depending on which
+        // providers other crates enable.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
         let server_config = Arc::new(
-            rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![server.der().clone()],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
-            )
-            .unwrap(),
+            rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![server.der().clone()],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
+                )
+                .unwrap(),
         );
 
         let dir = temp_dir();

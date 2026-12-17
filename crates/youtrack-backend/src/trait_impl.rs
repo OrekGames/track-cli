@@ -318,7 +318,9 @@ impl IssueTracker for YouTrackClient {
         let request = CreateCustomFieldRequest {
             name: field.name.clone(),
             field_type: FieldTypeRef {
-                id: field.field_type.to_youtrack_id().to_string(),
+                id: convert::field_type_wire_names(field.field_type)
+                    .0
+                    .to_string(),
             },
         };
         Ok(convert::custom_field_response_to_core(
@@ -328,7 +330,7 @@ impl IssueTracker for YouTrackClient {
 
     fn list_bundles(&self, bundle_type: BundleType) -> Result<Vec<BundleDefinition>> {
         Ok(self
-            .list_bundles(bundle_type.to_api_path())?
+            .list_bundles(convert::bundle_wire_names(bundle_type).0)?
             .into_iter()
             .map(convert::bundle_response_to_core)
             .collect())
@@ -340,7 +342,7 @@ impl IssueTracker for YouTrackClient {
             values: bundle.values.iter().map(bundle_value_request).collect(),
         };
         Ok(convert::bundle_response_to_core(self.create_bundle(
-            bundle.bundle_type.to_api_path(),
+            convert::bundle_wire_names(bundle.bundle_type).0,
             &request,
         )?))
     }
@@ -355,7 +357,11 @@ impl IssueTracker for YouTrackClient {
 
         for value in values {
             let request = bundle_value_request(value);
-            let created = self.add_bundle_value(bundle_type.to_api_path(), bundle_id, &request)?;
+            let created = self.add_bundle_value(
+                convert::bundle_wire_names(bundle_type).0,
+                bundle_id,
+                &request,
+            )?;
 
             results.push(convert::bundle_value_response_to_core(created));
         }
@@ -371,22 +377,19 @@ impl IssueTracker for YouTrackClient {
         // Determine the $type based on field type (default to EnumProjectCustomField if not specified)
         let type_name = attachment
             .field_type
-            .map(|ft| ft.to_project_custom_field_type())
-            .unwrap_or("EnumProjectCustomField")
+            .map_or("EnumProjectCustomField", |ft| {
+                convert::field_type_wire_names(ft).1
+            })
             .to_string();
 
-        // Build bundle reference with $type if bundle_id is provided
-        let bundle = match (&attachment.bundle_id, &attachment.bundle_type) {
-            (Some(id), Some(bt)) => Some(BundleRef {
-                type_name: bt.to_youtrack_type().to_string(),
-                id: id.clone(),
-            }),
-            (Some(id), None) => Some(BundleRef {
-                type_name: "EnumBundle".to_string(), // Default to EnumBundle
-                id: id.clone(),
-            }),
-            _ => None,
-        };
+        // Build bundle reference with $type (default EnumBundle) if bundle_id is provided
+        let bundle = attachment.bundle_id.clone().map(|id| BundleRef {
+            type_name: attachment
+                .bundle_type
+                .map_or("EnumBundle", |bt| convert::bundle_wire_names(bt).1)
+                .to_string(),
+            id,
+        });
 
         let request = AttachFieldRequest {
             type_name,

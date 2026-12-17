@@ -3,8 +3,8 @@
 use serde_json::{Value, json};
 use tracker_core::{
     Comment, CommentAuthor, CustomField, Issue, IssueHistoryEvent, IssueLink, IssueLinkType,
-    IssueTag, LinkedIssue, Project, ProjectCustomField, ProjectRef, StateValueInfo, Tag, TagColor,
-    User, canonical_field_name,
+    IssueTag, LinkedIssue, Project, ProjectCustomField, ProjectRef, Tag, TagColor, User,
+    canonical_field_name,
 };
 
 use crate::client::{LinearIssueRelations, filter_with_team};
@@ -283,87 +283,31 @@ pub fn team_details_custom_fields(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let state_values = states
-        .iter()
-        .enumerate()
-        .map(|(idx, state)| StateValueInfo {
-            name: state.name.clone(),
-            is_resolved: state.state_type == "completed" || state.state_type == "canceled",
-            ordinal: idx as i32,
-        })
-        .collect::<Vec<_>>();
-    let state_names = states
-        .iter()
-        .map(|state| state.name.clone())
-        .collect::<Vec<_>>();
-
     vec![
-        ProjectCustomField {
-            id: "status".to_string(),
-            name: "Status".to_string(),
-            field_type: "state[1]".to_string(),
-            required: true,
-            values: state_names,
-            state_values,
-            values_complete: false,
-        },
-        ProjectCustomField {
-            id: "assignee".to_string(),
-            name: "Assignee".to_string(),
-            field_type: "user[1]".to_string(),
-            required: false,
-            values: details
-                .members
-                .nodes
-                .iter()
-                .map(linear_user_login)
-                .collect(),
-            state_values: vec![],
-            values_complete: false,
-        },
-        ProjectCustomField {
-            id: "priority".to_string(),
-            name: "Priority".to_string(),
-            field_type: "enum[1]".to_string(),
-            required: false,
-            values: vec![
-                "No priority".to_string(),
-                "Urgent".to_string(),
-                "High".to_string(),
-                "Medium".to_string(),
-                "Low".to_string(),
-            ],
-            state_values: vec![],
-            values_complete: false,
-        },
-        ProjectCustomField {
-            id: "labels".to_string(),
-            name: "Labels".to_string(),
-            field_type: "enum[*]".to_string(),
-            required: false,
-            values: details
-                .labels
-                .nodes
-                .iter()
-                .map(|label| label.name.clone())
-                .collect(),
-            state_values: vec![],
-            values_complete: false,
-        },
-        ProjectCustomField {
-            id: "project".to_string(),
-            name: "Project".to_string(),
-            field_type: "enum[1]".to_string(),
-            required: false,
-            values: details
+        ProjectCustomField::new("status", "Status", "state[1]")
+            .required()
+            .with_states(states.iter().map(|state| {
+                let resolved = state.state_type == "completed" || state.state_type == "canceled";
+                (state.name.clone(), resolved)
+            })),
+        ProjectCustomField::new("assignee", "Assignee", "user[1]")
+            .with_values(details.members.nodes.iter().map(linear_user_login)),
+        ProjectCustomField::new("priority", "Priority", "enum[1]").with_values([
+            "No priority",
+            "Urgent",
+            "High",
+            "Medium",
+            "Low",
+        ]),
+        ProjectCustomField::new("labels", "Labels", "enum[*]")
+            .with_values(details.labels.nodes.iter().map(|label| label.name.clone())),
+        ProjectCustomField::new("project", "Project", "enum[1]").with_values(
+            details
                 .projects
                 .nodes
                 .iter()
-                .map(|project| project.name.clone())
-                .collect(),
-            state_values: vec![],
-            values_complete: false,
-        },
+                .map(|project| project.name.clone()),
+        ),
     ]
 }
 

@@ -8,7 +8,7 @@ pub mod tls;
 pub mod traits;
 pub mod validation;
 
-pub use error::{Result, TrackerError, is_retryable_code};
+pub use error::{Result, TrackerError};
 pub use link_types::LinkTypeMap;
 pub use models::*;
 pub use pagination::{Capped, fetch_all_pages_keyed, fetch_capped, get_max_results};

@@ -15,52 +15,24 @@
 
 use predicates::prelude::*;
 use serde_json::Value;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::thread;
 use std::time::Duration;
 
 mod common;
-use common::{temp_dir, track, track_in, workspace_root};
-
-/// Get the path to the .track.toml config file at project root
-fn config_path() -> PathBuf {
-    workspace_root().join(".track.toml")
-}
-
-/// Check if the config file exists (skip tests if not)
-fn config_exists() -> bool {
-    config_path().exists()
-}
+use common::http::{MockHttp, Response};
+use common::{attachment_file, live_config_path, temp_dir, track, track_in, track_live};
 
 /// The project identifier for issue creation (project_id from .track.toml)
 const GITLAB_PROJECT: &str = "77945341";
 
-fn temp_attachment_file(prefix: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "track-gitlab-{prefix}-{}-attachment.txt",
-        std::process::id()
-    ));
-    std::fs::write(&path, b"attachment test content").expect("failed to write attachment file");
-    path
-}
-
 /// Helper to build a track command with GitLab backend and config
 fn track_gitlab() -> assert_cmd::Command {
-    let mut cmd = track();
-    cmd.args(["-b", "gitlab", "--config"])
-        .arg(config_path())
-        .timeout(Duration::from_secs(30));
-    cmd
+    track_live(Some("gitlab"), false)
 }
 
 /// Helper to build a track command with GitLab backend, JSON output, and config
 fn track_gitlab_json() -> assert_cmd::Command {
-    let mut cmd = track();
-    cmd.args(["-b", "gitlab", "-o", "json", "--config"])
-        .arg(config_path())
-        .timeout(Duration::from_secs(30));
-    cmd
+    track_live(Some("gitlab"), true)
 }
 
 // ============================================================================
@@ -70,10 +42,7 @@ fn track_gitlab_json() -> assert_cmd::Command {
 #[test]
 #[ignore]
 fn test_gitlab_config_test_command() {
-    if !config_exists() {
-        eprintln!("Skipping: .track.toml not found");
-        return;
-    }
+    require_live_config!();
 
     track_gitlab()
         .args(["config", "test"])
@@ -89,9 +58,7 @@ fn test_gitlab_config_test_command() {
 #[test]
 #[ignore]
 fn test_gitlab_project_list() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_gitlab_json()
         .args(["project", "list"])
@@ -121,9 +88,7 @@ fn test_gitlab_project_list() {
 #[test]
 #[ignore]
 fn test_gitlab_project_list_text_output() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track_gitlab()
         .args(["project", "list"])
@@ -135,9 +100,7 @@ fn test_gitlab_project_list_text_output() {
 #[test]
 #[ignore]
 fn test_gitlab_project_get() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_gitlab_json()
         .args(["project", "get", "77945341"])
@@ -157,9 +120,7 @@ fn test_gitlab_project_get() {
 #[test]
 #[ignore]
 fn test_gitlab_project_custom_fields() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // GitLab returns standard custom fields
     let output = track_gitlab_json()
@@ -183,9 +144,7 @@ fn test_gitlab_project_custom_fields() {
 #[test]
 #[ignore]
 fn test_gitlab_issue_search() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_gitlab_json()
         .args(["issue", "search", "test", "--limit", "5"])
@@ -204,9 +163,7 @@ fn test_gitlab_issue_search() {
 #[test]
 #[ignore]
 fn test_gitlab_issue_list_open() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Empty query should list issues (uses list_issues with state filter)
     track_gitlab_json()
@@ -218,9 +175,7 @@ fn test_gitlab_issue_list_open() {
 #[test]
 #[ignore]
 fn test_gitlab_issue_search_pagination() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track_gitlab_json()
         .args(["issue", "search", "test", "--limit", "2", "--skip", "0"])
@@ -235,9 +190,7 @@ fn test_gitlab_issue_search_pagination() {
 #[test]
 #[ignore]
 fn test_gitlab_issue_create_and_delete() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue
     let create_output = track_gitlab_json()
@@ -299,11 +252,9 @@ fn test_gitlab_issue_create_and_delete() {
 #[test]
 #[ignore]
 fn test_gitlab_issue_attachment_upload_creates_note() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
-    let file = temp_attachment_file("issue");
+    let file = attachment_file("gitlab", "issue");
 
     let create_output = track_gitlab_json()
         .args([
@@ -368,9 +319,7 @@ fn test_gitlab_issue_attachment_upload_creates_note() {
 #[test]
 #[ignore]
 fn test_gitlab_issue_update() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue
     let create_output = track_gitlab_json()
@@ -433,9 +382,7 @@ fn test_gitlab_issue_update() {
 #[test]
 #[ignore]
 fn test_gitlab_issue_create_with_labels() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue with a tag/label
     let create_output = track_gitlab_json()
@@ -480,9 +427,7 @@ fn test_gitlab_issue_create_with_labels() {
 #[test]
 #[ignore]
 fn test_gitlab_issue_close_and_reopen() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue
     let create_output = track_gitlab_json()
@@ -578,9 +523,7 @@ fn test_gitlab_issue_close_and_reopen() {
 #[test]
 #[ignore]
 fn test_gitlab_issue_get_shortcut() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue
     let create_output = track_gitlab_json()
@@ -623,9 +566,7 @@ fn test_gitlab_issue_get_shortcut() {
 #[test]
 #[ignore]
 fn test_gitlab_issue_get_with_hash_prefix() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue
     let create_output = track_gitlab_json()
@@ -665,9 +606,7 @@ fn test_gitlab_issue_get_with_hash_prefix() {
 #[test]
 #[ignore]
 fn test_gitlab_issue_get_not_found() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track_gitlab()
         .args(["issue", "get", "999999"])
@@ -683,9 +622,7 @@ fn test_gitlab_issue_get_not_found() {
 #[test]
 #[ignore]
 fn test_gitlab_issue_get_with_full_flag() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue
     let create_output = track_gitlab_json()
@@ -731,9 +668,7 @@ fn test_gitlab_issue_get_with_full_flag() {
 #[test]
 #[ignore]
 fn test_gitlab_issue_comments() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue
     let create_output = track_gitlab_json()
@@ -821,9 +756,7 @@ fn test_gitlab_issue_comments() {
 #[test]
 #[ignore]
 fn test_gitlab_tags_create_and_delete() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let tag_name = format!(
         "test-tag-{}",
@@ -895,9 +828,7 @@ fn test_gitlab_tags_create_and_delete() {
 #[test]
 #[ignore]
 fn test_gitlab_tags_update() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let tag_name = format!(
         "test-upd-{}",
@@ -944,9 +875,7 @@ fn test_gitlab_tags_update() {
 #[test]
 #[ignore]
 fn test_gitlab_tags_list() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_gitlab_json()
         .args(["tags", "list"])
@@ -972,9 +901,7 @@ fn test_gitlab_tags_list() {
 #[test]
 #[ignore]
 fn test_gitlab_tags_list_text_output() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track_gitlab().args(["tags", "list"]).assert().success();
 }
@@ -986,9 +913,7 @@ fn test_gitlab_tags_list_text_output() {
 #[test]
 #[ignore]
 fn test_gitlab_issue_link() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create two issues
     let create1_output = track_gitlab_json()
@@ -1063,9 +988,7 @@ fn test_gitlab_issue_link() {
 #[test]
 #[ignore]
 fn test_gitlab_issue_link_depends() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create two issues
     let create1_output = track_gitlab_json()
@@ -1140,9 +1063,7 @@ fn test_gitlab_issue_link_depends() {
 #[test]
 #[ignore]
 fn test_gitlab_issue_link_subtask() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // GitLab hierarchy: Issue can parent Task (not another Issue).
     // Create parent_1, child as Task (via --parent parent_1), then re-parent to parent_2.
@@ -1234,9 +1155,7 @@ fn test_gitlab_issue_link_subtask() {
 #[test]
 #[ignore]
 fn test_gitlab_issue_link_parent() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // GitLab hierarchy: Issue can parent Task (not another Issue).
     // Create parent_1, child as Task (via --parent), then re-parent via -t parent.
@@ -1332,9 +1251,7 @@ fn test_gitlab_issue_link_parent() {
 #[test]
 #[ignore]
 fn test_gitlab_article_commands_not_supported() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // article list returns empty (KnowledgeBase stub) which is fine
     track_gitlab_json()
@@ -1362,9 +1279,7 @@ fn test_gitlab_article_commands_not_supported() {
 #[test]
 #[ignore]
 fn test_gitlab_project_create_not_supported() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Project creation should fail with helpful message
     track_gitlab()
@@ -1377,9 +1292,7 @@ fn test_gitlab_project_create_not_supported() {
 #[test]
 #[ignore]
 fn test_gitlab_create_issue_with_parent() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create a parent issue first
     let parent_output = track_gitlab_json()
@@ -1441,9 +1354,7 @@ fn test_gitlab_create_issue_with_parent() {
 #[test]
 #[ignore]
 fn test_gitlab_update_issue_with_parent() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // GitLab hierarchy: Issue can parent Task (not another Issue).
     // Create parent_1, child as Task (via --parent), then update --parent to parent_2.
@@ -1535,9 +1446,7 @@ fn test_gitlab_update_issue_with_parent() {
 #[test]
 #[ignore]
 fn test_gitlab_subtask_link_sets_parent() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // GitLab hierarchy: Issue can parent Task (not another Issue).
     // Create parent_1, child as Task (via --parent), then re-parent via subtask link to parent_2.
@@ -1633,9 +1542,7 @@ fn test_gitlab_subtask_link_sets_parent() {
 #[test]
 #[ignore]
 fn test_gitlab_issue_structure() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue
     let create_output = track_gitlab_json()
@@ -1696,9 +1603,7 @@ fn test_gitlab_issue_structure() {
 #[test]
 #[ignore]
 fn test_gitlab_comment_structure() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Create an issue and add a comment
     let create_output = track_gitlab_json()
@@ -1764,9 +1669,7 @@ fn test_gitlab_comment_structure() {
 #[test]
 #[ignore]
 fn test_gitlab_project_structure() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_gitlab_json()
         .args(["project", "list"])
@@ -1797,14 +1700,12 @@ fn test_gitlab_project_structure() {
 #[test]
 #[ignore]
 fn test_gitlab_cli_aliases() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     // Test -b gl alias
     let mut cmd = track();
     cmd.args(["-b", "gl", "-o", "json", "--config"])
-        .arg(config_path())
+        .arg(live_config_path())
         .args(["p", "ls"]) // project list aliases
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1813,7 +1714,7 @@ fn test_gitlab_cli_aliases() {
     // Test i s alias (issue search)
     let mut cmd = track();
     cmd.args(["-b", "gl", "--config"])
-        .arg(config_path())
+        .arg(live_config_path())
         .args(["i", "s", "test", "--limit", "1"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1822,7 +1723,7 @@ fn test_gitlab_cli_aliases() {
     // Test t ls alias (tags list)
     let mut cmd = track();
     cmd.args(["-b", "gl", "--config"])
-        .arg(config_path())
+        .arg(live_config_path())
         .args(["t", "ls"])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1836,9 +1737,7 @@ fn test_gitlab_cli_aliases() {
 #[test]
 #[ignore]
 fn test_gitlab_json_output_parseable() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     let output = track_gitlab_json()
         .args(["project", "list"])
@@ -1862,9 +1761,7 @@ fn test_gitlab_json_output_parseable() {
 #[test]
 #[ignore]
 fn test_gitlab_text_output_readable() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track_gitlab()
         .args(["project", "list"])
@@ -1880,9 +1777,7 @@ fn test_gitlab_text_output_readable() {
 #[test]
 #[ignore]
 fn test_gitlab_invalid_project() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track_gitlab()
         .args(["project", "get", "99999999"])
@@ -1893,9 +1788,7 @@ fn test_gitlab_invalid_project() {
 #[test]
 #[ignore]
 fn test_gitlab_invalid_issue_id() {
-    if !config_exists() {
-        return;
-    }
+    require_live_config!();
 
     track_gitlab()
         .args(["issue", "get", "not-a-number"])
@@ -1907,53 +1800,6 @@ fn test_gitlab_invalid_issue_id() {
 // ============================================================================
 // Pagination Hint Tests (with mock server)
 // ============================================================================
-
-/// Helper to start a mock server that includes custom headers in the response.
-/// GitLab returns X-Total header alongside the JSON body.
-fn start_gitlab_mock_server_with_headers(
-    response_body: String,
-    extra_headers: Vec<(String, String)>,
-) -> (thread::JoinHandle<()>, u16) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind to port");
-    let port = listener.local_addr().unwrap().port();
-
-    let handle = thread::spawn(move || {
-        use std::io::{Read, Write};
-
-        let timeout = Duration::from_secs(3);
-        for stream in listener.incoming().flatten().take(3) {
-            let mut stream = stream;
-            let _ = stream.set_read_timeout(Some(timeout));
-            let mut buffer = [0; 4096];
-            // Read headers
-            let _ = stream.read(&mut buffer);
-
-            let mut headers = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-                response_body.len()
-            );
-            for (key, value) in &extra_headers {
-                headers.push_str(&format!("{}: {}\r\n", key, value));
-            }
-            headers.push_str("\r\n");
-            let response = format!("{}{}", headers, response_body);
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-
-            // Draining the request body before closing is important on Windows
-            // to avoid "Connection forcibly closed by remote host" errors (RST).
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-            let mut discard = [0; 1024];
-            while let Ok(n) = stream.read(&mut discard) {
-                if n == 0 {
-                    break;
-                }
-            }
-        }
-    });
-
-    (handle, port)
-}
 
 fn mock_gitlab_issue_simple(iid: u64, title: &str) -> serde_json::Value {
     serde_json::json!({
@@ -2001,11 +1847,11 @@ fn test_gitlab_pagination_hint_on_full_page() {
         mock_gitlab_issue_simple(2, "Issue 2")
     ]);
 
-    let (_server, port) = start_gitlab_mock_server_with_headers(
-        search_response.to_string(),
-        vec![("x-total".to_string(), "10".to_string())],
+    let server = MockHttp::repeat(
+        3,
+        Response::ok(search_response.to_string()).with_header("x-total", "10"),
     );
-    thread::sleep(Duration::from_millis(50));
+    let port = server.port();
 
     let cfg = write_gitlab_mock_config(&dir, port);
     let output = track_in(&dir)
@@ -2034,11 +1880,11 @@ fn test_gitlab_no_hint_on_partial_page() {
         mock_gitlab_issue_simple(2, "Issue 2")
     ]);
 
-    let (_server, port) = start_gitlab_mock_server_with_headers(
-        search_response.to_string(),
-        vec![("x-total".to_string(), "2".to_string())],
+    let server = MockHttp::repeat(
+        3,
+        Response::ok(search_response.to_string()).with_header("x-total", "2"),
     );
-    thread::sleep(Duration::from_millis(50));
+    let port = server.port();
 
     let cfg = write_gitlab_mock_config(&dir, port);
     let output = track_in(&dir)
@@ -2068,8 +1914,8 @@ fn test_gitlab_unlink_text_output() {
     let dir = temp_dir();
     // GitLab returns 200 OK on delete issue link
     let mock_response = String::new();
-    let (_server, port) = start_gitlab_mock_server_with_headers(mock_response, vec![]);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::repeat(3, Response::ok(mock_response));
+    let port = server.port();
 
     let cfg = write_gitlab_mock_config(&dir, port);
     track_in(&dir)
@@ -2088,8 +1934,8 @@ fn test_gitlab_unlink_text_output() {
 fn test_gitlab_unlink_json_output() {
     let dir = temp_dir();
     let mock_response = String::new();
-    let (_server, port) = start_gitlab_mock_server_with_headers(mock_response, vec![]);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::repeat(3, Response::ok(mock_response));
+    let port = server.port();
 
     let cfg = write_gitlab_mock_config(&dir, port);
     let output = track_in(&dir)
@@ -2123,8 +1969,8 @@ fn test_gitlab_link_depends_text_output() {
         "target_issue": mock_gitlab_issue_simple(2, "Target")
     })
     .to_string();
-    let (_server, port) = start_gitlab_mock_server_with_headers(mock_response, vec![]);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::repeat(3, Response::ok(mock_response));
+    let port = server.port();
 
     let cfg = write_gitlab_mock_config(&dir, port);
     track_in(&dir)
@@ -2147,8 +1993,8 @@ fn test_gitlab_link_depends_json_output() {
         "target_issue": mock_gitlab_issue_simple(2, "Target")
     })
     .to_string();
-    let (_server, port) = start_gitlab_mock_server_with_headers(mock_response, vec![]);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::repeat(3, Response::ok(mock_response));
+    let port = server.port();
 
     let cfg = write_gitlab_mock_config(&dir, port);
     let output = track_in(&dir)
@@ -2178,8 +2024,8 @@ fn test_gitlab_link_relates_text_output() {
         "target_issue": mock_gitlab_issue_simple(2, "Target")
     })
     .to_string();
-    let (_server, port) = start_gitlab_mock_server_with_headers(mock_response, vec![]);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::repeat(3, Response::ok(mock_response));
+    let port = server.port();
 
     let cfg = write_gitlab_mock_config(&dir, port);
     track_in(&dir)
@@ -2200,8 +2046,8 @@ fn test_gitlab_link_custom_type_passthrough() {
         "target_issue": mock_gitlab_issue_simple(2, "Target")
     })
     .to_string();
-    let (_server, port) = start_gitlab_mock_server_with_headers(mock_response, vec![]);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::repeat(3, Response::ok(mock_response));
+    let port = server.port();
 
     let cfg = write_gitlab_mock_config(&dir, port);
     let output = track_in(&dir)
@@ -2247,8 +2093,8 @@ fn test_gitlab_link_with_config_mappings() {
         "target_issue": mock_gitlab_issue_simple(2, "Target")
     })
     .to_string();
-    let (_server, port) = start_gitlab_mock_server_with_headers(mock_response, vec![]);
-    thread::sleep(Duration::from_millis(50));
+    let server = MockHttp::repeat(3, Response::ok(mock_response));
+    let port = server.port();
 
     let cfg = write_gitlab_mock_config_with_mappings(&dir, port);
     let output = track_in(&dir)

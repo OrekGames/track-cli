@@ -148,7 +148,7 @@ pub struct Project {
 }
 
 /// Custom field definition for a project
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProjectCustomField {
     pub id: String,
     pub name: String,
@@ -165,6 +165,50 @@ pub struct ProjectCustomField {
     /// for hardcoded or partial lists.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub values_complete: bool,
+}
+
+impl ProjectCustomField {
+    /// An optional field with no values listed.
+    pub fn new(id: &str, name: &str, field_type: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            name: name.to_string(),
+            field_type: field_type.to_string(),
+            ..Self::default()
+        }
+    }
+
+    pub fn required(mut self) -> Self {
+        self.required = true;
+        self
+    }
+
+    pub fn with_values<S: Into<String>>(mut self, values: impl IntoIterator<Item = S>) -> Self {
+        self.values = values.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets `values` and `state_values` from `(name, is_resolved)` pairs,
+    /// numbering ordinals from 0 in the order given.
+    pub fn with_states<S: Into<String>>(
+        mut self,
+        states: impl IntoIterator<Item = (S, bool)>,
+    ) -> Self {
+        (self.values, self.state_values) = states
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, (name, is_resolved))| {
+                let name = name.into();
+                let state = StateValueInfo {
+                    name: name.clone(),
+                    is_resolved,
+                    ordinal: ordinal as i32,
+                };
+                (name, state)
+            })
+            .unzip();
+        self
+    }
 }
 
 /// State value with workflow metadata
@@ -509,74 +553,19 @@ pub enum CustomFieldType {
 }
 
 impl CustomFieldType {
-    /// Convert to YouTrack field type ID
-    pub fn to_youtrack_id(&self) -> &'static str {
-        match self {
-            CustomFieldType::SingleEnum => "enum[1]",
-            CustomFieldType::MultiEnum => "enum[*]",
-            CustomFieldType::State => "state[1]",
-            CustomFieldType::Text => "text[1]",
-            CustomFieldType::Date => "date",
-            CustomFieldType::Integer => "integer",
-            CustomFieldType::Float => "float",
-            CustomFieldType::Period => "period",
-        }
-    }
-
-    /// Convert to YouTrack project custom field $type name
-    pub fn to_project_custom_field_type(&self) -> &'static str {
-        match self {
-            CustomFieldType::SingleEnum => "EnumProjectCustomField",
-            CustomFieldType::MultiEnum => "EnumProjectCustomField",
-            CustomFieldType::State => "StateProjectCustomField",
-            CustomFieldType::Text => "TextProjectCustomField",
-            CustomFieldType::Date => "DateProjectCustomField",
-            CustomFieldType::Integer => "SimpleProjectCustomField",
-            CustomFieldType::Float => "SimpleProjectCustomField",
-            CustomFieldType::Period => "PeriodProjectCustomField",
-        }
-    }
-
     /// Parse from string representation
     pub fn parse(s: &str) -> Option<Self> {
-        if s.eq_ignore_ascii_case("enum")
-            || s.eq_ignore_ascii_case("single-enum")
-            || s.eq_ignore_ascii_case("singleenum")
-        {
-            Some(CustomFieldType::SingleEnum)
-        } else if s.eq_ignore_ascii_case("multi-enum") || s.eq_ignore_ascii_case("multienum") {
-            Some(CustomFieldType::MultiEnum)
-        } else if s.eq_ignore_ascii_case("state") {
-            Some(CustomFieldType::State)
-        } else if s.eq_ignore_ascii_case("text") {
-            Some(CustomFieldType::Text)
-        } else if s.eq_ignore_ascii_case("date") {
-            Some(CustomFieldType::Date)
-        } else if s.eq_ignore_ascii_case("integer") || s.eq_ignore_ascii_case("int") {
-            Some(CustomFieldType::Integer)
-        } else if s.eq_ignore_ascii_case("float") {
-            Some(CustomFieldType::Float)
-        } else if s.eq_ignore_ascii_case("period") {
-            Some(CustomFieldType::Period)
-        } else {
-            None
+        match s.to_ascii_lowercase().as_str() {
+            "enum" | "single-enum" | "singleenum" => Some(CustomFieldType::SingleEnum),
+            "multi-enum" | "multienum" => Some(CustomFieldType::MultiEnum),
+            "state" => Some(CustomFieldType::State),
+            "text" => Some(CustomFieldType::Text),
+            "date" => Some(CustomFieldType::Date),
+            "integer" | "int" => Some(CustomFieldType::Integer),
+            "float" => Some(CustomFieldType::Float),
+            "period" => Some(CustomFieldType::Period),
+            _ => None,
         }
-    }
-}
-
-impl std::fmt::Display for CustomFieldType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            CustomFieldType::SingleEnum => "enum",
-            CustomFieldType::MultiEnum => "multi-enum",
-            CustomFieldType::State => "state",
-            CustomFieldType::Text => "text",
-            CustomFieldType::Date => "date",
-            CustomFieldType::Integer => "integer",
-            CustomFieldType::Float => "float",
-            CustomFieldType::Period => "period",
-        };
-        write!(f, "{}", s)
     }
 }
 
@@ -596,59 +585,16 @@ pub enum BundleType {
 }
 
 impl BundleType {
-    /// Convert to YouTrack API path segment
-    pub fn to_api_path(&self) -> &'static str {
-        match self {
-            BundleType::Enum => "enum",
-            BundleType::State => "state",
-            BundleType::OwnedField => "ownedField",
-            BundleType::Version => "version",
-            BundleType::Build => "build",
-        }
-    }
-
-    /// Convert to YouTrack $type name for API references
-    pub fn to_youtrack_type(&self) -> &'static str {
-        match self {
-            BundleType::Enum => "EnumBundle",
-            BundleType::State => "StateBundle",
-            BundleType::OwnedField => "OwnedFieldBundle",
-            BundleType::Version => "VersionBundle",
-            BundleType::Build => "BuildBundle",
-        }
-    }
-
     /// Parse from string representation
     pub fn parse(s: &str) -> Option<Self> {
-        if s.eq_ignore_ascii_case("enum") {
-            Some(BundleType::Enum)
-        } else if s.eq_ignore_ascii_case("state") {
-            Some(BundleType::State)
-        } else if s.eq_ignore_ascii_case("ownedfield")
-            || s.eq_ignore_ascii_case("owned")
-            || s.eq_ignore_ascii_case("owned-field")
-        {
-            Some(BundleType::OwnedField)
-        } else if s.eq_ignore_ascii_case("version") {
-            Some(BundleType::Version)
-        } else if s.eq_ignore_ascii_case("build") {
-            Some(BundleType::Build)
-        } else {
-            None
+        match s.to_ascii_lowercase().as_str() {
+            "enum" => Some(BundleType::Enum),
+            "state" => Some(BundleType::State),
+            "ownedfield" | "owned" | "owned-field" => Some(BundleType::OwnedField),
+            "version" => Some(BundleType::Version),
+            "build" => Some(BundleType::Build),
+            _ => None,
         }
-    }
-}
-
-impl std::fmt::Display for BundleType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            BundleType::Enum => "enum",
-            BundleType::State => "state",
-            BundleType::OwnedField => "ownedField",
-            BundleType::Version => "version",
-            BundleType::Build => "build",
-        };
-        write!(f, "{}", s)
     }
 }
 
@@ -781,6 +727,37 @@ mod tests {
         let result = SearchResult::from_items(vec![1, 2, 3]);
         assert_eq!(result.items, vec![1, 2, 3]);
         assert_eq!(result.total, None);
+    }
+
+    #[test]
+    fn project_custom_field_builder_matches_the_hand_written_field() {
+        let field = ProjectCustomField::new("status", "Status", "state[1]")
+            .required()
+            .with_states([("Open", false), ("Closed", true)]);
+        let literal = ProjectCustomField {
+            id: "status".to_string(),
+            name: "Status".to_string(),
+            field_type: "state[1]".to_string(),
+            required: true,
+            values: vec!["Open".to_string(), "Closed".to_string()],
+            state_values: vec![
+                StateValueInfo {
+                    name: "Open".to_string(),
+                    is_resolved: false,
+                    ordinal: 0,
+                },
+                StateValueInfo {
+                    name: "Closed".to_string(),
+                    is_resolved: true,
+                    ordinal: 1,
+                },
+            ],
+            values_complete: false,
+        };
+        assert_eq!(
+            serde_json::to_string(&field).unwrap(),
+            serde_json::to_string(&literal).unwrap()
+        );
     }
 
     #[test]
@@ -983,74 +960,6 @@ impl Issue {
                     if fields.assignee.is_none() && name.eq_ignore_ascii_case("assignee") =>
                 {
                     fields.assignee = login.as_ref();
-                }
-                _ => {}
-            }
-            if fields.state.is_some() && fields.priority.is_some() && fields.assignee.is_some() {
-                break;
-            }
-        }
-        fields
-    }
-}
-
-#[cfg(test)]
-mod update_common_fields_tests {
-    use super::*;
-
-    #[test]
-    fn update_common_fields_assignee_requires_name_match() {
-        let update = UpdateIssue {
-            custom_fields: vec![
-                CustomFieldUpdate::SingleUser {
-                    name: "Reporter".to_string(),
-                    login: "wrong-user".to_string(),
-                },
-                CustomFieldUpdate::SingleUser {
-                    name: "Assignee".to_string(),
-                    login: "right-user".to_string(),
-                },
-            ],
-            ..Default::default()
-        };
-        let fields = update.common_fields();
-        assert_eq!(fields.assignee.map(|s| s.as_str()), Some("right-user"));
-    }
-
-    #[test]
-    fn update_common_fields_empty_when_no_named_fields() {
-        let update = UpdateIssue {
-            custom_fields: vec![CustomFieldUpdate::SingleUser {
-                name: "Reporter".to_string(),
-                login: "someone".to_string(),
-            }],
-            ..Default::default()
-        };
-        let fields = update.common_fields();
-        assert!(fields.state.is_none());
-        assert!(fields.priority.is_none());
-        assert!(fields.assignee.is_none());
-    }
-}
-
-impl UpdateIssue {
-    /// Same extraction as [`Issue::common_fields`] for update payloads.
-    pub fn common_fields(&self) -> CommonFields<'_> {
-        let mut fields = CommonFields::default();
-        for cf in &self.custom_fields {
-            match cf {
-                CustomFieldUpdate::State { value, .. } if fields.state.is_none() => {
-                    fields.state = Some(value);
-                }
-                CustomFieldUpdate::SingleEnum { name, value }
-                    if fields.priority.is_none() && name.eq_ignore_ascii_case("priority") =>
-                {
-                    fields.priority = Some(value);
-                }
-                CustomFieldUpdate::SingleUser { name, login }
-                    if fields.assignee.is_none() && name.eq_ignore_ascii_case("assignee") =>
-                {
-                    fields.assignee = Some(login);
                 }
                 _ => {}
             }

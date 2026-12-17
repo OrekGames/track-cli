@@ -524,18 +524,51 @@ pub fn custom_field_response_to_core(
     }
 }
 
+/// YouTrack wire names per bundle type: (type, API path segment, `$type` name).
+/// The path segment doubles as the core `BundleDefinition::bundle_type` string.
+const BUNDLE_TYPES: &[(core::BundleType, &str, &str)] = &[
+    (core::BundleType::Enum, "enum", "EnumBundle"),
+    (core::BundleType::State, "state", "StateBundle"),
+    (
+        core::BundleType::OwnedField,
+        "ownedField",
+        "OwnedFieldBundle",
+    ),
+    (core::BundleType::Version, "version", "VersionBundle"),
+    (core::BundleType::Build, "build", "BuildBundle"),
+];
+
+/// YouTrack (API path segment, `$type` name) for a bundle type
+pub fn bundle_wire_names(bundle_type: core::BundleType) -> (&'static str, &'static str) {
+    BUNDLE_TYPES
+        .iter()
+        .find(|(t, ..)| *t == bundle_type)
+        .map(|&(_, path, type_name)| (path, type_name))
+        .expect("every BundleType is listed in BUNDLE_TYPES")
+}
+
+/// YouTrack (field type id, project custom field `$type` name) for a field type
+pub fn field_type_wire_names(field_type: core::CustomFieldType) -> (&'static str, &'static str) {
+    use core::CustomFieldType::*;
+    match field_type {
+        SingleEnum => ("enum[1]", "EnumProjectCustomField"),
+        MultiEnum => ("enum[*]", "EnumProjectCustomField"),
+        State => ("state[1]", "StateProjectCustomField"),
+        Text => ("text[1]", "TextProjectCustomField"),
+        Date => ("date", "DateProjectCustomField"),
+        Integer => ("integer", "SimpleProjectCustomField"),
+        Float => ("float", "SimpleProjectCustomField"),
+        Period => ("period", "PeriodProjectCustomField"),
+    }
+}
+
 /// Convert YouTrack BundleResponse to tracker-core BundleDefinition
 pub fn bundle_response_to_core(bundle: yt::BundleResponse) -> core::BundleDefinition {
-    // Extract bundle type from $type field (e.g., "EnumBundle" -> "enum")
-    let bundle_type = match bundle.bundle_type.as_str() {
-        "EnumBundle" => "enum",
-        "StateBundle" => "state",
-        "OwnedFieldBundle" => "ownedField",
-        "VersionBundle" => "version",
-        "BuildBundle" => "build",
-        other => other,
-    }
-    .to_string();
+    // Map the $type back to its path segment (e.g., "EnumBundle" -> "enum")
+    let bundle_type = BUNDLE_TYPES
+        .iter()
+        .find(|(.., type_name)| *type_name == bundle.bundle_type)
+        .map_or(bundle.bundle_type.clone(), |(_, path, _)| path.to_string());
 
     core::BundleDefinition {
         id: bundle.id,

@@ -1,48 +1,9 @@
 use predicates::prelude::*;
-use std::net::TcpListener;
 use std::path::Path;
-use std::thread;
-use std::time::Duration;
 
 mod common;
+use common::http::{MockHttp, Response};
 use common::{temp_dir, track_in};
-
-/// Helper to create a mock server that handles multiple sequential requests.
-fn start_mock_server_multi(responses: Vec<String>) -> (thread::JoinHandle<()>, u16) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind to port");
-    let port = listener.local_addr().unwrap().port();
-
-    let handle = thread::spawn(move || {
-        use std::io::{Read, Write};
-        for body in &responses {
-            if let Some(mut stream) = listener.incoming().flatten().next() {
-                let mut buffer = [0; 4096];
-                // Read headers
-                let _ = stream.read(&mut buffer);
-
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
-
-                // Draining the request body before closing is important on Windows
-                // to avoid "Connection forcibly closed by remote host" errors (RST).
-                let _ = stream.shutdown(std::net::Shutdown::Write);
-                let mut discard = [0; 1024];
-                while let Ok(n) = stream.read(&mut discard) {
-                    if n == 0 {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    (handle, port)
-}
 
 #[test]
 fn test_issue_update_verification_warning() {
@@ -63,8 +24,8 @@ fn test_issue_update_verification_warning() {
     })
     .to_string();
 
-    let (_server, port) = start_mock_server_multi(vec![issue_json.clone(), issue_json]);
-    thread::sleep(Duration::from_millis(100));
+    let server = MockHttp::sequence(vec![issue_json.clone(), issue_json]);
+    let port = server.port();
     let home = temp_dir();
 
     track_in(&home)
@@ -105,8 +66,8 @@ fn test_issue_create_verification_warning() {
     })
     .to_string();
 
-    let (_server, port) = start_mock_server_multi(vec![project_json, issue_json]);
-    thread::sleep(Duration::from_millis(100));
+    let server = MockHttp::sequence(vec![project_json, issue_json]);
+    let port = server.port();
     let home = temp_dir();
 
     track_in(&home)
@@ -156,8 +117,8 @@ fn test_issue_update_verbose_diff() {
     })
     .to_string();
 
-    let (_server, port) = start_mock_server_multi(vec![old_issue, new_issue.clone(), new_issue]);
-    thread::sleep(Duration::from_millis(100));
+    let server = MockHttp::sequence(vec![old_issue, new_issue.clone(), new_issue]);
+    let port = server.port();
     let home = temp_dir();
 
     track_in(&home)
@@ -180,18 +141,9 @@ fn test_issue_update_verbose_diff() {
 }
 
 /// A fake GitHub API for issue #42 of `o/r`: GET returns it in `initial_state`,
-/// PATCH returns it in `final_state`. Returns the server's port and the
-/// `METHOD path body` of every request it answered.
-fn start_github_issue_server(
-    initial_state: &'static str,
-    final_state: &'static str,
-) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-    use std::io::{BufRead, BufReader, Read, Write};
-
-    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind to port");
-    let port = listener.local_addr().unwrap().port();
-    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let recorded = requests.clone();
+/// PATCH returns it in `final_state`. [`MockHttp::requests`] holds every
+/// request it answered.
+fn start_github_issue_server(initial_state: &'static str, final_state: &'static str) -> MockHttp {
     let issue = |state: &str| {
         serde_json::json!({
             "id": 1042, "number": 42, "title": "Ship it", "body": "", "state": state,
@@ -202,46 +154,13 @@ fn start_github_issue_server(
         .to_string()
     };
 
-    thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut request_line = String::new();
-            let _ = reader.read_line(&mut request_line);
-            let mut content_length = 0;
-            loop {
-                let mut header = String::new();
-                if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
-                    break;
-                }
-                if let Some((name, value)) = header.split_once(':')
-                    && name.eq_ignore_ascii_case("content-length")
-                {
-                    content_length = value.trim().parse().unwrap_or(0);
-                }
-            }
-            let mut body = vec![0; content_length];
-            let _ = reader.read_exact(&mut body);
-
-            let mut parts = request_line.split_whitespace();
-            let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            let (status, response) = match (method, path) {
-                ("GET", "/repos/o/r/issues/42") => ("200 OK", issue(initial_state)),
-                ("PATCH", "/repos/o/r/issues/42") => ("200 OK", issue(final_state)),
-                _ => ("404 Not Found", r#"{"message":"Not Found"}"#.to_string()),
-            };
-            recorded.lock().unwrap().push(format!(
-                "{method} {path} {}",
-                String::from_utf8_lossy(&body)
-            ));
-            let _ = write!(
-                stream,
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
-                response.len()
-            );
+    MockHttp::start(usize::MAX, move |request| {
+        match (request.method.as_str(), request.target.as_str()) {
+            ("GET", "/repos/o/r/issues/42") => Response::ok(issue(initial_state)),
+            ("PATCH", "/repos/o/r/issues/42") => Response::ok(issue(final_state)),
+            _ => Response::status(404, r#"{"message":"Not Found"}"#),
         }
-    });
-
-    (port, requests)
+    })
 }
 
 /// [`common::track_in`] `home`, configured by the environment for GitHub at
@@ -262,22 +181,28 @@ fn track_github(home: &Path, port: u16) -> assert_cmd::Command {
 fn test_github_start_and_complete_default_to_open_and_closed() {
     for (action, initial, expected) in [("complete", "open", "closed"), ("start", "closed", "open")]
     {
-        let (port, requests) = start_github_issue_server(initial, expected);
+        let server = start_github_issue_server(initial, expected);
         let home = temp_dir();
 
-        track_github(&home, port)
+        track_github(&home, server.port())
             .args(["issue", action, "42"])
             .assert()
             .success()
             .stdout(predicate::str::contains(format!("Status={expected}")))
             .stderr(predicate::str::contains("Warning").not());
 
-        let patch = requests
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|request| request.starts_with("PATCH "))
-            .cloned()
+        let patch = server
+            .requests()
+            .into_iter()
+            .find(|request| request.method == "PATCH")
+            .map(|request| {
+                format!(
+                    "{} {} {}",
+                    request.method,
+                    request.target,
+                    request.body_text()
+                )
+            })
             .unwrap_or_else(|| panic!("{action} sent no PATCH"));
         let body: serde_json::Value =
             serde_json::from_str(patch.splitn(3, ' ').nth(2).unwrap()).unwrap();
@@ -288,10 +213,10 @@ fn test_github_start_and_complete_default_to_open_and_closed() {
 /// State names are compared case-insensitively, as every backend matches them.
 #[test]
 fn test_state_verification_ignores_case() {
-    let (port, _requests) = start_github_issue_server("open", "closed");
+    let server = start_github_issue_server("open", "closed");
     let home = temp_dir();
 
-    track_github(&home, port)
+    track_github(&home, server.port())
         .args(["issue", "complete", "42", "--state", "Closed"])
         .assert()
         .success()
@@ -301,10 +226,10 @@ fn test_state_verification_ignores_case() {
 /// A transition that did not happen still warns.
 #[test]
 fn test_state_verification_warns_when_state_did_not_change() {
-    let (port, _requests) = start_github_issue_server("open", "open");
+    let server = start_github_issue_server("open", "open");
     let home = temp_dir();
 
-    track_github(&home, port)
+    track_github(&home, server.port())
         .args(["issue", "complete", "42"])
         .assert()
         .success()
