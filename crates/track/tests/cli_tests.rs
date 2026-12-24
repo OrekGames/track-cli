@@ -114,7 +114,8 @@ fn test_help_command() {
         .arg("--help")
         .assert()
         .success()
-        .stdout(predicate::str::contains("CLI for issue tracking systems"));
+        .stdout(predicate::str::contains("CLI for issue tracking systems"))
+        .stdout(predicate::str::contains("[default: agent]"));
 }
 
 #[test]

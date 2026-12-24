@@ -629,11 +629,41 @@ fn test_pagination_hint_on_full_page() {
     ])
     .to_string();
 
-    let server = MockHttp::sequence(vec![search_response, count_response]);
+    let server = MockHttp::sequence(vec![
+        search_response.clone(),
+        count_response.clone(),
+        search_response,
+        count_response,
+    ]);
     let port = server.port();
 
-    let output = track_in(&dir)
+    let agent_output = track_in(&dir)
         .args(["issue", "search", "project: PROJ", "--limit", "2"])
+        .env("TRACKER_TOKEN", "test-token")
+        .env("TRACKER_URL", format!("http://127.0.0.1:{}", port))
+        .timeout(Duration::from_secs(5))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let agent_stdout = String::from_utf8(agent_output.stdout).unwrap();
+    assert!(
+        agent_stdout.contains("# 2 shown of 10; more may exist:") && agent_stdout.contains("--all"),
+        "Default agent output should include pagination footer on stdout, got:\n{}",
+        agent_stdout
+    );
+
+    let output = track_in(&dir)
+        .args([
+            "-o",
+            "text",
+            "issue",
+            "search",
+            "project: PROJ",
+            "--limit",
+            "2",
+        ])
         .env("TRACKER_TOKEN", "test-token")
         .env("TRACKER_URL", format!("http://127.0.0.1:{}", port))
         .timeout(Duration::from_secs(5))
@@ -645,7 +675,7 @@ fn test_pagination_hint_on_full_page() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
         stderr.contains("results shown"),
-        "Should show pagination hint on full page, got stderr: {}",
+        "Should show pagination hint on full page in -o text mode, got stderr: {}",
         stderr
     );
     assert!(
@@ -769,11 +799,41 @@ fn test_pagination_hint_shows_total() {
     ])
     .to_string();
 
-    let server = MockHttp::sequence(vec![search_response, count_response]);
+    let server = MockHttp::sequence(vec![
+        search_response.clone(),
+        count_response.clone(),
+        search_response,
+        count_response,
+    ]);
     let port = server.port();
 
-    let output = track_in(&dir)
+    let agent_output = track_in(&dir)
         .args(["issue", "search", "project: PROJ", "--limit", "2"])
+        .env("TRACKER_TOKEN", "test-token")
+        .env("TRACKER_URL", format!("http://127.0.0.1:{}", port))
+        .timeout(Duration::from_secs(5))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let agent_stdout = String::from_utf8(agent_output.stdout).unwrap();
+    assert!(
+        agent_stdout.contains("# 2 shown of 10;"),
+        "Default agent output should include total count in footer, got:\n{}",
+        agent_stdout
+    );
+
+    let output = track_in(&dir)
+        .args([
+            "-o",
+            "text",
+            "issue",
+            "search",
+            "project: PROJ",
+            "--limit",
+            "2",
+        ])
         .env("TRACKER_TOKEN", "test-token")
         .env("TRACKER_URL", format!("http://127.0.0.1:{}", port))
         .timeout(Duration::from_secs(5))
@@ -785,7 +845,7 @@ fn test_pagination_hint_shows_total() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
         stderr.contains("of 10 total"),
-        "Should show total count in hint, got stderr: {}",
+        "Should show total count in hint in -o text mode, got stderr: {}",
         stderr
     );
 }

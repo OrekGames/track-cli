@@ -147,7 +147,7 @@ fn try_fast_parse_prime() -> Option<Cli> {
         _ => return None,
     };
 
-    let format = value_enum_from_env::<CliFormat>(OUTPUT_ENV).unwrap_or(CliFormat::Text);
+    let format = value_enum_from_env::<CliFormat>(OUTPUT_ENV).unwrap_or(CliFormat::Agent);
     let error_format = value_enum_from_env::<ErrorFormat>(ERROR_FORMAT_ENV).unwrap_or(
         if format.render_mode().is_json() {
             ErrorFormat::Json

@@ -1569,7 +1569,7 @@ fn test_github_pagination_hint_on_full_page() {
 
     let dir = temp_dir();
     let cfg = write_github_mock_config(&dir, port);
-    let output = track_in(&dir)
+    let agent_output = track_in(&dir)
         .args(["-b", "github", "--config"])
         .arg(&cfg)
         .args(["issue", "search", "is:open", "--limit", "2"])
@@ -1579,10 +1579,27 @@ fn test_github_pagination_hint_on_full_page() {
         .get_output()
         .clone();
 
-    let stderr = String::from_utf8(output.stderr).unwrap();
+    let agent_stdout = String::from_utf8(agent_output.stdout).unwrap();
+    assert!(
+        agent_stdout.contains("# 2 shown of 10; more may exist:"),
+        "Default agent output should include pagination footer on stdout, got:\n{}",
+        agent_stdout
+    );
+
+    let text_output = track_in(&dir)
+        .args(["-o", "text", "-b", "github", "--config"])
+        .arg(&cfg)
+        .args(["issue", "search", "is:open", "--limit", "2"])
+        .timeout(Duration::from_secs(5))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let stderr = String::from_utf8(text_output.stderr).unwrap();
     assert!(
         stderr.contains("results shown"),
-        "Should show pagination hint on full page, got stderr: {}",
+        "Should show pagination hint on stderr in -o text mode, got stderr: {}",
         stderr
     );
 }

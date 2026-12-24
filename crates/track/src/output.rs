@@ -20,12 +20,12 @@ pub const OUTPUT_ENV: &str = "TRACK_OUTPUT";
 /// Value installed by coding-agent hooks (`-o agent`).
 pub const OUTPUT_ENV_VALUE: &str = "agent";
 
-/// Rendering mode selected from `-o` / `TRACK_OUTPUT`.
+/// Rendering mode selected from `-o` / `TRACK_OUTPUT` (defaults to [`RenderMode::Agent`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RenderMode {
     #[default]
-    Text,
     Agent,
+    Text,
     Json,
     Jsonl,
 }

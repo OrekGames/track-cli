@@ -42,7 +42,7 @@ Commands that need a project key or schema for validation/coercion read from `sn
 ```bash
 track context [--project PROJ] [--refresh] [--include-issues] [--issue-limit 25]
 track -o json context
-track -o agent context --include-issues
+track -o text context --include-issues
 ```
 
 JSON output includes `generated_at`, `cache_updated_at`, `cache_age_seconds`, `stale`, `backend`, `base_url`, `default_project`, `current_user`, `projects`, `schemas`, `query_templates`, `recent_items`, and optional `items` (fetched via portable `FilterSpec { stages_not_in: [done, canceled] }` when `--include-issues` is set).

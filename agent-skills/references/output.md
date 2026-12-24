@@ -8,12 +8,12 @@ Read for the exact output contract: what goes to stdout and stderr, `-o agent`, 
 - **stdout** carries only the result: pretty-printed JSON in `-o json`, or compact JSON Lines in `-o jsonl`. JSONL is root-aware: top-level arrays (`i s`, `p ls`, `i comments`, `i history`) print one element per line (empty array prints nothing); single objects print on one line. Nested arrays remain inside their line. `completions` rejects `-o jsonl`.
 - **stderr** carries ALL diagnostics — warnings, pagination hints, progress, and errors (one JSON object on a single line in JSON/JSONL mode). Never parse stdout for error objects; check the exit code and read stderr.
 
-## Agent output (`-o agent`)
+## Agent output (default, `-o agent`)
 
-`-o agent` is compact text written for AI agents: no color, no decoration, and explicit completeness footers. Set `TRACK_OUTPUT=agent` to make it the default (an explicit `-o` still wins; empty or unknown values are ignored).
+`agent` is the default output format in `track` v3.0: compact text written for AI agents with no color, no decoration, and explicit completeness footers. Pass `-o text` or set `TRACK_OUTPUT=text` for human-oriented colored text (`TRACK_OUTPUT` overrides the default when `-o` is omitted; an explicit `-o` always wins, and empty or unknown values are ignored).
 
 ```text
-$ track -o agent i s --stage todo,in_progress --limit 2
+$ track i s --stage todo,in_progress --limit 2
 # key	stage	status	priority	assignee	title
 PROJ-123	in_progress	In Development	Major	jdoe	Fix login timeout under proxy
 PROJ-124	todo	Open	-	-	Add CLI --cursor flag
@@ -22,7 +22,7 @@ PROJ-124	todo	Open	-	-	Add CLI --cursor flag
 
 Both canonical `stage` and backend-exact `status` appear on every row. Multiple assignees are comma-joined (`jdoe,bob`).
 
-Single-item detail (`track -o agent PROJ-123`):
+Single-item detail (`track PROJ-123`):
 ```text
 PROJ-123  Fix login timeout under proxy
 status: In Progress [in_progress] | priority: Major [high] | kind: Bug | assignees: jdoe | milestone: v3.0 | parent: PROJ-100
@@ -33,7 +33,7 @@ Reproduces when `SSL_CERT_FILE` is set.
 ```
 When `body_lossy` is `true`, the body heading reads: `body (lossy markdown projection; prefer --append-body on update):`.
 
-Write acknowledgement (`track -o agent i u ...`, `i start`, `i done`, `i new`):
+Write acknowledgement (`track i u ...`, `i start`, `i done`, `i new`):
 ```text
 updated PROJ-123  Fix login timeout under proxy | status: Done [done] | priority: Major | assignees: jdoe | Components: TLS, Auth
 ```

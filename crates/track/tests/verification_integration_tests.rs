@@ -103,6 +103,8 @@ fn test_issue_update_verbose_diff() {
 
     track_in(&home)
         .args([
+            "-o",
+            "text",
             "issue",
             "update",
             "PROJ-123",
@@ -169,7 +171,7 @@ fn test_github_start_and_complete_default_to_open_and_closed() {
             .assert()
             .success()
             .stdout(predicate::str::contains(format!(
-                "-> {expected} [{expected_stage}]"
+                "status: {expected} [{expected_stage}]"
             )))
             .stderr(predicate::str::contains("Warning").not());
 

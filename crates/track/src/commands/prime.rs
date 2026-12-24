@@ -355,7 +355,9 @@ pub fn render_prime_text(ctx: &PrimeContext) -> String {
         out.push_str(&format!("templates (-T): {}\n", names.join(", ")));
     }
 
-    out.push_str("commands: track -o agent i s -T unresolved | track i create -p <KEY> --title \"...\" | track guide\n");
+    out.push_str(
+        "commands: track i s -T unresolved | track i create -p <KEY> --title \"...\" | track guide\n",
+    );
     out
 }
 

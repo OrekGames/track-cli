@@ -1500,7 +1500,7 @@ fn test_jira_pagination_hint_on_full_page() {
     let port = server.port();
 
     let cfg = write_jira_mock_config(&dir, port);
-    let output = track_in(&dir)
+    let agent_output = track_in(&dir)
         .args(["-b", "jira", "--config"])
         .arg(&cfg)
         .args(["issue", "search", "project = TEST", "--limit", "2"])
@@ -1510,10 +1510,27 @@ fn test_jira_pagination_hint_on_full_page() {
         .get_output()
         .clone();
 
-    let stderr = String::from_utf8(output.stderr).unwrap();
+    let agent_stdout = String::from_utf8(agent_output.stdout).unwrap();
+    assert!(
+        agent_stdout.contains("# 2 shown; more may exist:"),
+        "Default agent output should include pagination footer on stdout, got:\n{}",
+        agent_stdout
+    );
+
+    let text_output = track_in(&dir)
+        .args(["-o", "text", "-b", "jira", "--config"])
+        .arg(&cfg)
+        .args(["issue", "search", "project = TEST", "--limit", "2"])
+        .timeout(Duration::from_secs(5))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let stderr = String::from_utf8(text_output.stderr).unwrap();
     assert!(
         stderr.contains("results shown"),
-        "Should show pagination hint on full page, got stderr: {}",
+        "Should show pagination hint on stderr in -o text mode, got stderr: {}",
         stderr
     );
 }

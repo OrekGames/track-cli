@@ -356,7 +356,10 @@ fn warm_start_with_stage_or_explicit_status_is_one_call() {
         .args(["issue", "start", "DEMO-1", "--status", "In Progress"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("started DEMO-1 -> In Progress"));
+        .stdout(
+            predicate::str::contains("started DEMO-1")
+                .and(predicate::str::contains("status: In Progress")),
+        );
 
     assert_eq!(take_calls(&scenario), ["transition_item"]);
 }

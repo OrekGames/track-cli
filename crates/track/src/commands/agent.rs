@@ -112,7 +112,7 @@ const PROJECT_INSTRUCTIONS: &str = "\
 This project's issues are managed with the `track` CLI.
 
 - Before reading or changing issues, run `track prime`. It prints this project's state names, required fields, valid values and users. Use those; do not guess them.
-- Add `-o agent` for compact output, or `-o json` to parse.
+- Output defaults to compact `agent` format; add `-o json` to parse (or `-o text` for colored human output).
 - A failed command prints `Code:` and often `Hint:`; follow the hint.
 - `track guide` lists reference topics, such as this backend's query syntax.";
 
@@ -123,7 +123,7 @@ const USER_INSTRUCTIONS: &str = "\
 In a project with a `.track.toml`, issues are managed with the `track` CLI.
 
 - Before reading or changing issues there, run `track prime`. It prints the project's state names, required fields, valid values and users. Use those; do not guess them.
-- Add `-o agent` for compact output, or `-o json` to parse.
+- Output defaults to compact `agent` format; add `-o json` to parse (or `-o text` for colored human output).
 - A failed command prints `Code:` and often `Hint:`; follow the hint.
 - `track guide` lists reference topics, such as the backend's query syntax.";
 

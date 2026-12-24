@@ -206,10 +206,10 @@ Orek's user config folder is `$OREK_HOME/config/` when that is set, else
   `.track.toml` it hands the project briefing to the agent in that tool's hook format; anywhere
   else it adds nothing. It reads the session's folder from the hook input, so it briefs the
   project the agent opened.
-- **Agent output.** The Claude Code hook sets `TRACK_OUTPUT=agent` for the session's shell
-  commands, Cursor's hook returns it, and Codex gets it in `config.toml`
-  (`[shell_environment_policy] set`). Antigravity, Gemini CLI and Orek.ai have no setting for
-  it; the instructions tell the agent to add `-o agent`.
+- **Agent output.** `agent` is already `track`'s default format; in addition, the Claude Code hook
+  sets `TRACK_OUTPUT=agent` for the session's shell commands, Cursor's hook returns it, and Codex
+  gets it in `config.toml` (`[shell_environment_policy] set`) so agent sessions stay compact even
+  if you set `TRACK_OUTPUT=text` in your personal shell.
 - **Codex** runs a hook only after you trust it: open `/hooks` in Codex once.
 - **Cursor** also runs Claude Code's hooks. When both are installed, the Claude Code one stays
   quiet inside Cursor so the briefing arrives once.
@@ -255,14 +255,15 @@ written for, and `workflow list` / `-T` resolution only use templates for the
 selected service — a cache refreshed for another service is ignored, not mixed
 in.
 
-## Agent output (`-o agent`)
+## Agent output (default, `-o agent`)
 
-`-o agent` is text written for an AI agent to read: no colour, no decoration, and nothing cut
-without saying so. Set `TRACK_OUTPUT=agent` to make it the default (an explicit `-o` still
-wins; an empty or unknown value is ignored).
+`agent` is the default output format: compact text written for an AI agent to read, with no colour,
+no decoration, and nothing cut without saying so. Pass `-o text` or set `TRACK_OUTPUT=text` for
+human-oriented coloured text (`TRACK_OUTPUT` overrides the default when `-o` is omitted; an explicit
+`-o` always wins, and an empty or unknown value is ignored).
 
 ```
-$ track -o agent i s --stage todo,in_progress --limit 2
+$ track i s --stage todo,in_progress --limit 2
 # key	stage	status	priority	assignee	title
 DEMO-1	todo	Open	Normal	jdoe	Implement user authentication
 DEMO-2	in_progress	In Progress	High	-	Fix login timeout

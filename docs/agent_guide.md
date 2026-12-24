@@ -8,7 +8,7 @@
 |--------|---------|
 | **Binary** | `track` (or `target/release/track` if not installed) |
 | **Backends** | YouTrack (default), Jira (`-b jira`/`-b j`), GitHub (`-b github`/`-b gh`), GitLab (`-b gitlab`/`-b gl`), Linear (`-b linear`/`-b lin`) |
-| **Output** | Text (default), JSON (`-o json`), JSON Lines (`-o jsonl`), or compact agent text (`-o agent`, or `TRACK_OUTPUT=agent`) |
+| **Output** | Compact agent text (default, `-o agent`), human text (`-o text` / `TRACK_OUTPUT=text`), JSON (`-o json`), or JSON Lines (`-o jsonl`) |
 | **Config** | `.track.toml` (project), `~/.tracker-cli/.track.toml` (global), env vars, or CLI flags |
 | **Cache** | `.tracker-cache/` (project) or `~/.tracker-cli/cache/` (global) - run `track cache refresh` for context |
 | **AI Context** | `track context` - aggregated context in single command |
@@ -1290,14 +1290,15 @@ track -o jsonl p ls --select key,name
   write is done, so the command prints its whole JSON output and exits 0.
 - Text output (including `-o agent`) rejects the flag.
 
-### Agent output (`-o agent`)
+### Agent output (default, `-o agent`)
 
-`-o agent` is text written for an AI agent to read: no color, no decoration, and nothing cut
-without saying so. Set `TRACK_OUTPUT=agent` to make it the default (an explicit `-o` still
-wins; an empty or unknown value is ignored).
+`agent` is the default output format: compact text written for an AI agent to read, with no color,
+no decoration, and nothing cut without saying so. Pass `-o text` or set `TRACK_OUTPUT=text` for
+human-oriented colored text (`TRACK_OUTPUT` overrides the default when `-o` is omitted; an explicit
+`-o` always wins, and an empty or unknown value is ignored).
 
 ```
-$ track -o agent i s --stage todo,in_progress --limit 2
+$ track i s --stage todo,in_progress --limit 2
 # key	stage	status	priority	assignee	title
 DEMO-1	todo	Open	Normal	jdoe	Implement user authentication
 DEMO-2	in_progress	In Progress	High	-	Fix login timeout

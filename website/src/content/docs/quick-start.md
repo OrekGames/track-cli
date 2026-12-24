@@ -102,9 +102,10 @@ track i u PROJ-123 --priority High             # Update
 track wiki list -p PROJ                        # List wiki pages in a project
 ```
 
-Add `-o json` (or `--format json`) to any command for machine-readable output:
+Output defaults to compact `agent` text (no color, explicit completeness footers). Pass `-o text` (or set `TRACK_OUTPUT=text`) for human-oriented colored output, or `-o json` / `-o jsonl` for machine-readable output:
 
 ```bash
+track -o text PROJ-123
 track -o json PROJ-123
 ```
 

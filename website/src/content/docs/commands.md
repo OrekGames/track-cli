@@ -435,7 +435,9 @@ track -o json context          # JSON for parsing
 ## Output formats
 
 ```bash
-track PROJ-123              # Text (default)
+track PROJ-123              # Compact agent text (default)
+track -o text PROJ-123      # Human-oriented colored text (or TRACK_OUTPUT=text)
 track -o json PROJ-123      # JSON
 track --format json p ls    # JSON
+track -o jsonl p ls         # JSON Lines
 ```

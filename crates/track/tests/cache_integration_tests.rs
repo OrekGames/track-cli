@@ -407,9 +407,19 @@ fn test_context_loads_from_cache() {
     let dir = temp_dir();
     let scenario = warm_cache(&dir);
 
+    // Default `agent` output renders the compact prime briefing from cache.
     common::track_mock(&dir, &scenario)
         .env("TRACKER_DEFAULT_PROJECT", "DEMO")
         .args(["context"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("DEMO"))
+        .stdout(predicate::str::contains("project: DEMO"));
+
+    // `-o text` renders the human-oriented context view from cache.
+    common::track_mock(&dir, &scenario)
+        .env("TRACKER_DEFAULT_PROJECT", "DEMO")
+        .args(["-o", "text", "context"])
         .assert()
         .success()
         .stdout(predicate::str::contains("DEMO"))

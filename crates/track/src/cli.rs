@@ -28,9 +28,9 @@ fn parse_priority_level(raw: &str) -> Result<PriorityLevel, String> {
 #[derive(Parser, Debug)]
 #[command(name = "track", version, about = "CLI for issue tracking systems")]
 pub struct Cli {
-    /// Output format (jsonl: compact JSON Lines; agent: compact text for AI agents).
-    /// TRACK_OUTPUT sets the default.
-    #[arg(long, short = 'o', value_enum, global = true, default_value_t = CliFormat::Text)]
+    /// Output format (agent: compact text for AI agents [default]; text: human-oriented colored text; json; jsonl: compact JSON Lines).
+    /// TRACK_OUTPUT overrides the default when -o is omitted.
+    #[arg(long, short = 'o', value_enum, global = true, default_value_t = CliFormat::Agent)]
     pub format: CliFormat,
 
     /// Comma-separated dotted field paths to keep in JSON/JSONL output, e.g.
@@ -165,16 +165,17 @@ pub enum OutputFormat {
 }
 
 /// CLI output format. Maps directly onto [`crate::output::RenderMode`].
-#[derive(ValueEnum, Clone, Debug, Copy, PartialEq, Eq)]
+#[derive(ValueEnum, Clone, Debug, Copy, Default, PartialEq, Eq)]
 pub enum CliFormat {
-    /// Human-readable text
+    /// Compact text for AI agents (default; also: TRACK_OUTPUT=agent)
+    #[default]
+    Agent,
+    /// Human-oriented colored text (also: TRACK_OUTPUT=text)
     Text,
     /// One pretty-printed JSON document
     Json,
     /// Compact JSON Lines (one element per line for top-level arrays)
     Jsonl,
-    /// Compact text for AI agents (also: TRACK_OUTPUT=agent)
-    Agent,
 }
 
 impl CliFormat {
@@ -1478,5 +1479,22 @@ mod tests {
         // `eval` falls through to `External`, not a built-in `Eval` command.
         let cli = Cli::parse_from(["track", "eval", "status"]);
         assert!(matches!(cli.command, Commands::External(_)));
+    }
+
+    #[test]
+    fn format_defaults_to_agent_and_accepts_text_override() {
+        assert_eq!(CliFormat::default(), CliFormat::Agent);
+        assert_eq!(
+            Cli::parse_from(["track", "project", "list"]).format,
+            CliFormat::Agent
+        );
+        assert_eq!(
+            Cli::parse_from(["track", "-o", "text", "project", "list"]).format,
+            CliFormat::Text
+        );
+        assert_eq!(
+            Cli::parse_from(["track", "--format", "json", "project", "list"]).format,
+            CliFormat::Json
+        );
     }
 }

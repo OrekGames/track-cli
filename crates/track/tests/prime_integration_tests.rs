@@ -154,10 +154,24 @@ fn prime_prints_the_project_briefing_offline() {
     assert!(stdout.contains("labels: backend, urgent"), "{stdout}");
     assert!(stdout.contains("templates (-T):"), "{stdout}");
     assert!(
+        stdout.contains("commands: track i s -T unresolved"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains('\u{1b}'), "no color in default prime");
+    assert!(
         stdout.len() < 1500,
         "briefing grew to {} bytes:\n{stdout}",
         stdout.len()
     );
+
+    // Fast-path `track prime` also honors TRACK_OUTPUT=json and TRACK_OUTPUT=text.
+    let json: Value = serde_json::from_str(&stdout_of(
+        track_in(&dir).env("TRACK_OUTPUT", "json").arg("prime"),
+    ))
+    .unwrap();
+    assert_eq!(json["backend"], "youtrack");
+    let text = stdout_of(track_in(&dir).env("TRACK_OUTPUT", "text").arg("prime"));
+    assert!(text.starts_with("track prime: youtrack"), "{text}");
 }
 
 #[test]
@@ -593,7 +607,14 @@ fn context_lists_cached_project_schema_states() {
     assert_eq!(schema["status_field_name"], "Stage");
     assert_eq!(schema["states"].as_array().unwrap().len(), 3);
 
-    let text = stdout_of(track_in(&dir).arg("context"));
+    let agent = stdout_of(track_in(&dir).arg("context"));
+    assert!(agent.contains("DEMO"), "{agent}");
+    assert!(
+        agent.contains("Stage: Backlog [todo], Develop [in_progress], Done* [done]"),
+        "{agent}"
+    );
+
+    let text = stdout_of(track_in(&dir).args(["-o", "text", "context"]));
     assert!(text.contains("DEMO"), "{text}");
     assert!(text.contains("Backlog, Develop, Done"), "{text}");
 }

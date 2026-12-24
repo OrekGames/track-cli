@@ -37,7 +37,7 @@ Canonical flags have aliases (`--summary`/`-s`, `--description`/`-d`, `--state`,
 
 ## Output
 
-- `-o agent` (or `TRACK_OUTPUT=agent`): compact text. TSV search header `# key\tstage\tstatus\tpriority\tassignee\ttitle`, full bodies and comments, and a footer stating completeness. Prefer it for reading.
+- Default (`agent`, or `-o agent`): compact text for AI agents. TSV search header `# key\tstage\tstatus\tpriority\tassignee\ttitle`, full bodies and comments, and a footer stating completeness. Pass `-o text` (or `TRACK_OUTPUT=text`) for human-oriented colored text.
 - `-o json` / `-o jsonl`: for parsing. Add `--select key,title,status.stage,status.name,priority,assignees.handle,attributes.Components.value` to keep only what you need (`attributes.<Name>.value` is case-insensitive).
 - stdout is only the result. Warnings, pagination hints and errors go to stderr, in JSON mode too.
 - Exit code 0 is success; 3 not found, 4 not allowed, 5 fix the command, 6 part of a batch failed, 7 retry later, 1 anything else. Failures print `Error:`, a stable `Code:` and often `Hint:` (one JSON object in JSON mode). Follow the hint.
