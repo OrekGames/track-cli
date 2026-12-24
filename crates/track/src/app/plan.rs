@@ -11,10 +11,7 @@ use super::{AppContext, ValidationMode};
 use crate::domain::*;
 use crate::ports::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Execution options for [`PlanApplyService::execute`].
@@ -1028,25 +1025,9 @@ fn load_resume_journal(
 }
 
 fn save_resume_journal(path: &Path, journal: &ResumeJournal) -> DomainResult<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
     let bytes = serde_json::to_vec_pretty(journal)?;
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-
-    let mut file = opts.open(&tmp)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::fsutil::atomic_write(path, &bytes, true)
+        .map_err(|err| DomainError::Io(format!("{err:#}")))
 }
 
 #[cfg(all(test, feature = "mock"))]

@@ -229,7 +229,7 @@ impl GitLabAdapter {
 
     fn get_all_pages<T: DeserializeOwned>(&self, path: &str) -> DomainResult<Vec<T>> {
         let mut page = 1usize;
-        fetch_pages_to_end(&format!("'{path}'"), || {
+        fetch_pages_to_end(&format!("GitLab GET {path}"), || {
             let url = self.project_url(&format!("{path}?per_page={MAX_PER_PAGE}&page={page}"))?;
             let batch: Vec<T> = self.get_json(&url)?;
             page += 1;

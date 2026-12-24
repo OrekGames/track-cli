@@ -36,7 +36,7 @@ pub fn resolve_cache_root() -> Option<PathBuf> {
     if Path::new(".track.toml").exists() {
         return Some(PathBuf::from(CACHE_DIR_NAME));
     }
-    directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".tracker-cli").join("cache"))
+    crate::config::global_cache_dir()
 }
 
 /// Filesystem-backed 2-file metadata cache scoped to one backend instance.

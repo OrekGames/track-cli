@@ -55,21 +55,49 @@ enum Mode {
     Keep(Option<fs::Permissions>),
 }
 
-/// Write `content` to a temp file beside `path`, then rename it over `path`.
-fn write_and_rename(path: &Path, content: &[u8], durable: bool, mode: Mode) -> Result<()> {
-    let temp_path = atomic_write_temp_path(path);
-    {
+/// Create a fresh temp file with `create_new(true)` so pre-created files or
+/// symlinks at a candidate temp path are never followed or overwritten.
+fn open_unique_temp(
+    mut next_temp: impl FnMut() -> PathBuf,
+    mode: &Mode,
+) -> Result<(PathBuf, fs::File)> {
+    const MAX_ATTEMPTS: usize = 8;
+    let mut last_err = None;
+    for _ in 0..MAX_ATTEMPTS {
+        let temp_path = next_temp();
         let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         if matches!(mode, Mode::Private) {
             options.mode(0o600);
         }
 
-        let mut file = options
-            .open(&temp_path)
-            .with_context(|| format!("Failed to create temp file: {}", temp_path.display()))?;
+        match options.open(&temp_path) {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some((temp_path, err));
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("Failed to create temp file: {}", temp_path.display())
+                });
+            }
+        }
+    }
 
+    let (temp_path, err) = last_err.expect("MAX_ATTEMPTS > 0");
+    Err(err).with_context(|| {
+        format!(
+            "Failed to create unique temp file after {MAX_ATTEMPTS} attempts (last: {})",
+            temp_path.display()
+        )
+    })
+}
+
+/// Write `content` to a temp file beside `path`, then rename it over `path`.
+fn write_and_rename(path: &Path, content: &[u8], durable: bool, mode: Mode) -> Result<()> {
+    let (temp_path, mut file) = open_unique_temp(|| atomic_write_temp_path(path), &mode)?;
+    {
         file.write_all(content)
             .with_context(|| format!("Failed to write to temp file: {}", temp_path.display()))?;
         if durable {
@@ -262,5 +290,37 @@ mod tests {
 
         assert_eq!(mode_of(&file), 0o600);
         assert_eq!(mode_of(file.parent().unwrap()), 0o700);
+    }
+
+    #[test]
+    fn open_unique_temp_skips_preexisting_symlink_and_keeps_private_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, "untouched").unwrap();
+
+        let symlink_candidate = dir.path().join("state.json.1.0.tmp");
+        std::os::unix::fs::symlink(&victim, &symlink_candidate).unwrap();
+
+        let file_candidate = dir.path().join("state.json.1.1.tmp");
+        fs::write(&file_candidate, "existing").unwrap();
+
+        let fresh_candidate = dir.path().join("state.json.1.2.tmp");
+        let mut candidates = [
+            symlink_candidate.clone(),
+            file_candidate.clone(),
+            fresh_candidate.clone(),
+        ]
+        .into_iter();
+
+        let (chosen, mut file) =
+            open_unique_temp(|| candidates.next().unwrap(), &Mode::Private).unwrap();
+        file.write_all(b"safe").unwrap();
+        drop(file);
+
+        assert_eq!(chosen, fresh_candidate);
+        assert_eq!(mode_of(&chosen), 0o600);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        assert_eq!(fs::read_to_string(&file_candidate).unwrap(), "existing");
+        assert_eq!(fs::read_to_string(&chosen).unwrap(), "safe");
     }
 }

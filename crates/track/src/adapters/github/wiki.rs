@@ -827,7 +827,12 @@ impl GitHubWiki {
 
         if let Err(push_err) = self.run_git_in_cache(&["push", "origin", "HEAD:refs/heads/master"])
         {
-            let _ = self.run_git_in_cache(&["reset", "--mixed", "HEAD~1"]);
+            if self
+                .run_git_in_cache(&["reset", "--mixed", "HEAD~1"])
+                .is_err()
+            {
+                let _ = fs::remove_dir_all(&self.cache_dir);
+            }
             return Err(wiki_error(format!("Failed to push to master: {push_err}")));
         }
 

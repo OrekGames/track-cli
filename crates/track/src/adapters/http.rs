@@ -303,7 +303,11 @@ where
     let mut items = Vec::new();
     let mut remaining_skip = skip;
 
-    while items.len() < limit {
+    if limit == 0 {
+        return Ok(items);
+    }
+
+    for _ in 0..MAX_PAGES {
         let need = limit - items.len();
         let page = fetch_page(remaining_skip.saturating_add(need))?;
 
@@ -314,12 +318,14 @@ where
             remaining_skip = 0;
         }
 
-        if page.last {
-            break;
+        if items.len() >= limit || page.last {
+            return Ok(items);
         }
     }
 
-    Ok(items)
+    Err(DomainError::PaginationStalled(format!(
+        "window walk did not terminate after {MAX_PAGES} pages"
+    )))
 }
 
 #[cfg(test)]
@@ -560,6 +566,30 @@ mod tests {
         .into_iter();
         let windowed = fetch_window(3, 4, |_| Ok(pages.next().unwrap())).unwrap();
         assert_eq!(windowed, vec![5, 6, 7]);
+
+        let mut zero_calls = 0;
+        let empty = fetch_window::<i32, _>(0, 5, |_| {
+            zero_calls += 1;
+            Ok(RawPage {
+                items: vec![1],
+                last: false,
+            })
+        })
+        .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(zero_calls, 0);
+
+        let mut stalled_calls = 0;
+        let stalled_err = fetch_window::<i32, _>(5, 0, |_| {
+            stalled_calls += 1;
+            Ok(RawPage {
+                items: Vec::new(),
+                last: false,
+            })
+        })
+        .unwrap_err();
+        assert_eq!(stalled_calls, MAX_PAGES);
+        assert!(matches!(stalled_err, DomainError::PaginationStalled(_)));
     }
 
     #[test]
