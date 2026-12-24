@@ -5,11 +5,12 @@
 use crate::anthropic::{
     Client, ContentBlock, Message, MessageContent, MessageRequest, Role, StopReason,
 };
+use crate::evaluator::ContextUsage;
+use crate::scenario::Scenario;
 use crate::tools;
 use anyhow::Result;
 use colored::Colorize;
 use std::path::{Path, PathBuf};
-use tracker_mock::{ContextUsage, Scenario};
 
 /// Result of running a session
 pub struct SessionResult {
@@ -557,7 +558,7 @@ default_project = "{default_project}"
         );
 
         // Nothing ran against the mock, so there is no call log to clear.
-        assert!(!tracker_mock::call_log_path(dir.path()).exists());
+        assert!(!track::mock::call_log_path(dir.path()).exists());
     }
 
     #[test]

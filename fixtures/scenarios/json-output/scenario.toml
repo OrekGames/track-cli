@@ -1,6 +1,3 @@
-# JSON Output Scenario
-# Tests: JSON output format for machine parsing
-
 [scenario]
 name = "json-output"
 description = "Test JSON output format for all major operations"
@@ -27,9 +24,9 @@ Use: track -o json <command> or track --format json <command>
 """
 
 [expected_outcomes]
-issue_json = { method_called = "get_issue", contains = "DEMO-1" }
+issue_json = { method_called = "get_item", contains = "DEMO-1" }
 projects_json = { method_called = "list_projects" }
-fields_json = { method_called = "get_project_custom_fields" }
+fields_json = { method_called = "project_schema" }
 
 [scoring]
 min_commands = 3

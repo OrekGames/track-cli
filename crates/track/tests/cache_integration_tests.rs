@@ -1,8 +1,5 @@
-//! Integration tests for the sharded cache system (v2)
-//!
-//! These tests exercise cache commands end-to-end using the mock backend.
-//! Each test that writes cache files uses a unique temp directory to avoid
-//! interference between tests.
+//! Integration tests for the v3.0 2-file flat JSON cache (`version: 4`:
+//! `.tracker-cache/<backend>/{snapshot.json, runtime.json}`).
 
 use assert_cmd::Command;
 use predicates::prelude::*;
@@ -12,12 +9,10 @@ use std::path::{Path, PathBuf};
 mod common;
 use common::{copy_scenario, fixtures_path, read_json, temp_dir};
 
-/// Get path to the cache-operations scenario
 fn cache_scenario() -> PathBuf {
     fixtures_path().join("cache-operations")
 }
 
-/// Ensure a .track.toml exists in the temp directory so the cache resolves locally.
 fn ensure_project_context(dir: &Path) {
     let track_toml = dir.join(".track.toml");
     if !track_toml.exists() {
@@ -25,17 +20,13 @@ fn ensure_project_context(dir: &Path) {
     }
 }
 
-/// Build a track command pointed at a temp directory with mock backend enabled.
-/// Passes dummy --url and --token since config validation runs before mock activation.
-/// Creates a .track.toml to ensure project context (local cache).
 fn track_in(dir: &Path) -> Command {
     ensure_project_context(dir);
-    common::track_mock(dir, &cache_scenario())
+    let mut cmd = common::track_mock(dir, &cache_scenario());
+    cmd.env("TRACKER_DEFAULT_PROJECT", "DEMO");
+    cmd
 }
 
-/// Build a track command pointed at a temp directory WITHOUT mock (for reading cache only).
-/// Uses a dummy config so validation doesn't require a real server.
-/// Creates a .track.toml to ensure project context (local cache).
 fn track_in_no_mock(dir: &Path) -> Command {
     ensure_project_context(dir);
     let mut cmd = common::track_in(dir);
@@ -43,58 +34,51 @@ fn track_in_no_mock(dir: &Path) -> Command {
     cmd
 }
 
-/// Run `track cache refresh` in the given directory to populate cache for subsequent tests.
 fn populate_cache(dir: &Path) {
     track_in(dir).args(["cache", "refresh"]).assert().success();
 }
 
-/// A private copy of the scenario with the cache in `dir` filled from it
-/// and its call log emptied, so a test sees only the calls that follow.
-/// The shared fixture would mix in other tests' calls.
 fn warm_cache(dir: &Path) -> PathBuf {
     ensure_project_context(dir);
     let scenario = copy_scenario(dir, "cache-operations");
     common::track_mock(dir, &scenario)
+        .env("TRACKER_DEFAULT_PROJECT", "DEMO")
         .args(["cache", "refresh"])
         .assert()
         .success();
-    tracker_mock::clear_call_log(&scenario).unwrap();
+    track::mock::clear_call_log(&scenario).unwrap();
     scenario
 }
 
-/// Assert that the only entry since [`warm_cache`] is the CLI's own record
-/// of `context`: the command answered from the cache and fetched nothing.
 fn assert_answered_from_cache(scenario: &Path) {
-    assert_eq!(
-        common::mock_call_methods(scenario),
-        ["context"],
-        "context fetched from the backend despite a cache for this instance"
+    let calls: Vec<String> = common::mock_call_methods(scenario)
+        .into_iter()
+        .filter(|m| m != "context")
+        .collect();
+    assert!(
+        calls.is_empty(),
+        "context fetched from the backend despite a fresh cache for this instance: {calls:?}"
     );
 }
 
-/// Where `track` keeps the YouTrack cache of the project in `dir`.
 fn cache_root(dir: &Path) -> PathBuf {
     dir.join(".tracker-cache").join("youtrack")
 }
 
-/// The cache file `rel` (relative to [`cache_root`]), parsed.
-fn shard(dir: &Path, rel: &str) -> serde_json::Value {
-    read_json(&cache_root(dir).join(rel))
+fn snapshot_json(dir: &Path) -> serde_json::Value {
+    read_json(&cache_root(dir).join("snapshot.json"))
 }
 
-/// Make the cache in `dir` look as if it was written for another instance
-/// of the same backend (the config's URL changed since, or the cache was
-/// committed by someone using another tracker). Returns the index path.
 fn mark_cache_as_another_instance(dir: &Path) -> PathBuf {
-    let index = cache_root(dir).join("index.json");
-    let mut json = read_json(&index);
-    json["backend_metadata"]["scope"] = "https://elsewhere.test|".into();
-    fs::write(&index, serde_json::to_string_pretty(&json).unwrap()).unwrap();
-    index
+    let snap = cache_root(dir).join("snapshot.json");
+    let mut json = read_json(&snap);
+    json["scope"] = "https://elsewhere.test|".into();
+    fs::write(&snap, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+    snap
 }
 
-fn cache_scope_in(index: &Path) -> String {
-    read_json(index)["backend_metadata"]["scope"]
+fn cache_scope_in(snap: &Path) -> String {
+    read_json(snap)["scope"]
         .as_str()
         .unwrap_or_default()
         .to_string()
@@ -105,162 +89,70 @@ fn cache_scope_in(index: &Path) -> String {
 // =============================================================================
 
 #[test]
-fn test_cache_refresh_creates_sharded_directory_layout() {
+fn test_cache_refresh_creates_two_file_flat_layout() {
     let dir = temp_dir();
     populate_cache(&dir);
 
     let cache_dir = cache_root(&dir);
-
-    // Index
     assert!(
-        cache_dir.join("index.json").exists(),
-        "index.json should exist"
-    );
-
-    // Backend shards
-    assert!(
-        cache_dir.join("backend/tags.json").exists(),
-        "tags.json should exist"
+        cache_dir.join("snapshot.json").is_file(),
+        "snapshot.json should exist"
     );
     assert!(
-        cache_dir.join("backend/query_templates.json").exists(),
-        "query_templates.json should exist"
+        !cache_dir.join("index.json").exists(),
+        "legacy index.json should not be created"
     );
     assert!(
-        cache_dir.join("backend/link_types.json").exists(),
-        "link_types.json should exist"
-    );
-
-    // Project shards (DEMO and OTHER from fixture)
-    assert!(
-        cache_dir.join("projects/DEMO/meta.json").exists(),
-        "DEMO meta.json should exist"
-    );
-    assert!(
-        cache_dir.join("projects/DEMO/fields.json").exists(),
-        "DEMO fields.json should exist"
-    );
-    assert!(
-        cache_dir.join("projects/DEMO/users.json").exists(),
-        "DEMO users.json should exist"
-    );
-    assert!(
-        cache_dir.join("projects/DEMO/workflow.json").exists(),
-        "DEMO workflow.json should exist"
-    );
-    assert!(
-        cache_dir.join("projects/OTHER/meta.json").exists(),
-        "OTHER meta.json should exist"
-    );
-
-    // KB shards
-    assert!(
-        cache_dir.join("kb/articles.json").exists(),
-        "articles.json should exist"
-    );
-    assert!(
-        cache_dir.join("kb/tree.json").exists(),
-        "tree.json should exist"
-    );
-
-    // Runtime shards
-    assert!(
-        cache_dir.join("runtime/recent_issues.json").exists(),
-        "recent_issues.json should exist"
+        !cache_dir.join("projects").exists(),
+        "legacy projects/ shard directory should not be created"
     );
 }
 
 #[test]
-fn test_cache_refresh_index_contains_version_and_metadata() {
+fn test_cache_refresh_snapshot_contains_version_and_metadata() {
     let dir = temp_dir();
     populate_cache(&dir);
 
-    let index = shard(&dir, "index.json");
-
-    assert_eq!(index["version"], 3);
-    assert!(index["updated_at"].is_string());
-    assert_eq!(index["backend_metadata"]["backend_type"], "youtrack");
+    let snap = snapshot_json(&dir);
+    assert_eq!(snap["version"], 4);
+    assert!(snap["updated_at"].is_string());
+    assert_eq!(snap["backend"], "youtrack");
+    assert!(snap["scope"].as_str().unwrap().starts_with("mock:"));
 }
 
 #[test]
-fn test_cache_refresh_project_shard_content() {
+fn test_cache_refresh_snapshot_content() {
     let dir = temp_dir();
     populate_cache(&dir);
 
-    // Check project meta
-    let meta = shard(&dir, "projects/DEMO/meta.json");
-    assert_eq!(meta["short_name"], "DEMO");
-    assert_eq!(meta["name"], "Demo Project");
-    assert_eq!(meta["id"], "0-1");
+    let snap = snapshot_json(&dir);
 
-    // Check fields
-    let fields = shard(&dir, "projects/DEMO/fields.json");
-    let fields_arr = fields.as_array().unwrap();
-    assert!(
-        fields_arr.len() >= 3,
-        "Should have at least State, Priority, Type fields"
-    );
+    let projects = snap["projects"].as_array().unwrap();
+    assert!(projects.len() >= 2);
+    let demo = projects.iter().find(|p| p["key"] == "DEMO").unwrap();
+    assert_eq!(demo["name"], "Demo Project");
+    assert_eq!(demo["id"], "0-1");
 
-    let field_names: Vec<&str> = fields_arr
-        .iter()
-        .map(|f| f["name"].as_str().unwrap())
-        .collect();
-    assert!(field_names.contains(&"State"), "Should have State field");
-    assert!(
-        field_names.contains(&"Priority"),
-        "Should have Priority field"
-    );
+    // Default project schema is populated inside snapshot.schemas["DEMO"]
+    let demo_schema = &snap["schemas"]["DEMO"]["schema"];
+    assert_eq!(demo_schema["project_key"], "DEMO");
+    assert!(!demo_schema["states"].as_array().unwrap().is_empty());
+    assert!(!demo_schema["priorities"].as_array().unwrap().is_empty());
 
-    // Check users
-    let users = shard(&dir, "projects/DEMO/users.json");
-    let users_arr = users.as_array().unwrap();
-    assert_eq!(users_arr.len(), 2);
-    assert_eq!(users_arr[0]["login"], "john.doe");
-
-    // Check workflow
-    let workflow = shard(&dir, "projects/DEMO/workflow.json");
-    assert_eq!(workflow["project_short_name"], "DEMO");
-    let state_fields = workflow["state_fields"].as_array().unwrap();
-    assert!(
-        !state_fields.is_empty(),
-        "Should have state field workflows"
-    );
-}
-
-#[test]
-fn test_cache_refresh_backend_shard_content() {
-    let dir = temp_dir();
-    populate_cache(&dir);
-
-    // Tags
-    let tags = shard(&dir, "backend/tags.json");
-    let tag_names: Vec<&str> = tags
+    // Labels
+    let label_names: Vec<&str> = snap["labels"]
         .as_array()
         .unwrap()
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert!(tag_names.contains(&"backend"));
-    assert!(tag_names.contains(&"frontend"));
-    assert!(tag_names.contains(&"urgent"));
+    assert!(label_names.contains(&"backend"));
+    assert!(label_names.contains(&"frontend"));
+    assert!(label_names.contains(&"urgent"));
 
-    // Link types
-    let link_types = shard(&dir, "backend/link_types.json");
-    assert!(
-        !link_types.as_array().unwrap().is_empty(),
-        "Should have link types"
-    );
-
-    // Query templates
-    let templates = shard(&dir, "backend/query_templates.json");
-    let template_names: Vec<&str> = templates
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-    assert!(template_names.contains(&"unresolved"));
-    assert!(template_names.contains(&"bugs"));
+    // Link types & docs
+    assert!(!snap["link_types"].as_array().unwrap().is_empty());
+    assert!(!snap["docs"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -272,7 +164,7 @@ fn test_cache_refresh_text_output() {
         .success()
         .stdout(predicate::str::contains("Cache refreshed"))
         .stdout(predicate::str::contains("Projects"))
-        .stdout(predicate::str::contains("Tags"));
+        .stdout(predicate::str::contains("Labels"));
 }
 
 #[test]
@@ -293,7 +185,6 @@ fn test_cache_refresh_json_output() {
 fn test_cache_status_empty() {
     let dir = temp_dir();
 
-    // No cache exists yet
     track_in_no_mock(&dir)
         .args(["cache", "status"])
         .assert()
@@ -306,13 +197,13 @@ fn test_cache_status_after_refresh() {
     let dir = temp_dir();
     populate_cache(&dir);
 
-    track_in_no_mock(&dir)
+    track_in(&dir)
         .args(["cache", "status"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Cache status"))
         .stdout(predicate::str::contains("Projects"))
-        .stdout(predicate::str::contains("Tags"));
+        .stdout(predicate::str::contains("Labels"));
 }
 
 #[test]
@@ -320,7 +211,7 @@ fn test_cache_status_json_output() {
     let dir = temp_dir();
     populate_cache(&dir);
 
-    let output = track_in_no_mock(&dir)
+    let output = track_in(&dir)
         .args(["-o", "json", "cache", "status"])
         .output()
         .unwrap();
@@ -329,10 +220,11 @@ fn test_cache_status_json_output() {
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
 
     assert_eq!(json["exists"], true);
+    assert_eq!(json["status"], "usable");
     assert!(json["updated_at"].is_string());
     assert!(json["age_seconds"].is_number());
     assert!(json["projects_count"].as_u64().unwrap() >= 2);
-    assert!(json["tags_count"].as_u64().unwrap() >= 3);
+    assert!(json["labels_count"].as_u64().unwrap() >= 3);
 }
 
 // =============================================================================
@@ -340,11 +232,11 @@ fn test_cache_status_json_output() {
 // =============================================================================
 
 #[test]
-fn test_cache_show_json_contains_all_shards() {
+fn test_cache_show_json_contains_snapshot_and_runtime() {
     let dir = temp_dir();
     populate_cache(&dir);
 
-    let output = track_in_no_mock(&dir)
+    let output = track_in(&dir)
         .args(["-o", "json", "cache", "show"])
         .output()
         .unwrap();
@@ -352,33 +244,20 @@ fn test_cache_show_json_contains_all_shards() {
     assert!(output.status.success());
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
 
-    // Projects
-    let projects = json["projects"].as_array().unwrap();
+    let snap = &json["snapshot"];
+    let projects = snap["projects"].as_array().unwrap();
     assert!(projects.len() >= 2);
-    let project_names: Vec<&str> = projects
+    let project_keys: Vec<&str> = projects
         .iter()
-        .map(|p| p["short_name"].as_str().unwrap())
+        .map(|p| p["key"].as_str().unwrap())
         .collect();
-    assert!(project_names.contains(&"DEMO"));
-    assert!(project_names.contains(&"OTHER"));
+    assert!(project_keys.contains(&"DEMO"));
+    assert!(project_keys.contains(&"OTHER"));
 
-    // Tags
-    assert!(json["tags"].as_array().unwrap().len() >= 3);
-
-    // Fields
-    assert!(!json["project_fields"].as_array().unwrap().is_empty());
-
-    // Query templates
-    assert!(!json["query_templates"].as_array().unwrap().is_empty());
-
-    // Link types
-    assert!(!json["link_types"].as_array().unwrap().is_empty());
-
-    // Workflow hints
-    assert!(!json["workflow_hints"].as_array().unwrap().is_empty());
-
-    // Articles
-    assert!(!json["articles"].as_array().unwrap().is_empty());
+    assert!(snap["labels"].as_array().unwrap().len() >= 3);
+    assert!(!snap["link_types"].as_array().unwrap().is_empty());
+    assert!(!snap["docs"].as_array().unwrap().is_empty());
+    assert!(json["runtime"].is_object());
 }
 
 #[test]
@@ -386,7 +265,7 @@ fn test_cache_show_text_output() {
     let dir = temp_dir();
     populate_cache(&dir);
 
-    track_in_no_mock(&dir)
+    track_in(&dir)
         .args(["cache", "show"])
         .assert()
         .success()
@@ -413,8 +292,7 @@ fn test_cache_path_reports_directory() {
 
     assert!(
         std::path::Path::new(path_str).ends_with(".tracker-cache/youtrack"),
-        "cache path should end with .tracker-cache/youtrack, got: {}",
-        path_str
+        "cache path should end with .tracker-cache/youtrack, got: {path_str}"
     );
 }
 
@@ -430,7 +308,7 @@ fn test_cache_dir_env_overrides_project_and_global_cache() {
         .assert()
         .success();
 
-    assert!(cache_dir.join("youtrack/index.json").is_file());
+    assert!(cache_dir.join("youtrack/snapshot.json").is_file());
     assert!(
         !dir.join(".tracker-cache").exists(),
         "the project cache must stay untouched when TRACK_CACHE_DIR is set"
@@ -449,7 +327,6 @@ fn test_cache_dir_env_overrides_project_and_global_cache() {
 
 #[test]
 fn test_cache_path_json_output() {
-    // Used to print the bare path whatever the output format.
     let dir = temp_dir();
 
     let output = track_in_no_mock(&dir)
@@ -463,8 +340,7 @@ fn test_cache_path_json_output() {
     let path = json["path"].as_str().unwrap();
     assert!(
         std::path::Path::new(path).ends_with(".tracker-cache/youtrack"),
-        "cache path should end with .tracker-cache/youtrack, got: {}",
-        path
+        "cache path should end with .tracker-cache/youtrack, got: {path}"
     );
 }
 
@@ -477,8 +353,6 @@ fn test_cache_refresh_if_stale_skips_fresh_cache() {
     let dir = temp_dir();
     populate_cache(&dir);
 
-    // Cache was just created, 1d staleness threshold should skip. The run
-    // uses the same (mock) instance the cache was written for.
     track_in(&dir)
         .args(["cache", "refresh", "--if-stale", "1d"])
         .assert()
@@ -507,9 +381,8 @@ fn test_cache_refresh_if_stale_json_output() {
 fn test_cache_refresh_if_stale_refreshes_a_cache_for_another_instance() {
     let dir = temp_dir();
     populate_cache(&dir);
-    let index = mark_cache_as_another_instance(&dir);
+    let snap = mark_cache_as_another_instance(&dir);
 
-    // Minutes old, but not this instance's: it is refreshed, not kept.
     let output = track_in(&dir)
         .args(["-o", "json", "cache", "refresh", "--if-stale", "1d"])
         .output()
@@ -522,7 +395,7 @@ fn test_cache_refresh_if_stale_refreshes_a_cache_for_another_instance() {
     );
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(json.get("skipped").is_none(), "{json}");
-    assert!(cache_scope_in(&index).starts_with("mock:"));
+    assert!(cache_scope_in(&snap).starts_with("mock:"));
 }
 
 // =============================================================================
@@ -534,8 +407,8 @@ fn test_context_loads_from_cache() {
     let dir = temp_dir();
     let scenario = warm_cache(&dir);
 
-    // Context loads the existing cache written for this (mock) instance
     common::track_mock(&dir, &scenario)
+        .env("TRACKER_DEFAULT_PROJECT", "DEMO")
         .args(["context"])
         .assert()
         .success()
@@ -550,6 +423,7 @@ fn test_context_json_output_from_cache() {
     let scenario = warm_cache(&dir);
 
     let output = common::track_mock(&dir, &scenario)
+        .env("TRACKER_DEFAULT_PROJECT", "DEMO")
         .args(["-o", "json", "context"])
         .output()
         .unwrap();
@@ -559,10 +433,9 @@ fn test_context_json_output_from_cache() {
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
 
     assert!(json["projects"].as_array().unwrap().len() >= 2);
-    assert!(!json["project_fields"].as_array().unwrap().is_empty());
-    assert!(!json["tags"].as_array().unwrap().is_empty());
+    assert!(json["schemas"]["DEMO"].is_object());
+    assert!(!json["labels"].as_array().unwrap().is_empty());
     assert!(!json["query_templates"].as_array().unwrap().is_empty());
-    assert!(!json["workflow_hints"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -571,6 +444,7 @@ fn test_context_project_filter() {
     let scenario = warm_cache(&dir);
 
     let output = common::track_mock(&dir, &scenario)
+        .env("TRACKER_DEFAULT_PROJECT", "DEMO")
         .args(["-o", "json", "context", "--project", "DEMO"])
         .output()
         .unwrap();
@@ -579,17 +453,16 @@ fn test_context_project_filter() {
     assert_answered_from_cache(&scenario);
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
 
-    // Only DEMO project should be present
     let projects = json["projects"].as_array().unwrap();
     assert_eq!(projects.len(), 1);
-    assert_eq!(projects[0]["short_name"], "DEMO");
+    assert_eq!(projects[0]["key"], "DEMO");
 }
 
 #[test]
 fn test_context_refetches_a_cache_written_for_another_instance() {
     let dir = temp_dir();
     populate_cache(&dir);
-    let index = mark_cache_as_another_instance(&dir);
+    let snap = mark_cache_as_another_instance(&dir);
 
     let output = track_in(&dir)
         .args(["-o", "json", "context"])
@@ -602,193 +475,81 @@ fn test_context_refetches_a_cache_written_for_another_instance() {
         String::from_utf8_lossy(&output.stderr)
     );
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    // What it reports was fetched for this instance, and the cache with it.
-    assert!(
-        json["backend"]["scope"]
-            .as_str()
-            .is_some_and(|scope| scope.starts_with("mock:")),
-        "{json}"
-    );
-    assert!(cache_scope_in(&index).starts_with("mock:"));
+    assert_eq!(json["backend"], "youtrack");
+    assert!(cache_scope_in(&snap).starts_with("mock:"));
 }
 
 // =============================================================================
-// Issue access recording (runtime shard isolation)
+// Runtime file isolation & corruption resilience
 // =============================================================================
 
 #[test]
-fn test_issue_access_preserves_other_shards() {
+fn test_issue_access_updates_runtime_without_modifying_snapshot() {
     let dir = temp_dir();
-    populate_cache(&dir);
-
-    // Read all shard files before issue access
-    let tags_before = fs::read_to_string(cache_root(&dir).join("backend/tags.json")).unwrap();
-    let fields_before =
-        fs::read_to_string(cache_root(&dir).join("projects/DEMO/fields.json")).unwrap();
-    let meta_before = fs::read_to_string(cache_root(&dir).join("projects/DEMO/meta.json")).unwrap();
-
-    // Access an issue (triggers record_issue_access + save_runtime)
+    ensure_project_context(&dir);
     let scenario = copy_scenario(&dir, "basic-workflow");
+
+    common::track_mock(&dir, &scenario)
+        .env("TRACKER_DEFAULT_PROJECT", "DEMO")
+        .args(["cache", "refresh"])
+        .assert()
+        .success();
+
+    let snapshot_before = fs::read_to_string(cache_root(&dir).join("snapshot.json")).unwrap();
+
     common::track_mock(&dir, &scenario)
         .args(["issue", "get", "DEMO-1"])
         .assert()
         .success();
 
-    // Verify other shards were NOT modified
-    let tags_after = fs::read_to_string(cache_root(&dir).join("backend/tags.json")).unwrap();
-    let fields_after =
-        fs::read_to_string(cache_root(&dir).join("projects/DEMO/fields.json")).unwrap();
-    let meta_after = fs::read_to_string(cache_root(&dir).join("projects/DEMO/meta.json")).unwrap();
-
+    let snapshot_after = fs::read_to_string(cache_root(&dir).join("snapshot.json")).unwrap();
     assert_eq!(
-        tags_before, tags_after,
-        "tags.json should not change on issue access"
-    );
-    assert_eq!(
-        fields_before, fields_after,
-        "fields.json should not change on issue access"
-    );
-    assert_eq!(
-        meta_before, meta_after,
-        "meta.json should not change on issue access"
+        snapshot_before, snapshot_after,
+        "snapshot.json should not be rewritten on ordinary item access"
     );
 
-    // But runtime shard should have the accessed issue
-    let recent = shard(&dir, "runtime/recent_issues.json");
-    let recent_arr = recent.as_array().unwrap();
-    assert!(
-        !recent_arr.is_empty(),
-        "recent_issues should contain the accessed issue"
-    );
-    assert_eq!(recent_arr[0]["id_readable"], "DEMO-1");
+    let runtime = read_json(&cache_root(&dir).join("runtime.json"));
+    let recent = runtime["recent_items"].as_array().unwrap();
+    assert!(!recent.is_empty(), "recent_items should contain DEMO-1");
+    assert_eq!(recent[0]["key"], "DEMO-1");
 
-    // Verify the compact runtime shard is loadable through normal cache loading.
-    let output = track_in_no_mock(&dir)
+    let output = common::track_mock(&dir, &scenario)
         .args(["-o", "json", "cache", "show"])
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "cache show should load runtime shard, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success());
     let loaded: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(loaded["recent_issues"][0]["id_readable"], "DEMO-1");
-}
-
-// =============================================================================
-// Corruption resilience
-// =============================================================================
-
-#[test]
-fn test_corrupted_project_shard_does_not_crash_show() {
-    let dir = temp_dir();
-    populate_cache(&dir);
-
-    // Corrupt one project's fields.json
-    fs::write(
-        cache_root(&dir).join("projects/DEMO/fields.json"),
-        "not valid json {{{",
-    )
-    .unwrap();
-
-    // cache show should still succeed (loads what it can)
-    track_in_no_mock(&dir)
-        .args(["-o", "json", "cache", "show"])
-        .assert()
-        .success();
-
-    // OTHER project data should still be intact
-    let output = track_in_no_mock(&dir)
-        .args(["-o", "json", "cache", "show"])
-        .output()
-        .unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-
-    // Both projects should still be listed (meta.json is fine)
-    let projects = json["projects"].as_array().unwrap();
-    assert!(projects.len() >= 2);
+    assert_eq!(loaded["runtime"]["recent_items"][0]["key"], "DEMO-1");
 }
 
 #[test]
-fn test_corrupted_index_still_loads_shards() {
+fn test_corrupted_snapshot_does_not_crash_status_or_show() {
     let dir = temp_dir();
     populate_cache(&dir);
 
-    // Corrupt the index (but leave shard files intact)
-    fs::write(cache_root(&dir).join("index.json"), "broken").unwrap();
+    fs::write(cache_root(&dir).join("snapshot.json"), "not valid json {{{").unwrap();
 
-    // Status should still work — ensure_* methods load shards independently.
-    // The load() fails on index parse → unwrap_or_default → empty struct,
-    // but ensure_projects/ensure_backend_shards read from shard files directly.
-    let output = track_in_no_mock(&dir)
+    let status = track_in(&dir)
         .args(["-o", "json", "cache", "status"])
         .output()
         .unwrap();
+    assert!(status.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(json["exists"], false);
 
-    assert!(output.status.success());
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-
-    // updated_at is null (came from index), but projects still load from shard dirs
-    assert!(json["updated_at"].is_null());
-    assert!(json["projects_count"].as_u64().unwrap() >= 2);
+    track_in(&dir)
+        .args(["-o", "json", "cache", "show"])
+        .assert()
+        .success();
 }
 
 #[test]
 fn test_missing_cache_directory_shows_empty() {
     let dir = temp_dir();
 
-    // No cache exists at all
     track_in_no_mock(&dir)
         .args(["cache", "status"])
         .assert()
         .success()
         .stdout(predicate::str::contains("empty"));
-}
-
-// =============================================================================
-// Layout from before one directory per backend
-// =============================================================================
-
-/// A version 2 cache, which kept its shards directly in `.tracker-cache/`.
-fn write_legacy_cache(dir: &Path) -> PathBuf {
-    let root = dir.join(".tracker-cache");
-    fs::create_dir_all(root.join("projects/DEMO")).unwrap();
-    fs::write(
-        root.join("index.json"),
-        r#"{"version": 2, "updated_at": "2026-01-01T00:00:00Z",
-            "backend_metadata": {"backend_type": "youtrack", "base_url": "https://mock.test"},
-            "default_project": null}"#,
-    )
-    .unwrap();
-    fs::write(
-        root.join("projects/DEMO/meta.json"),
-        r#"{"id": "0-1", "short_name": "DEMO", "name": "Demo", "description": null,
-            "updated_at": "2026-01-01T00:00:00Z"}"#,
-    )
-    .unwrap();
-    root
-}
-
-#[test]
-fn a_legacy_cache_moves_when_it_is_read_and_not_when_its_path_is_asked() {
-    let dir = temp_dir();
-    let root = write_legacy_cache(&dir);
-
-    track_in_no_mock(&dir)
-        .args(["cache", "path"])
-        .assert()
-        .success();
-    assert!(
-        root.join("index.json").is_file(),
-        "`cache path` only reports where the cache is"
-    );
-
-    track_in_no_mock(&dir)
-        .args(["cache", "status"])
-        .assert()
-        .success();
-    assert!(!root.join("index.json").exists());
-    assert!(root.join("youtrack/index.json").is_file());
-    assert!(root.join("youtrack/projects/DEMO/meta.json").is_file());
 }

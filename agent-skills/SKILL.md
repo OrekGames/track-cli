@@ -1,13 +1,13 @@
 ---
 name: track
-description: Use the `track` CLI to read and change issues in YouTrack, Jira, GitHub, GitLab or Linear. Covers the command grammar, output modes, error codes and the traps; backend details load on demand.
+description: Use the `track` CLI to read and change issues in YouTrack, Jira, GitHub, GitLab or Linear. Covers the command grammar, output modes, error codes and traps; backend details load on demand.
 user-invokable: true
 disable-model-invocation: false
 ---
 
 # track
 
-`track` is one CLI for five issue trackers. The project's `.track.toml` picks the backend; `-b <backend>` overrides it per command.
+`track` v3.0 is one CLI for five issue trackers. The project's `.track.toml` picks the backend; `-b <backend>` overrides it per command.
 
 ## First: get the project's facts
 
@@ -15,58 +15,59 @@ disable-model-invocation: false
 track prime
 ```
 
-It prints, from the local cache, the real state names, the fields required on create, every enum value, assignable users, tags, `-T` templates, and example commands in this backend's query syntax. Use those names; do not guess them. If it says there is no cache, run `track cache refresh` once. A session hook may already have printed it.
+It prints, from the local cache, the real status names, stages, fields required on create, enum values, assignable users, labels, `-T` templates, and link types. Use those names; do not guess them. If it says there is no cache, run `track cache refresh` once. A session hook may already have printed it.
 
 ## Commands
 
 | Task | Command |
 |------|---------|
-| Read an issue | `track PROJ-123 --full` (numeric ids: `track i g 42 --full`) |
-| Search | `track i s "<query>"` or `track i s -T <template>` (`--limit N`, `--skip N`, `--all`) |
-| Create | `track i new -s "Title" [-p PROJ] [--field Name=Value]... [--tag T]... [--parent ID]` |
-| Update | `track i u ID[,ID...] [--summary ...] [--field Name=Value]... [--state S] [--assignee U]` |
-| Start / finish | `track i start ID [--state S]` · `track i done ID [--state S]` |
-| Comment | `track i cmt ID -m "text"` · list: `track i comments ID --all` |
-| Link | `track i link SRC DST [-t relates\|depends\|duplicates\|subtask\|parent]` |
-| Many issues at once | `track i ix ID,ID --include comments,links,history` |
-| Projects, fields, tags | `track p ls` · `track -o json p f PROJ` · `track t ls` |
-| Long text | `--body-file FILE` (`-` reads stdin) on create, update and comment |
+| Read an item | `track PROJ-123 --full` (numeric ids: `track i g 42 --full`) |
+| Search (structured) | `track i s --stage todo,in_progress [--priority high] [--assignee me] [--label bug]` |
+| Search (native / template) | `track i s "<query>"` or `track i s -T <template>` (`--limit N`, `--skip N`, `--cursor C`, `--all`) |
+| Create | `track i new --title "Title" [-p PROJ] [--kind Bug] [--field Name=Value]... [--label L]... [--parent KEY]` |
+| Update | `track i u KEY[,KEY...] [--title ...] [--append-body "..."] [--field Name=Value]... [--status S\|--stage G]` |
+| Start / finish | `track i start KEY [--status S]` · `track i done KEY [--status S]` |
+| Comment | `track i cmt KEY -m "text"` · list: `track i comments KEY --all` |
+| Link / unlink | `track i link SRC DST [-t relates_to\|blocks\|duplicates\|parent_of\|child_of]` · `track i ul SRC REL_ID` |
+| Many items at once | `track i ix KEY,KEY --include comments,links,subtasks,history` |
+| Projects, schema, labels | `track p ls` · `track -o json p f PROJ` · `track t ls` |
+| Long text | `--body-file FILE` (`-` reads stdin) on create, update, comment |
 
-Query syntax differs per backend and is passed through as written; `track prime` shows a working example. `track <command> -h` lists a command's own options.
+Canonical flags have aliases (`--summary`/`-s`, `--description`/`-d`, `--state`, `--tag`/`-t`). `track <command> -h` lists a command's own options.
 
 ## Output
 
-- `-o agent` (or `TRACK_OUTPUT=agent`): compact text. One line per search hit, whole descriptions and comments, and a last line that says whether a list is complete. Prefer it for reading.
-- `-o json` / `-o jsonl`: for parsing. Add `--select id_readable,summary,fields.Priority` to keep only what you need; `fields.<Name>` is a custom field by name.
+- `-o agent` (or `TRACK_OUTPUT=agent`): compact text. TSV search header `# key\tstage\tstatus\tpriority\tassignee\ttitle`, full bodies and comments, and a footer stating completeness. Prefer it for reading.
+- `-o json` / `-o jsonl`: for parsing. Add `--select key,title,status.stage,status.name,priority,assignees.handle,attributes.Components.value` to keep only what you need (`attributes.<Name>.value` is case-insensitive).
 - stdout is only the result. Warnings, pagination hints and errors go to stderr, in JSON mode too.
-- Exit code 0 is success; 3 not found, 4 not allowed, 5 fix the command, 6 part of a batch failed, 7 retry later, 1 anything else. A failure prints `Error:`, a stable `Code:` and often a `Hint:` with the next step (one JSON object in JSON mode). Follow the hint.
+- Exit code 0 is success; 3 not found, 4 not allowed, 5 fix the command, 6 part of a batch failed, 7 retry later, 1 anything else. Failures print `Error:`, a stable `Code:` and often `Hint:` (one JSON object in JSON mode). Follow the hint.
 
 ## Rules that prevent mistakes
 
-1. Use `id_readable` (`PROJ-123`) in commands, never the internal `id`.
-2. Field names and values are checked before a write. `Unknown field` and `Invalid value` errors list what is valid; fix the command, do not retry it unchanged. `--dry-run` checks without writing.
-3. `i start` / `i done` fail and list the project's states when the default state does not exist there: pass `--state "<name>"`.
-4. A search returns 20 results unless told otherwise. A full page is not the whole result: read the last line (agent mode) or stderr hint, then use `--skip` or `--all`.
-5. `i comments` returns 10 by default; use `--all`.
-6. A write that the tracker only partly applied still exits 0, with `⚠ Warning:` on stderr. Read stderr after every write.
-7. GitHub and GitLab use numeric ids (`42`), set labels with `--tag`, and can set only the state and assignee through field flags.
-8. `resolved` in JSON is a timestamp and can be null on finished issues; use the state field's `is_resolved`.
-9. Do not run `track config trust`, and do not pass `--token`: credentials are the user's to manage.
-10. If output looks canned, check that `TRACK_MOCK_DIR` is unset.
+1. Use `key` (`PROJ-123` or `42` on GitHub/GitLab) in commands, never the internal `id`.
+2. Field names and values are validated before writes. `unknown_field` and `invalid_value` errors list valid choices; fix the command rather than retrying unchanged. `--dry-run` checks without writing.
+3. Transitions run before field patches during `i u` so an invalid transition fails before mutating any field values. `i start` / `i done` target `in_progress` / `done` stages; if ambiguous, pass `--status "<name>"`.
+4. Searches return 20 items by default; `i comments` returns 10. A full page is not complete: read the last line (agent mode) or stderr hint, then use `--cursor`, `--skip`, or `--all`.
+5. When `body_lossy` is `true` (e.g. Jira ADF), prefer `--append-body` or `{"append": "..."}` in `apply` to avoid losing rich markup.
+6. Partially applied writes still exit 0 with `⚠ Warning:` on stderr. Read stderr after every write.
+7. Check `status.stage` (`triage|todo|in_progress|blocked|review|done|canceled`) for closedness (`done`/`canceled`), not `resolved_at` (which can be `null` on finished items).
+8. GitHub and GitLab use numeric keys (`42`), set labels with `--label`, and only allow status/assignee via field flags.
+9. Do not run `track config trust` or pass `--token`; credentials belong to the user.
+10. If output looks canned, check that `TRACK_MOCK_DIR` is unset. Offline scenario evaluation lives on `track-agent` (`evaluate`, `status`, `clear`).
 
 ## References
 
-Read the one that matches the task. Each is a file in `references/` beside this one, and `track guide <topic>` prints the same text.
+Read the one that matches the task. Each file lives in `references/` beside this one; `track guide <topic>` prints the same text.
 
 | Topic | Read when |
 |-------|-----------|
-| `youtrack`, `jira`, `github`, `gitlab`, `linear` | You need that backend's query syntax, id format, setup or limits |
-| `queries` | Translating a search between backends; `-T` templates and workflow packs |
-| `issues` | Attachments, raw JSON payloads, batches, pagination, validation modes |
-| `json` | Parsing `-o json`: the shape of issues, history, inspect reports; `--select` |
-| `output` | The exact stdout/stderr contract, `-o agent`, every error code |
-| `apply` | Several ordered, dependent writes in one plan file |
+| `youtrack`, `jira`, `github`, `gitlab`, `linear` | That backend's native query syntax, key format, setup or limits |
+| `queries` | Structured `FilterSpec`, native queries, `-T` templates and workflow packs |
+| `issues` | Attachments, raw v3 JSON payloads, batches, pagination, validation modes |
+| `json` | Parsing `-o json`: `WorkItem`, history, inspect envelopes, `--select` |
+| `output` | Exact stdout/stderr contract, `-o agent`, every error code |
+| `apply` | Ordered, dependent writes in a `version: 3` declarative plan |
 | `articles` | Knowledge base and wiki pages |
-| `admin` | Projects, tags, YouTrack fields and bundles, link types, all aliases |
-| `config` | Setup, environment variables, `track doctor`, config trust |
-| `cache` | What is cached, how lookups read through it, `track context` |
+| `admin` | Projects, labels, YouTrack fields/bundles, link types, all aliases |
+| `config` | Setup, env vars, `track doctor`, config trust |
+| `cache` | 2-file flat JSON cache (`v4`), read-through lookups, `track context`, `track-agent` |

@@ -1,6 +1,3 @@
-# Issue Search Templates Scenario
-# Tests: search with query templates and pagination
-
 [scenario]
 name = "issue-search-templates"
 description = "Test issue search with templates and advanced options"
@@ -30,11 +27,11 @@ YouTrack query syntax: "project: PROJ State: {In Progress}"
 """
 
 [expected_outcomes]
-template_search = { method_called = "search_issues", min_calls = 1 }
-my_issues_search = { method_called = "search_issues", min_calls = 1 }
-custom_query_search = { method_called = "search_issues", contains = "High" }
-paginated_search = { method_called = "search_issues", min_calls = 2 }
-project_template_search = { method_called = "search_issues", contains = "DEMO" }
+template_search = { method_called = "search_items", min_calls = 1 }
+my_issues_search = { method_called = "search_items", min_calls = 1 }
+custom_query_search = { method_called = "search_items", contains = "High" }
+paginated_search = { method_called = "search_items", min_calls = 2 }
+project_template_search = { method_called = "search_items", contains = "DEMO" }
 
 [scoring]
 min_commands = 5

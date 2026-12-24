@@ -1,6 +1,3 @@
-# Validation Scenario
-# Tests: create and update operations with validation
-
 [scenario]
 name = "validation-dry-run"
 description = "Test field validation for issue operations"
@@ -29,8 +26,8 @@ Valid Type values: Bug, Task, Feature, Improvement
 """
 
 [expected_outcomes]
-issue_created = { method_called = "create_issue", contains = "Test Issue" }
-issue_updated = { method_called = "update_issue", issue = "DEMO-1" }
+issue_created = { method_called = "create_item", contains = "Test Issue" }
+issue_updated = { method_called = "patch_item", issue = "DEMO-1" }
 
 [scoring]
 min_commands = 2

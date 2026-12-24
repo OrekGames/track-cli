@@ -5,6 +5,7 @@
 //! Drives the interactive Q&A of the legacy `gh copilot suggest` command.
 
 use crate::runner::{CommandExecution, RunSetup, SessionResult};
+use crate::scenario::Scenario;
 use crate::subprocess::{StderrCapture, ensure_success, route_track_to_mock};
 use crate::tools::{find_track_binary, is_track_command, parse_track_args};
 use anyhow::{Context, Result};
@@ -12,7 +13,6 @@ use colored::Colorize;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use tracker_mock::Scenario;
 
 /// Reply to a Copilot question that is not a command confirmation, to keep it going
 const CONTINUE_REPLY: &str = "Yes, please proceed with the track CLI command.";

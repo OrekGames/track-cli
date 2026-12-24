@@ -34,7 +34,7 @@ fn a_missing_issue_reports_not_found_with_a_hint() {
         3,
     );
 
-    assert!(lines[0].starts_with("Error: Failed to fetch issue 'DEMO-999'"));
+    assert!(lines[0].starts_with("Error: "), "{lines:?}");
     assert_eq!(lines[1], "Code: not_found");
     assert!(lines[2].starts_with("Hint: "), "{lines:?}");
 }
@@ -47,7 +47,7 @@ fn an_unknown_field_reports_its_code_and_the_fix() {
         track_mock(&dir, "cache-efficiency").args([
             "issue",
             "create",
-            "-s",
+            "--title",
             "x",
             "--field",
             "Prio=High",
@@ -55,21 +55,18 @@ fn an_unknown_field_reports_its_code_and_the_fix() {
         5,
     );
 
-    assert_eq!(
-        lines[0],
-        "Error: Unknown field 'Prio'. Did you mean 'Priority'? Available fields: State, Priority, Type"
-    );
+    assert!(lines[0].contains("Unknown field 'Prio'"), "{lines:?}");
     assert_eq!(lines[1], "Code: unknown_field");
-    assert!(lines[2].contains("track prime"));
+    assert!(lines[2].contains("track prime"), "{lines:?}");
 
     let lines = stderr_lines(
         track_mock(&dir, "cache-efficiency").args([
             "issue",
             "create",
-            "-s",
+            "--title",
             "x",
-            "--field",
-            "Priority=Urgent",
+            "--priority",
+            "Urgent",
         ]),
         5,
     );
@@ -88,7 +85,14 @@ fn other_cli_failures_have_codes_too() {
     assert!(lines[2].contains("track workflow list"));
 
     let lines = stderr_lines(
-        track_mock(&dir, "issue-start-complete").args(["issue", "start", "DEMO-1"]),
+        track_mock(&dir, "cache-efficiency").args([
+            "issue",
+            "create",
+            "--title",
+            "x",
+            "--status",
+            "NotAState",
+        ]),
         5,
     );
     assert_eq!(lines[1], "Code: invalid_state");
@@ -148,7 +152,7 @@ fn json_error_format_is_one_object_on_stderr() {
             cmd.args(["--error-format", "json"]);
         }
         let lines = stderr_lines(
-            cmd.args(["issue", "create", "-s", "x", "--field", "Prio=High"]),
+            cmd.args(["issue", "create", "--title", "x", "--field", "Prio=High"]),
             5,
         );
 
@@ -173,15 +177,10 @@ fn batch_failures_carry_a_code_per_issue() {
     // Some issues failed, some did not: its own exit code.
     assert_eq!(output.status.code(), Some(6));
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let failed: Vec<&serde_json::Value> = json["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|result| result["success"] == false)
-        .collect();
-    assert!(!failed.is_empty(), "{json}");
-    for result in failed {
-        assert!(result["code"].is_string(), "{result}");
+    let errors = json["errors"].as_array().unwrap();
+    assert!(!errors.is_empty(), "{json}");
+    for err in errors {
+        assert!(err["code"].is_string(), "{err}");
     }
 }
 

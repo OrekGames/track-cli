@@ -89,19 +89,16 @@ with what they read.
 | `TRACK_SCHEMA_TTL=7d` | How long a cached schema or project id is trusted (default `24h`) |
 | `TRACK_CACHE_DIR=<path>` | Use this directory as the cache, instead of the project or global one |
 
-**One directory per service.** The cache lives in `.tracker-cache/<backend>/` (or
+**2-file flat JSON cache (`version: 4`).** The cache lives in `.tracker-cache/<backend>/` (or
 `~/.tracker-cli/cache/<backend>/`), where `<backend>` is the service's name as `track` spells it
-(`youtrack`, `jira`, `github`, `gitlab` or `linear`), so switching services in one directory no
-longer makes each refresh overwrite the other. A cache in the old single-directory layout is
-moved into place the first time it is used. Lookups, `track prime`, `track context` and `cache refresh --if-stale`
-only trust a cache written for the same instance (API endpoint, plus the repository or project
-for GitHub and GitLab): `prime` says to refresh any other, `context` fetches afresh, and
-`--if-stale` refreshes it however recent it is.
+(`youtrack`, `jira`, `github`, `gitlab` or `linear`). Each backend directory stores only two flat
+JSON files: `snapshot.json` (projects, schemas, labels, link types, docs) and `runtime.json`
+(resolved project keys and recent items LRU). Files from older cache versions or another instance
+scope are ignored and rebuilt on `track cache refresh`.
 
-Built-in templates are fitted to each project whose schema is cached (YouTrack and Jira): they
-use the project's own state field name, and `high_priority`, `in_progress` and `bugs` are built
-from the values the project really has. A template with no fitting value is left out for that
-project, and `-T` says so instead of running a query that matches nothing.
+Universal built-in templates (`unresolved`, `in_progress`, `my_issues`, `high_priority`, `bugs`,
+`recent`) use portable `FilterSpec` predicates and work across backends without requiring cached
+project-specific query syntax.
 
 ## Capability audit
 
@@ -265,23 +262,23 @@ without saying so. Set `TRACK_OUTPUT=agent` to make it the default (an explicit 
 wins; an empty or unknown value is ignored).
 
 ```
-$ track -o agent i s "project: DEMO #Unresolved" --limit 2
-# id	state	priority	assignee	summary
-DEMO-1	Open	Normal	jdoe	Implement user authentication
-DEMO-2	In Progress	High	-	Fix login timeout
+$ track -o agent i s --stage todo,in_progress --limit 2
+# key	stage	status	priority	assignee	title
+DEMO-1	todo	Open	Normal	jdoe	Implement user authentication
+DEMO-2	in_progress	In Progress	High	-	Fix login timeout
 # 2 shown of 57; more may exist: --skip 2, or --all for everything
 ```
 
 | Command | Agent output |
 |---------|--------------|
-| `issue search` | One tab-separated line per issue, then a last line that says `complete` or how to get the rest |
-| `issue get` | Summary, every set field on one line, then the full description |
-| `issue get --full` | The same, plus every link (with its link id) and the last 20 comments in full; more are named with the command that lists them |
-| `issue create` / `update` | One line: what was done and the field values the issue ended up with |
+| `issue search` | TSV rows (`# key\tstage\tstatus\tpriority\tassignee\ttitle`), then a last line stating completeness |
+| `issue get` | Key and title, status/stage/priority/kind/assignees/milestone/parent, attributes, dates, then full body |
+| `issue get --full` | Same, plus relations (`[id] kind -> target_key`) and comments |
+| `issue create` / `update` / `start` / `done` | One line: what was done and the final status/stage/field values |
 | `issue comments`, `project fields`, batch results | One line per item; `project fields` includes the values |
-| `article list` / `search` (also `wiki list` / `search`) | One line per article, without its content (`article get` prints it whole), then the same last line as `issue search` |
-| `context` | The `track prime` briefing |
-| everything else | The usual text, uncoloured |
+| `article list` / `search` (also `wiki list` / `search`) | One line per document without body (`article get` prints it whole), then completeness footer |
+| `context` | The `track prime` briefing (plus unresolved items TSV when `--include-issues`) |
+| everything else | Uncolored plain text |
 
 It is typically a third to a fifth of the size of the JSON for the same data.
 
@@ -292,30 +289,30 @@ dotted paths, on any command, with `-o json` or `-o jsonl`. Paths walk into nest
 they work on the `--full` and `inspect` envelopes too.
 
 ```bash
-track -o json i s "project: PROJ #Unresolved" --select id_readable,summary,fields.Priority
-track -o json PROJ-1 --full --select issue.id_readable,issue.fields.Stage,comments.text
-track -o jsonl p ls --select short_name
+track -o json i s --stage in_progress --select key,title,status.stage,status.name,priority,assignees.handle,attributes.Components.value
+track -o json PROJ-1 --full --select item.key,item.status.stage,comments.items.body
+track -o jsonl p ls --select key,name
 ```
 
-- `fields.<Name>` is an issue's custom field by name, as a plain value
-  (`{"fields": {"Priority": "Major"}}`); a field the issue has but with no value is `null`. It
-  exists only under `--select`; the default JSON is unchanged. Quote a name that holds `.` or
-  `,`: `fields."Est. time"`.
+- `attributes.<Name>.value` reads a custom attribute by name (matched **case-insensitively**,
+  emitting the canonical key). Quote a name that holds `.` or `,`:
+  `attributes."Story Points".value`.
+- Selecting a child on a nullable object field (`priority.name`, `parent.key`, `author.handle`)
+  projects `null` when that object is `null`.
 - A path missing from one record is omitted from that record.
 - A selection that matches nothing at all is an error (`select_no_match`, exit 5), not `{}`.
   After a write (create, update, delete, comment, ...) it is a warning on stderr instead: the
   write is done, so the command prints its whole JSON output and exits 0.
 - Text output (including `-o agent`) rejects the flag.
 
-When a search or list fills its limit, a one-line hint with the next `--skip` value (and a
-total when one is known) goes to stderr, in JSON and JSONL mode too: a full page of JSON
+When a search or list fills its limit, a one-line hint with the next `--cursor` or `--skip` value
+(and a total when one is known) goes to stderr, in JSON and JSONL mode too: a full page of JSON
 otherwise looks exactly like a complete result. `-o agent` puts the verdict on the last line of
 stdout instead, `complete` or how to get the rest, for `issue search`, `article list` and
 `article search` alike.
 
-`issue start` / `issue complete` JSON reports what the service actually did, not only what was asked:
-`state` is the requested state, `actual_state` the one the issue is in afterwards, `verified`
-whether they agree, and `warnings` why not. `id_readable` is the issue id.
+`issue start` / `issue complete` JSON reports:
+`{"success": true, "id": "10234", "key": "PROJ-123", "action": "completed", "requested": {"stage": "done"}, "status": {"name": "Done", "stage": "done"}}`.
 
 ## Errors
 

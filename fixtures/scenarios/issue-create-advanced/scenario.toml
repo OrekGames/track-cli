@@ -1,6 +1,3 @@
-# Issue Create Advanced Scenario
-# Tests: creating issues with parent, tags, custom fields, JSON payload
-
 [scenario]
 name = "issue-create-advanced"
 description = "Test advanced issue creation with all options"
@@ -43,11 +40,11 @@ Tags: backend, frontend, urgent, api, docs
 """
 
 [expected_outcomes]
-basic_create = { method_called = "create_issue", contains = "feature X" }
-custom_fields_create = { method_called = "create_issue", contains = "priority bug" }
-subtask_create = { method_called = "create_issue", contains = "Subtask" }
-tagged_create = { method_called = "create_issue", contains = "Tagged" }
-json_create = { method_called = "create_issue", contains = "JSON" }
+basic_create = { method_called = "create_item", contains = "feature X" }
+custom_fields_create = { method_called = "create_item", contains = "priority bug" }
+subtask_create = { method_called = "create_item", contains = "Subtask" }
+tagged_create = { method_called = "create_item", contains = "Tagged" }
+json_create = { method_called = "create_item", contains = "JSON" }
 
 [scoring]
 min_commands = 5

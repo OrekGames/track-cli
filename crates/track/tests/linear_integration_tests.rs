@@ -98,10 +98,10 @@ fn delete_tag_best_effort(name: &str) {
 }
 
 fn issue_id(value: &Value) -> Result<String> {
-    value["id_readable"]
+    value["key"]
         .as_str()
         .map(str::to_string)
-        .context("issue JSON did not contain id_readable")
+        .context("issue JSON did not contain key")
 }
 
 fn create_live_issue(prefix: &str) -> Result<String> {
@@ -112,9 +112,9 @@ fn create_live_issue(prefix: &str) -> Result<String> {
         "create",
         "-p",
         LINEAR_TEAM,
-        "--summary",
+        "--title",
         &summary,
-        "--description",
+        "--body",
         "Temporary issue created by track Linear live tests",
     ]);
     let created = run_json(cmd)?;
@@ -122,34 +122,35 @@ fn create_live_issue(prefix: &str) -> Result<String> {
 }
 
 fn custom_field_value<'a>(issue: &'a Value, name: &str) -> Option<&'a Value> {
-    issue["custom_fields"].as_array()?.iter().find_map(|field| {
-        field.as_object()?.values().find(|value| {
-            value["name"]
-                .as_str()
-                .is_some_and(|field_name| field_name.eq_ignore_ascii_case(name))
-        })
-    })
+    if name.eq_ignore_ascii_case("Status") {
+        return issue.get("status");
+    }
+    if name.eq_ignore_ascii_case("Priority") {
+        return issue.get("priority");
+    }
+    issue["attributes"].get(name)
 }
 
 fn issue_has_tag(issue: &Value, tag_name: &str) -> bool {
-    issue["tags"].as_array().is_some_and(|tags| {
-        tags.iter()
-            .any(|tag| tag["name"].as_str() == Some(tag_name))
+    issue["labels"].as_array().is_some_and(|labels| {
+        labels
+            .iter()
+            .any(|label| label["name"].as_str() == Some(tag_name))
     })
 }
 
 fn link_id_matching(full_issue: &Value, link_type: &str, other_issue: &str) -> Option<String> {
-    full_issue["links"].as_array()?.iter().find_map(|link| {
-        if link["link_type"]["id"].as_str()? != link_type {
+    full_issue["relations"].as_array()?.iter().find_map(|rel| {
+        let kind = rel["kind"].as_str()?;
+        let native = rel["native_type"].as_str().unwrap_or_default();
+        if kind != link_type && native != link_type {
             return None;
         }
 
-        let has_other = link["issues"].as_array()?.iter().any(|issue| {
-            issue["id_readable"].as_str() == Some(other_issue)
-                || issue["id"].as_str() == Some(other_issue)
-        });
+        let has_other = rel["target_key"].as_str() == Some(other_issue)
+            || rel["target_id"].as_str() == Some(other_issue);
 
-        has_other.then(|| link["id"].as_str().unwrap_or_default().to_string())
+        has_other.then(|| rel["id"].as_str().unwrap_or_default().to_string())
     })
 }
 
@@ -173,11 +174,11 @@ fn test_linear_project_list_get_and_fields() -> Result<()> {
     cmd.args(["project", "list"]);
     let teams = run_json(cmd)?;
     ensure!(
-        teams.as_array().unwrap().iter().any(|team| {
-            team["short_name"]
-                .as_str()
-                .is_some_and(|key| key == LINEAR_TEAM)
-        }),
+        teams
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|team| { team["key"].as_str().is_some_and(|key| key == LINEAR_TEAM) }),
         "team {LINEAR_TEAM} was not present in project list"
     );
 
@@ -185,7 +186,7 @@ fn test_linear_project_list_get_and_fields() -> Result<()> {
     cmd.args(["project", "get", LINEAR_TEAM]);
     let team = run_json(cmd)?;
     ensure!(
-        team["short_name"].as_str() == Some(LINEAR_TEAM),
+        team["key"].as_str() == Some(LINEAR_TEAM),
         "project get did not resolve team key {LINEAR_TEAM}"
     );
 
@@ -335,7 +336,7 @@ fn test_linear_issue_lifecycle_fields_comments_states_and_delete() -> Result<()>
         let created = run_json(cmd)?;
         let id = issue_id(&created)?;
         issues_to_cleanup.push(id.clone());
-        ensure!(created["summary"].as_str() == Some(summary.as_str()));
+        ensure!(created["title"].as_str() == Some(summary.as_str()));
         ensure!(
             issue_has_tag(&created, &label),
             "created issue did not include label"
@@ -382,7 +383,7 @@ fn test_linear_issue_lifecycle_fields_comments_states_and_delete() -> Result<()>
             &label,
         ]);
         let updated = run_json(cmd)?;
-        ensure!(updated["summary"].as_str() == Some(updated_summary.as_str()));
+        ensure!(updated["title"].as_str() == Some(updated_summary.as_str()));
         ensure!(
             custom_field_value(&updated, "Priority").and_then(|field| field["value"].as_str())
                 == Some("High"),

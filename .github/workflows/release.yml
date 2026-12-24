@@ -262,7 +262,7 @@ jobs:
           sudo apt-get install -y gcc-aarch64-linux-gnu
 
       - name: Build binary
-        run: cargo build --release --target ${{ matrix.target }} --package track
+        run: cargo build --release --no-default-features --target ${{ matrix.target }} --package track
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
 
@@ -279,7 +279,7 @@ jobs:
         run: |
           # Cross-compiled binary can't run on the x86_64 runner, so build a native
           # x86_64 binary solely for completion generation (output is target-agnostic).
-          cargo build --release --target x86_64-unknown-linux-gnu --package track
+          cargo build --release --no-default-features --target x86_64-unknown-linux-gnu --package track
           mkdir -p completions
           ./target/x86_64-unknown-linux-gnu/release/track completions bash > completions/track.bash
           ./target/x86_64-unknown-linux-gnu/release/track completions zsh > completions/_track

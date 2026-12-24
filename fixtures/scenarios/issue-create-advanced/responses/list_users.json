@@ -1,4 +1,12 @@
 [
-  { "id": "user-1", "login": "john.doe", "name": "John Doe" },
-  { "id": "user-2", "login": "jane.smith", "name": "Jane Smith" }
+  {
+    "id": "user-1",
+    "handle": "john.doe",
+    "name": "John Doe"
+  },
+  {
+    "id": "user-2",
+    "handle": "jane.smith",
+    "name": "Jane Smith"
+  }
 ]

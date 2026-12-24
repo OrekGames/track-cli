@@ -1,20 +1,63 @@
-//! Custom field admin command handlers
+//! Custom field administration command handlers (optional `SchemaAdminPort`).
 
-use crate::cli::{FieldCommands, OutputFormat};
-use crate::lookup::Lookup;
-use crate::output::{output_json, output_result};
 use anyhow::{Context, Result, anyhow};
-use tracker_core::{
-    AttachFieldToProject, BundleType, CreateBundle, CreateCustomField, CustomFieldDefinition,
-    CustomFieldType, IssueTracker,
-};
+use colored::Colorize;
+use serde::Serialize;
 
-pub fn handle_field(lookup: &Lookup, action: &FieldCommands, format: OutputFormat) -> Result<()> {
-    let client = lookup.client();
+use crate::app::AppContext;
+use crate::cli::FieldCommands;
+use crate::domain::{
+    AttachFieldToProject, BundleType, CreateBundle, CreateCustomField, CustomFieldDefinition,
+    CustomFieldType,
+};
+use crate::errors::CliError;
+use crate::output::Presenter;
+
+pub fn handle_field(
+    ctx: &AppContext<'_>,
+    action: &FieldCommands,
+    presenter: &Presenter<'_>,
+) -> Result<()> {
+    let admin = ctx.backend.as_schema_admin().ok_or_else(|| {
+        CliError::unsupported(
+            "Custom field administration",
+            &ctx.backend.capabilities().backend_kind,
+        )
+    })?;
+
     match action {
-        FieldCommands::List => handle_list(client, format),
+        FieldCommands::List => {
+            let fields = admin
+                .list_field_definitions()
+                .context("Failed to list custom field definitions")?;
+            if presenter.is_json() {
+                presenter.render_json(&fields)
+            } else if fields.is_empty() {
+                presenter.render_text("No custom fields defined.\n")
+            } else {
+                let mut out = format!("{:<40} {:<20} NAME\n{}\n", "ID", "TYPE", "-".repeat(80));
+                for field in fields {
+                    out.push_str(&format!(
+                        "{:<40} {:<20} {}\n",
+                        field.id, field.field_type, field.name
+                    ));
+                }
+                presenter.render_text(&out)
+            }
+        }
         FieldCommands::Create { name, field_type } => {
-            handle_create(client, name, field_type, format)
+            let ft = CustomFieldType::parse(field_type).ok_or_else(|| {
+                anyhow!(
+                    "Invalid field type: {field_type}. Valid types: enum, multi-enum, state, text, date, integer, float, period"
+                )
+            })?;
+            let field = admin
+                .create_field_definition(&CreateCustomField {
+                    name: name.clone(),
+                    field_type: ft,
+                })
+                .context("Failed to create custom field")?;
+            presenter.render_item(&field)
         }
         FieldCommands::New {
             name,
@@ -23,169 +66,80 @@ pub fn handle_field(lookup: &Lookup, action: &FieldCommands, format: OutputForma
             values,
             resolved,
             required,
-        } => handle_new(
-            lookup, name, field_type, project, values, resolved, *required, format,
-        ),
-    }
-}
-
-fn handle_list(client: &dyn IssueTracker, format: OutputFormat) -> Result<()> {
-    let fields = client
-        .list_custom_field_definitions()
-        .context("Failed to list custom field definitions")?;
-
-    match format {
-        OutputFormat::Json => {
-            output_json(&fields)?;
-        }
-        OutputFormat::Text => {
-            if fields.is_empty() {
-                println!("No custom fields defined.");
-            } else {
-                println!("{:<40} {:<20} NAME", "ID", "TYPE");
-                println!("{}", "-".repeat(80));
-                for field in fields {
-                    println!("{:<40} {:<20} {}", field.id, field.field_type, field.name);
+        } => {
+            let ft = CustomFieldType::parse(field_type).ok_or_else(|| {
+                anyhow!("Invalid field type: {field_type}. Valid types: enum, state")
+            })?;
+            let bundle_type = match ft {
+                CustomFieldType::SingleEnum | CustomFieldType::MultiEnum => BundleType::Enum,
+                CustomFieldType::State => BundleType::State,
+                _ => {
+                    return Err(anyhow!(
+                        "Field type '{field_type}' does not support bundles. Use 'track field create' for this type."
+                    ));
                 }
+            };
+            let bundle_values = super::bundle::build_bundle_values(values, resolved, bundle_type)?;
+            let project_key = ctx
+                .lookup()
+                .resolve_project_key_live(project)
+                .with_context(|| format!("Failed to resolve project '{project}'"))?;
+
+            let bundle = admin
+                .create_bundle(&CreateBundle {
+                    name: format!("{name} values"),
+                    bundle_type,
+                    values: bundle_values,
+                })
+                .context("Failed to create bundle")?;
+            let field = admin
+                .create_field_definition(&CreateCustomField {
+                    name: name.clone(),
+                    field_type: ft,
+                })
+                .context("Failed to create custom field")?;
+            let attached = admin
+                .attach_field_to_project(
+                    &project_key,
+                    &AttachFieldToProject {
+                        field_id: field.id.clone(),
+                        bundle_id: Some(bundle.id.clone()),
+                        can_be_empty: !required,
+                        empty_field_text: None,
+                        field_type: Some(ft),
+                        bundle_type: Some(bundle_type),
+                    },
+                )
+                .context("Failed to attach field to project")?;
+            ctx.lookup().invalidate_schema(&project_key);
+
+            #[derive(Serialize)]
+            struct NewFieldResult {
+                field: CustomFieldDefinition,
+                bundle_id: String,
+                attached_to_project: String,
+                values: Vec<String>,
+            }
+            let result = NewFieldResult {
+                field,
+                bundle_id: bundle.id,
+                attached_to_project: project.clone(),
+                values: values.clone(),
+            };
+            if presenter.is_json() {
+                presenter.render_json(&result)
+            } else {
+                presenter.render_text(&format!(
+                    "{} Created field '{}' with {} values and attached to project '{}'\n  Field ID: {}\n  Bundle ID: {}\n  Values: {}\n",
+                    "✓".green().bold(),
+                    attached.name.cyan(),
+                    values.len(),
+                    project.cyan(),
+                    result.field.id,
+                    result.bundle_id,
+                    values.join(", ")
+                ))
             }
         }
     }
-
-    Ok(())
-}
-
-fn handle_create(
-    client: &dyn IssueTracker,
-    name: &str,
-    field_type: &str,
-    format: OutputFormat,
-) -> Result<()> {
-    let ft = CustomFieldType::parse(field_type)
-        .ok_or_else(|| anyhow!("Invalid field type: {}. Valid types: enum, multi-enum, state, text, date, integer, float, period", field_type))?;
-
-    let create = CreateCustomField {
-        name: name.to_string(),
-        field_type: ft,
-    };
-
-    let field = client
-        .create_custom_field(&create)
-        .context("Failed to create custom field")?;
-
-    output_result(&field, format)?;
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_new(
-    lookup: &Lookup,
-    name: &str,
-    field_type_str: &str,
-    project: &str,
-    values: &[String],
-    resolved: &[String],
-    required: bool,
-    format: OutputFormat,
-) -> Result<()> {
-    // Parse field type
-    let field_type = CustomFieldType::parse(field_type_str).ok_or_else(|| {
-        anyhow!(
-            "Invalid field type: {}. Valid types: enum, state",
-            field_type_str
-        )
-    })?;
-
-    // Determine bundle type based on field type
-    let bundle_type = match field_type {
-        CustomFieldType::SingleEnum | CustomFieldType::MultiEnum => BundleType::Enum,
-        CustomFieldType::State => BundleType::State,
-        _ => {
-            return Err(anyhow!(
-                "Field type '{}' does not support bundles. Use 'track field create' for this type.",
-                field_type_str
-            ));
-        }
-    };
-
-    let bundle_values = super::bundle::build_bundle_values(values, resolved, bundle_type)?;
-
-    // Resolve the project before anything is created: a cached id that
-    // turned out stale would leave the bundle and field behind.
-    let client = lookup.client();
-    let project_id = client
-        .resolve_project_id(project)
-        .with_context(|| format!("Failed to resolve project '{}'", project))?;
-
-    // Step 1: Create bundle with values
-    let create_bundle = CreateBundle {
-        name: format!("{} values", name),
-        bundle_type,
-        values: bundle_values,
-    };
-
-    let bundle = client
-        .create_bundle(&create_bundle)
-        .context("Failed to create bundle")?;
-
-    // Step 2: Create custom field
-    let create_field = CreateCustomField {
-        name: name.to_string(),
-        field_type,
-    };
-
-    let field = client
-        .create_custom_field(&create_field)
-        .context("Failed to create custom field")?;
-
-    // Step 3: Attach field to project
-    let attachment = AttachFieldToProject {
-        field_id: field.id.clone(),
-        bundle_id: Some(bundle.id.clone()),
-        can_be_empty: !required,
-        empty_field_text: None,
-        field_type: Some(field_type),
-        bundle_type: Some(bundle_type),
-    };
-
-    let attached = client
-        .attach_field_to_project(&project_id, &attachment)
-        .context("Failed to attach field to project")?;
-    lookup.forget_schema(&project_id);
-
-    // Output result
-    #[derive(serde::Serialize)]
-    struct NewFieldResult {
-        field: CustomFieldDefinition,
-        bundle_id: String,
-        attached_to_project: String,
-        values: Vec<String>,
-    }
-
-    let result = NewFieldResult {
-        field,
-        bundle_id: bundle.id,
-        attached_to_project: project.to_string(),
-        values: values.to_vec(),
-    };
-
-    match format {
-        OutputFormat::Json => {
-            output_json(&result)?;
-        }
-        OutputFormat::Text => {
-            use colored::Colorize;
-            println!(
-                "{} Created field '{}' with {} values and attached to project '{}'",
-                "✓".green().bold(),
-                attached.name.cyan(),
-                values.len(),
-                project.cyan()
-            );
-            println!("  Field ID: {}", result.field.id);
-            println!("  Bundle ID: {}", result.bundle_id);
-            println!("  Values: {}", values.join(", "));
-        }
-    }
-
-    Ok(())
 }

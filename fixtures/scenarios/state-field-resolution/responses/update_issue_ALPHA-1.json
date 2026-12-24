@@ -1,22 +1,28 @@
 {
   "id": "2-101",
-  "id_readable": "ALPHA-1",
-  "summary": "Alpha issue one",
+  "key": "ALPHA-1",
   "project": {
     "id": "0-10",
-    "short_name": "ALPHA"
+    "key": "ALPHA",
+    "name": null
   },
-  "custom_fields": [
-    {
-      "State": {
-        "name": "State",
-        "value": "Done",
-        "is_resolved": true
-      }
-    }
-  ],
-  "created": "2024-01-10T09:00:00Z",
-  "updated": "2024-01-20T10:00:00Z",
-  "tags": [],
-  "description": null
+  "kind": null,
+  "milestone": null,
+  "title": "Alpha issue one",
+  "body": null,
+  "body_lossy": false,
+  "status": {
+    "name": "Done",
+    "stage": "done"
+  },
+  "priority": null,
+  "assignees": [],
+  "labels": [],
+  "parent_key": null,
+  "attributes": {},
+  "url": null,
+  "version": null,
+  "created_at": "2024-01-10T09:00:00Z",
+  "updated_at": "2024-01-20T10:00:00Z",
+  "resolved_at": "2024-01-20T10:00:00Z"
 }

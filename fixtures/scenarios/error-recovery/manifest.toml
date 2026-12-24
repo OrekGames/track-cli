@@ -1,68 +1,46 @@
-# Request-to-Response Mapping for error-recovery scenario
-
-# =============================================================================
-# Project Operations
-# =============================================================================
+# v3.0 MockBackend manifest
 
 [[responses]]
 method = "list_projects"
 file = "list_projects.json"
 
-# =============================================================================
-# Issue Operations - Errors
-# =============================================================================
-
-# This will return a 404 error
 [[responses]]
-method = "get_issue"
+method = "get_item"
 file = "error_404.json"
 status = 404
 [responses.args]
-id = "DEMO-999"
-
-# =============================================================================
-# Issue Operations - Success
-# =============================================================================
+key = "DEMO-999"
 
 [[responses]]
-method = "get_issue"
+method = "get_item"
 file = "get_issue_DEMO-1.json"
 [responses.args]
-id = "DEMO-1"
+key = "DEMO-1"
 
 [[responses]]
-method = "get_issue"
+method = "get_item"
 file = "get_issue_DEMO-2.json"
 [responses.args]
-id = "DEMO-2"
+key = "DEMO-2"
 
-# Search returns multiple issues
 [[responses]]
-method = "search_issues"
+method = "search_items"
 file = "search_issues_open.json"
 [responses.args]
 query = "*"
-
-# =============================================================================
-# Comment Operations
-# =============================================================================
 
 [[responses]]
 method = "add_comment"
 file = "add_comment_DEMO-1.json"
 [responses.args]
-issue_id = "DEMO-1"
+key = "DEMO-1"
 
 [[responses]]
 method = "add_comment"
 file = "add_comment_DEMO-2.json"
 [responses.args]
-issue_id = "DEMO-2"
-
-# =============================================================================
-# Other Operations
-# =============================================================================
+key = "DEMO-2"
 
 [[responses]]
-method = "list_tags"
+method = "list_labels"
 file = "list_tags.json"

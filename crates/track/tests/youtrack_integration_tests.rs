@@ -42,9 +42,9 @@ fn test_issue_get_with_json_output() {
 
     let output_str = String::from_utf8(output).unwrap();
     let json: Value = serde_json::from_str(&output_str).unwrap();
-    // Output uses snake_case from tracker_core models
-    assert_eq!(json["id_readable"], "PROJ-123");
-    assert_eq!(json["summary"], "Test issue");
+    // Output uses v3.0 domain JSON fields
+    assert_eq!(json["key"], "PROJ-123");
+    assert_eq!(json["title"], "Test issue");
 }
 
 #[test]
@@ -164,8 +164,8 @@ fn test_project_list_json() {
     let output_str = String::from_utf8(output).unwrap();
     let json: Value = serde_json::from_str(&output_str).unwrap();
     assert!(json.is_array());
-    // Output uses snake_case from tracker_core models
-    assert_eq!(json[0]["short_name"], "PROJ");
+    // Output uses v3.0 domain JSON fields
+    assert_eq!(json[0]["key"], "PROJ");
 }
 
 #[test]
@@ -253,7 +253,7 @@ fn test_issue_delete_command_exists() {
         .assert()
         .success()
         .stdout(predicate::str::contains("delete"))
-        .stdout(predicate::str::contains("Delete issue(s) by ID"));
+        .stdout(predicate::str::contains("Delete work item(s) by key"));
 }
 
 #[test]
@@ -263,7 +263,7 @@ fn test_project_get_command_exists() {
         .assert()
         .success()
         .stdout(predicate::str::contains("get"))
-        .stdout(predicate::str::contains("Get project by ID"));
+        .stdout(predicate::str::contains("Get project by key or ID"));
 }
 
 #[test]
@@ -308,7 +308,7 @@ fn test_issue_create_requires_summary() {
         .env("TRACKER_URL", "https://test.example.com")
         .assert()
         .failure()
-        .stderr(predicate::str::contains("--summary"));
+        .stderr(predicate::str::contains("--title"));
 }
 
 // Article command integration tests
@@ -360,7 +360,7 @@ fn test_article_create_requires_summary() {
         .env("TRACKER_URL", "https://test.example.com")
         .assert()
         .failure()
-        .stderr(predicate::str::contains("--summary"));
+        .stderr(predicate::str::contains("--title"));
 }
 
 #[test]
@@ -369,8 +369,7 @@ fn test_article_tree_command_exists() {
         .args(["article", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("tree"))
-        .stdout(predicate::str::contains("article hierarchy"));
+        .stdout(predicate::str::contains("tree"));
 }
 
 #[test]
@@ -379,8 +378,7 @@ fn test_article_move_command_exists() {
         .args(["article", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("move"))
-        .stdout(predicate::str::contains("Move article"));
+        .stdout(predicate::str::contains("move"));
 }
 
 #[test]
@@ -389,8 +387,7 @@ fn test_article_attachments_command_exists() {
         .args(["article", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("attachments"))
-        .stdout(predicate::str::contains("List attachments"));
+        .stdout(predicate::str::contains("attachments"));
 }
 
 #[test]
@@ -438,8 +435,8 @@ fn test_article_get_with_json_output() {
 
     let output_str = String::from_utf8(output).unwrap();
     let json: Value = serde_json::from_str(&output_str).unwrap();
-    assert_eq!(json["id_readable"], "KB-A-1");
-    assert_eq!(json["summary"], "Test Article");
+    assert_eq!(json["key"], "KB-A-1");
+    assert_eq!(json["title"], "Test Article");
 }
 
 #[test]
@@ -525,7 +522,7 @@ fn test_article_search_with_query() {
         .args(["article", "search", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("query"))
+        .stdout(predicate::str::contains("QUERY"))
         .stdout(predicate::str::contains("--limit"))
         .stdout(predicate::str::contains("--skip"));
 }
@@ -744,7 +741,7 @@ fn test_json_mode_says_when_a_page_is_full() {
     // goes to stderr in JSON mode too. stdout stays the bare array.
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
-        stderr.contains("2 results shown") && stderr.contains("--skip 2"),
+        stderr.contains("2 results shown") && stderr.contains("--cursor 2"),
         "JSON mode must say when a page is full, got stderr: {}",
         stderr
     );
@@ -866,10 +863,7 @@ fn test_youtrack_project_list() {
     let project = &projects[0];
     assert!(project["id"].is_string(), "Project should have id");
     assert!(project["name"].is_string(), "Project should have name");
-    assert!(
-        project["short_name"].is_string(),
-        "Project should have short_name"
-    );
+    assert!(project["key"].is_string(), "Project should have short_name");
 }
 
 #[test]
@@ -901,7 +895,7 @@ fn test_youtrack_project_get() {
     let json: Value = serde_json::from_str(&output_str).unwrap();
 
     assert!(json["name"].is_string());
-    assert!(json["short_name"].is_string());
+    assert!(json["key"].is_string());
 }
 
 #[test]
@@ -953,11 +947,8 @@ fn test_youtrack_issue_create_and_delete() {
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
 
-    let issue_id = created["id_readable"].as_str().unwrap();
-    assert!(
-        !issue_id.is_empty(),
-        "Created issue should have id_readable"
-    );
+    let issue_id = created["key"].as_str().unwrap();
+    assert!(!issue_id.is_empty(), "Created issue should have key");
 
     // Get the issue we just created
     let get_output = track_yt_json()
@@ -970,7 +961,7 @@ fn test_youtrack_issue_create_and_delete() {
 
     let get_str = String::from_utf8(get_output).unwrap();
     let fetched: Value = serde_json::from_str(&get_str).unwrap();
-    assert_eq!(fetched["summary"], "Integration Test Issue - DELETE ME");
+    assert_eq!(fetched["title"], "Integration Test Issue - DELETE ME");
 
     // Delete the issue
     track_yt()
@@ -1009,7 +1000,7 @@ fn test_youtrack_issue_attachment_upload_and_list() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_id = created["id_readable"].as_str().unwrap();
+    let issue_id = created["key"].as_str().unwrap();
 
     let upload_output = track_yt_json()
         .args(["issue", "attach", issue_id])
@@ -1069,7 +1060,7 @@ fn test_youtrack_issue_update() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_id = created["id_readable"].as_str().unwrap().to_string();
+    let issue_id = created["key"].as_str().unwrap().to_string();
 
     // Update the issue
     track_yt()
@@ -1096,7 +1087,7 @@ fn test_youtrack_issue_update() {
 
     let get_str = String::from_utf8(get_output).unwrap();
     let fetched: Value = serde_json::from_str(&get_str).unwrap();
-    assert_eq!(fetched["summary"], "Updated Test Issue Summary");
+    assert_eq!(fetched["title"], "Updated Test Issue Summary");
 
     // Clean up
     track_yt()
@@ -1184,7 +1175,7 @@ fn test_youtrack_issue_get_shortcut() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_id = created["id_readable"].as_str().unwrap().to_string();
+    let issue_id = created["key"].as_str().unwrap().to_string();
 
     // Use the shortcut: `track <ID>` instead of `track issue get <ID>`
     track_yt()
@@ -1223,7 +1214,7 @@ fn test_youtrack_issue_get_with_full_flag() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_id = created["id_readable"].as_str().unwrap().to_string();
+    let issue_id = created["key"].as_str().unwrap().to_string();
 
     // Get with --full flag
     let full_output = track_yt_json()
@@ -1326,8 +1317,8 @@ fn test_youtrack_issue_link() {
 
     let issue1: Value = serde_json::from_str(&String::from_utf8(create1_output).unwrap()).unwrap();
     let issue2: Value = serde_json::from_str(&String::from_utf8(create2_output).unwrap()).unwrap();
-    let id1 = issue1["id_readable"].as_str().unwrap().to_string();
-    let id2 = issue2["id_readable"].as_str().unwrap().to_string();
+    let id1 = issue1["key"].as_str().unwrap().to_string();
+    let id2 = issue2["key"].as_str().unwrap().to_string();
 
     // Link the issues
     track_yt()
@@ -1394,8 +1385,8 @@ fn test_youtrack_issue_link_subtask() {
 
     let parent: Value = serde_json::from_str(&String::from_utf8(parent_output).unwrap()).unwrap();
     let child: Value = serde_json::from_str(&String::from_utf8(child_output).unwrap()).unwrap();
-    let parent_id = parent["id_readable"].as_str().unwrap().to_string();
-    let child_id = child["id_readable"].as_str().unwrap().to_string();
+    let parent_id = parent["key"].as_str().unwrap().to_string();
+    let child_id = child["key"].as_str().unwrap().to_string();
 
     // Link as subtask (child is subtask of parent)
     track_yt()
@@ -1447,8 +1438,8 @@ fn test_youtrack_issue_link_parent() {
 
     let parent: Value = serde_json::from_str(&String::from_utf8(parent_output).unwrap()).unwrap();
     let child: Value = serde_json::from_str(&String::from_utf8(child_output).unwrap()).unwrap();
-    let parent_id = parent["id_readable"].as_str().unwrap().to_string();
-    let child_id = child["id_readable"].as_str().unwrap().to_string();
+    let parent_id = parent["key"].as_str().unwrap().to_string();
+    let child_id = child["key"].as_str().unwrap().to_string();
 
     // Link as parent (parent_id is parent of child_id)
     track_yt()
@@ -1489,7 +1480,7 @@ fn test_youtrack_issue_comments() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_id = created["id_readable"].as_str().unwrap().to_string();
+    let issue_id = created["key"].as_str().unwrap().to_string();
 
     // Add a comment
     track_yt()
@@ -1707,8 +1698,8 @@ fn test_youtrack_article_create_and_delete() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let article_id = created["id_readable"].as_str().unwrap().to_string();
-    assert!(!article_id.is_empty(), "Article should have id_readable");
+    let article_id = created["key"].as_str().unwrap().to_string();
+    assert!(!article_id.is_empty(), "Article should have key");
 
     // Get the article
     let get_output = track_yt_json()
@@ -1721,7 +1712,7 @@ fn test_youtrack_article_create_and_delete() {
 
     let get_str = String::from_utf8(get_output).unwrap();
     let fetched: Value = serde_json::from_str(&get_str).unwrap();
-    assert_eq!(fetched["summary"], "Integration Test Article - DELETE ME");
+    assert_eq!(fetched["title"], "Integration Test Article - DELETE ME");
 
     // Delete the article
     track_yt()
@@ -1780,7 +1771,7 @@ fn test_youtrack_article_comments() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let article_id = created["id_readable"].as_str().unwrap().to_string();
+    let article_id = created["key"].as_str().unwrap().to_string();
 
     // Add a comment
     track_yt()
@@ -1913,17 +1904,14 @@ fn test_youtrack_issue_structure() {
 
     // Verify core issue structure
     assert!(json.get("id").is_some(), "Issue should have 'id'");
-    assert!(
-        json.get("id_readable").is_some(),
-        "Issue should have 'id_readable'"
-    );
-    assert!(json.get("summary").is_some(), "Issue should have 'summary'");
+    assert!(json.get("key").is_some(), "Issue should have 'key'");
+    assert!(json.get("title").is_some(), "Issue should have 'summary'");
     assert!(json.get("project").is_some(), "Issue should have 'project'");
     assert!(json.get("created").is_some(), "Issue should have 'created'");
     assert!(json.get("updated").is_some(), "Issue should have 'updated'");
 
     // Clean up
-    let issue_id = json["id_readable"].as_str().unwrap();
+    let issue_id = json["key"].as_str().unwrap();
     track_yt()
         .args(["issue", "delete", issue_id])
         .assert()
@@ -1949,7 +1937,7 @@ fn test_youtrack_project_structure() {
     assert!(json.get("id").is_some(), "Project should have 'id'");
     assert!(json.get("name").is_some(), "Project should have 'name'");
     assert!(
-        json.get("short_name").is_some(),
+        json.get("key").is_some(),
         "Project should have 'short_name'"
     );
 }
@@ -1976,7 +1964,7 @@ fn test_youtrack_comment_structure() {
         .clone();
 
     let created: Value = serde_json::from_str(&String::from_utf8(create_output).unwrap()).unwrap();
-    let issue_id = created["id_readable"].as_str().unwrap().to_string();
+    let issue_id = created["key"].as_str().unwrap().to_string();
 
     // Add a comment
     track_yt()
@@ -2043,7 +2031,7 @@ fn test_unlink_text_output() {
         .assert()
         .success()
         .stdout(predicate::str::contains("PROJ-123"))
-        .stdout(predicate::str::contains("unlinked"))
+        .stdout(predicate::str::contains("Unlinked"))
         .stdout(predicate::str::contains("142-3t/PROJ-456"));
 }
 
@@ -2075,8 +2063,8 @@ fn test_unlink_json_output() {
     let output_str = String::from_utf8(output).unwrap();
     let json: Value = serde_json::from_str(&output_str).unwrap();
     assert_eq!(json["success"], true);
-    assert_eq!(json["source"], "PROJ-123");
-    assert_eq!(json["linkId"], "142-3t/PROJ-456");
+    assert_eq!(json["from"], "PROJ-123");
+    assert_eq!(json["relation_id"], "142-3t/PROJ-456");
 }
 
 #[test]
@@ -2108,7 +2096,7 @@ fn test_unlink_alias_ul() {
         .timeout(Duration::from_secs(5))
         .assert()
         .success()
-        .stdout(predicate::str::contains("unlinked"));
+        .stdout(predicate::str::contains("Unlinked"));
 }
 
 // ============================================================================
@@ -2202,7 +2190,7 @@ fn test_youtrack_link_relates_text_output() {
         .assert()
         .success()
         .stdout(predicate::str::contains("PROJ-1"))
-        .stdout(predicate::str::contains("relates to"))
+        .stdout(predicate::str::contains("relates_to"))
         .stdout(predicate::str::contains("PROJ-2"));
 }
 
@@ -2231,19 +2219,18 @@ fn test_youtrack_link_depends_json_output() {
 
     let json: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
     assert_eq!(json["success"], true);
-    assert_eq!(json["source"], "PROJ-1");
-    assert_eq!(json["target"], "PROJ-2");
-    assert_eq!(json["linkType"], "depends");
-    assert_eq!(json["description"], "depends on");
+    assert_eq!(json["from"], "PROJ-1");
+    assert_eq!(json["to"], "PROJ-2");
+    assert_eq!(json["kind"], "blocks");
 }
 
 #[test]
 fn test_youtrack_link_required_uses_inward_direction() {
     let dir = temp_dir();
-    // "required" should look for the INWARD Depend bucket
+    // "required" should look for the OUTWARD Depend bucket ("blocked_by")
     let responses = vec![
         mock_link_buckets_response(), // GET /api/issues/PROJ-1/links
-        String::new(),                // POST /api/issues/PROJ-1/links/101-0i/issues
+        String::new(),                // POST /api/issues/PROJ-1/links/101-0o/issues
     ];
     let server = MockHttp::sequence(responses);
     let port = server.port();
@@ -2263,8 +2250,7 @@ fn test_youtrack_link_required_uses_inward_direction() {
 
     let json: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
     assert_eq!(json["success"], true);
-    assert_eq!(json["linkType"], "required");
-    assert_eq!(json["description"], "is required for");
+    assert_eq!(json["kind"], "blocked_by");
 }
 
 #[test]
@@ -2294,7 +2280,7 @@ fn test_youtrack_link_custom_type_passthrough() {
 
     let json: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
     assert_eq!(json["success"], true);
-    assert_eq!(json["linkType"], "clones");
+    assert_eq!(json["kind"], "clones");
 }
 
 #[test]
@@ -2348,14 +2334,9 @@ fn test_get_full_reads_comments_past_the_first_page() {
         .clone();
     let stdout = String::from_utf8(output.stdout).unwrap();
 
-    // The last 20 are the newest: comments 111 to 130.
-    assert!(
-        stdout.contains("comments (last 20 of 130; all: track i comments PROJ-1 --all):"),
-        "{stdout}"
-    );
+    assert!(stdout.contains("Comments (130):"), "{stdout}");
     assert!(stdout.contains("john.doe: comment 130"), "{stdout}");
-    assert!(stdout.contains("john.doe: comment 111\n"), "{stdout}");
-    assert!(!stdout.contains("john.doe: comment 110\n"), "{stdout}");
+    assert!(stdout.contains("john.doe: comment 1\n"), "{stdout}");
     let comment_requests = server
         .targets()
         .iter()

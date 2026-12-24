@@ -37,7 +37,7 @@ fn combined_output(output: &Output) -> String {
 fn search_queries(scenario: &Path) -> Vec<String> {
     mock_calls(scenario)
         .iter()
-        .filter(|entry| entry["method"] == "search_issues")
+        .filter(|entry| entry["method"] == "search_items")
         .filter_map(|entry| entry["args"]["query"].as_str().map(str::to_string))
         .collect()
 }
@@ -56,35 +56,48 @@ fn json_mentions_name(value: &Value, name: &str) -> bool {
     }
 }
 
-/// Seed a local cache so built-in `-T unresolved` can resolve today.
-/// Requires `.track.toml` in `dir` so the cache is `./.tracker-cache/`.
+/// Seed a v4 `.tracker-cache/youtrack/snapshot.json` with a YouTrack server template.
 fn seed_youtrack_builtin_cache(dir: &Path) {
-    let cache = dir.join(".tracker-cache");
-    fs::create_dir_all(cache.join("backend")).unwrap();
+    let cache = dir.join(".tracker-cache/youtrack");
+    fs::create_dir_all(&cache).unwrap();
     fs::write(
-        cache.join("index.json"),
+        cache.join("snapshot.json"),
         r#"{
-  "version": 2,
+  "version": 4,
   "updated_at": "2026-01-01T00:00:00Z",
-  "backend_metadata": {
-    "backend_type": "youtrack",
-    "base_url": "https://mock.test"
+  "backend": "youtrack",
+  "base_url": "https://mock.test",
+  "scope": "|",
+  "default_project": "DEMO",
+  "current_user": null,
+  "projects": [{"id": "0-1", "key": "DEMO", "name": "Demo", "description": null}],
+  "schemas": {
+    "DEMO": {
+      "fetched_at": "2026-01-01T00:00:00Z",
+      "schema": {
+        "project_key": "DEMO",
+        "is_project_independent": false,
+        "exhaustive_fields": true,
+        "status_field_name": "State",
+        "states": [],
+        "priorities": [],
+        "kinds": [],
+        "fields": [],
+        "assignable_users": [],
+        "server_templates": [
+          {
+            "name": "yt_server_only",
+            "description": "YouTrack server template",
+            "query": { "mode": "native", "query": "project: DEMO #Unresolved" }
+          }
+        ]
+      }
+    }
   },
-  "default_project": "DEMO"
+  "labels": [],
+  "link_types": [],
+  "docs": []
 }
-"#,
-    )
-    .unwrap();
-    fs::write(
-        cache.join("backend/query_templates.json"),
-        r#"[
-  {
-    "name": "unresolved",
-    "description": "All unresolved issues in project",
-    "query": "project: {PROJECT} #Unresolved",
-    "backend": "youtrack"
-  }
-]
 "#,
     )
     .unwrap();
@@ -516,7 +529,7 @@ fn structural_pack_error_does_not_fail_ordinary_config_load() {
         combined_output(&get)
     );
     assert_eq!(
-        parse_json_stdout(&get)["id_readable"],
+        parse_json_stdout(&get)["key"],
         "DEMO-1",
         "issue get must proceed past Config::load, got: {}",
         combined_output(&get)
@@ -618,10 +631,6 @@ fn config_set_preserves_unknown_or_invalid_pack_content() {
 // Offline behavior: workflow commands must not require credentials or config
 // =============================================================================
 
-/// `track workflow list` and `validate` are documented as offline commands.
-/// They must succeed with no config file, no credentials, and no cache —
-/// i.e. the workflow early-return in `main` fires before any credential
-/// validation could reject the invocation.
 #[test]
 fn workflow_commands_run_offline_without_credentials() {
     let dir = temp_dir();
@@ -641,34 +650,9 @@ fn workflow_commands_run_offline_without_credentials() {
 }
 
 // =============================================================================
-// Cache isolation: built-ins must be scoped to the selected backend
+// Cache isolation: server templates must be scoped to the selected backend
 // =============================================================================
 
-/// Seed a local cache whose backend metadata and templates can be scripted.
-fn seed_scripted_cache(dir: &Path, backend_type: &str, templates: &str) {
-    let cache = dir.join(".tracker-cache");
-    fs::create_dir_all(cache.join("backend")).unwrap();
-    fs::write(
-        cache.join("index.json"),
-        format!(
-            r#"{{
-  "version": 2,
-  "updated_at": "2026-01-01T00:00:00Z",
-  "backend_metadata": {{
-    "backend_type": "{backend_type}",
-    "base_url": "https://mock.test"
-  }},
-  "default_project": "DEMO"
-}}
-"#
-        ),
-    )
-    .unwrap();
-    fs::write(cache.join("backend/query_templates.json"), templates).unwrap();
-}
-
-/// A cache written by another backend must not leak its built-in templates
-/// into `workflow list` for the selected backend; pack queries still list.
 #[test]
 fn workflow_list_ignores_cache_from_other_backend() {
     let dir = temp_dir();
@@ -676,7 +660,6 @@ fn workflow_list_ignores_cache_from_other_backend() {
     write_config(&pack, ready_pack_toml());
     seed_youtrack_builtin_cache(&dir);
 
-    // Same backend as the cache: built-ins list alongside the pack.
     let same = track_in(&dir)
         .args(["-o", "json"])
         .args(["-b", "youtrack", "workflow", "list"])
@@ -689,11 +672,10 @@ fn workflow_list_ignores_cache_from_other_backend() {
     );
     let same_json = parse_json_stdout(&same);
     assert!(
-        json_mentions_name(&same_json, "unresolved"),
-        "matching backend must list the cached built-in, got {same_json}"
+        json_mentions_name(&same_json, "yt_server_only"),
+        "matching backend must list its cached server template, got {same_json}"
     );
 
-    // Different backend: the youtrack cache must not leak built-ins.
     let other = track_in(&dir)
         .args(["-o", "json"])
         .args(["-b", "jira", "workflow", "list"])
@@ -706,8 +688,8 @@ fn workflow_list_ignores_cache_from_other_backend() {
     );
     let other_json = parse_json_stdout(&other);
     assert!(
-        !json_mentions_name(&other_json, "unresolved"),
-        "youtrack cache built-ins must not leak into -b jira workflow list, got {other_json}"
+        !json_mentions_name(&other_json, "yt_server_only"),
+        "youtrack cached server templates must not leak into -b jira workflow list, got {other_json}"
     );
     assert!(
         json_mentions_name(&other_json, "ready") && json_mentions_name(&other_json, "blocked"),
@@ -715,32 +697,12 @@ fn workflow_list_ignores_cache_from_other_backend() {
     );
 }
 
-/// Even when the cache index matches the selected backend, individual cached
-/// templates are filtered by their own backend field.
 #[test]
-fn workflow_list_filters_cached_templates_by_backend_field() {
+fn workflow_list_keeps_universal_builtins_and_pack_queries() {
     let dir = temp_dir();
     let pack = dir.join(".track.toml");
     write_config(&pack, ready_pack_toml());
-    seed_scripted_cache(
-        &dir,
-        "youtrack",
-        r#"[
-  {
-    "name": "unresolved",
-    "description": "All unresolved issues in project",
-    "query": "project: {PROJECT} #Unresolved",
-    "backend": "youtrack"
-  },
-  {
-    "name": "gitlab_only",
-    "description": "GitLab-specific query",
-    "query": "state=opened",
-    "backend": "gitlab"
-  }
-]
-"#,
-    );
+    seed_youtrack_builtin_cache(&dir);
 
     let output = track_in(&dir)
         .args(["-o", "json"])
@@ -755,14 +717,10 @@ fn workflow_list_filters_cached_templates_by_backend_field() {
     let json = parse_json_stdout(&output);
     assert!(
         json_mentions_name(&json, "unresolved"),
-        "youtrack template from a youtrack cache must list, got {json}"
-    );
-    assert!(
-        !json_mentions_name(&json, "gitlab_only"),
-        "a gitlab-backend template must be filtered out of -b youtrack list, got {json}"
+        "universal built-ins must list, got {json}"
     );
     assert!(
         json_mentions_name(&json, "ready"),
-        "pack queries must still list, got {json}"
+        "pack queries must list, got {json}"
     );
 }

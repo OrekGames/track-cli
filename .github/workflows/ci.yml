@@ -87,6 +87,8 @@ jobs:
             ${{ runner.os }}-cargo-
       - name: Build workspace
         run: cargo build --workspace
+      - name: Check track without default features
+        run: cargo check --package track --no-default-features
 
   homebrew-script:
     name: Homebrew Script Tests

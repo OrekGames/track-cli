@@ -1,0 +1,40 @@
+[
+  {
+    "id": "kb-1",
+    "key": "KB-A-1",
+    "project": {
+      "id": "0-1",
+      "key": "DEMO",
+      "name": "Demo Project"
+    },
+    "title": "Getting Started",
+    "body": null,
+    "body_lossy": false,
+    "parent": null,
+    "has_children": false,
+    "labels": [],
+    "author": null,
+    "url": null,
+    "created_at": "2024-01-01T10:00:00Z",
+    "updated_at": "2024-01-15T14:00:00Z"
+  },
+  {
+    "id": "kb-2",
+    "key": "KB-A-2",
+    "project": {
+      "id": "0-1",
+      "key": "DEMO",
+      "name": "Demo Project"
+    },
+    "title": "API Reference",
+    "body": null,
+    "body_lossy": false,
+    "parent": null,
+    "has_children": false,
+    "labels": [],
+    "author": null,
+    "url": null,
+    "created_at": "2024-01-05T11:00:00Z",
+    "updated_at": "2024-01-10T09:00:00Z"
+  }
+]

@@ -51,29 +51,29 @@ track issue search "project: PROJ #Unresolved" --limit 20
 track i s "project: PROJ State: Open"
 track i s --template unresolved --project PROJ  # Use query template (any service)
 track i s "project: PROJ #Unresolved" --all     # Fetch all pages (up to 1000 results)
-track i s "project: PROJ #Unresolved" -o json --select id_readable,summary  # Projected JSON
-track i s "project: PROJ #Unresolved" -o jsonl                               # JSON Lines
+track i s --stage in_progress -o json --select key,title,status.stage,attributes.Components.value  # Projected JSON
+track i s --stage in_progress -o jsonl                                                                  # JSON Lines
 ```
 
 The query strings on this page use YouTrack syntax, which Linear also
 accepts. Jira, GitHub and GitLab each take their own query language; see
-[Query Syntax](/track-cli/query-syntax/). `--template unresolved` (short
-`-T unresolved`) works on every service once `track cache refresh` has stored
-the built-in templates for it. `--all` stops at 1000 results unless
-`TRACK_MAX_RESULTS` sets a higher cap, and it says so when it stops there with
-more results left.
+[Query Syntax](/track-cli/query-syntax/). Structured flags (`--stage`,
+`--status`, `--priority`, `--kind`, `--assignee`, `--label`, `--milestone`,
+`--text`) and `--template unresolved` (short `-T unresolved`) work across
+services. `--all` stops at 1000 results unless `TRACK_MAX_RESULTS` sets a
+higher cap, and it says so when it stops there with more results left.
 
 `--select` (JSON/JSONL only) works with every command that prints JSON. It
 takes comma-separated dotted paths and keeps only those fields;
-`fields.<Name>` is a custom field by name. A field the issue has but with no
-value gives `null`, and a path missing from one record is left out of that
-record. A read that matches nothing at all exits 5 (`select_no_match`). After
-a write the change is already made, so a miss is a warning on stderr and the
-command prints its full JSON output and exits 0. Text output (including
-`-o agent`) rejects the flag.
+`attributes.<Name>.value` reads a custom attribute by name (case-insensitive).
+Core nullable properties serialize as `null`, and a path missing from one
+record is left out of that record. A read that matches nothing at all exits 5
+(`select_no_match`). After a write the change is already made, so a miss is a
+warning on stderr and the command prints its full JSON output and exits 0.
+Text output (including `-o agent`) rejects the flag.
 
 ```bash
-# Inspect many issues with opt-in context
+# Inspect many items with opt-in context
 track issue inspect PROJ-1,PROJ-2,PROJ-3 -o json
 track i ix --ids ids.txt --include comments,links -o json
 track i ix --query "project: PROJ #Unresolved" --all --include all -o json
@@ -87,30 +87,30 @@ track i del PROJ-1,PROJ-2,PROJ-3        # Batch delete
 ## Batch inspect
 
 Use `track issue inspect` when you need one structured context capture for a
-set of issues before reviewing, summarizing, auditing, or bulk-editing them. It
-fills the gap between `issue search` (many issues, base fields only) and
-`issue get --full` (one issue with extra context).
+set of items before reviewing, summarizing, auditing, or bulk-editing them. It
+fills the gap between `issue search` (many items, base fields only) and
+`issue get --full` (one item with extra context).
 
 ```bash
-# Comma-separated IDs; default is fast issue fields only
+# Comma-separated keys; default is fast base fields only
 track i ix PROJ-1,PROJ-2,PROJ-3 -o json
 
-# IDs from a file, with selected context
+# Keys from a file, with selected context
 track i ix --ids ids.txt --include comments,links -o json
 track i ix --ids - --include all --jsonl < ids.txt
 
-# Query/template-selected issue sets
+# Query/template-selected item sets
 track i ix --query "project: PROJ #Unresolved" --all --include comments,links -o json
 track i ix --template unresolved --project PROJ --limit 50 --include history -o json
 ```
 
-Supported issue-set modes:
+Supported item-set modes:
 
-- Positional comma-separated IDs.
-- `--ids <path>` with one issue ID per line, or `--ids -` for stdin.
-- `--query <query>` with `--limit`, `--skip`, or `--all`.
+- Positional comma-separated keys.
+- `--ids <path>` with one key per line, or `--ids -` for stdin.
+- `--query <query>` with `--limit`, `--skip`, `--cursor`, or `--all`.
 - `--template <name> --project <project>` using a `[workflow_pack]` query first,
-  then cached built-in templates.
+  then cached server templates, then universal built-ins.
 
 Context is opt-in with `--include comments,links,subtasks,history,all`. The
 JSON report is shaped for automation:
@@ -120,8 +120,8 @@ JSON report is shaped for automation:
   "total": 3,
   "succeeded": 2,
   "failed": 1,
-  "issues": [{ "id_readable": "PROJ-1", "comments": [], "links": [] }],
-  "errors": [{ "id": "PROJ-404", "error": "Issue not found: PROJ-404" }]
+  "items": [{ "key": "PROJ-1", "comments": [], "relations": [] }],
+  "errors": [{ "key": "PROJ-404", "error": "Not found: PROJ-404", "code": "not_found" }]
 }
 ```
 

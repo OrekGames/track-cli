@@ -503,9 +503,9 @@ subtask/parent relationship (including types mapped to the canonical `subtask`
 or `parent` keywords via `[backend.link_mappings]`). Positional IDs and
 `--ids` can be combined; the merged list is deduplicated in input order.
 
-### Declarative Apply Plans
+### Declarative Apply Plans (`version: 3`)
 
-Use `track apply <plan.json>` when a workflow needs several dependent issue operations in one backend-scoped run. Plans are JSON-only and support `create_issue`, `update_issue`, `comment`, `link`, and guarded `delete_issue` operations.
+Use `track apply <plan.json>` when a workflow needs several dependent operations in one backend-scoped run. Plans are JSON-only (`deny_unknown_fields`) and support `create_item`, `patch_item`, `transition_item`, `comment`, `link`, `unlink`, and guarded `delete_item` operations.
 
 ```bash
 track apply plan.json --dry-run
@@ -514,63 +514,60 @@ track -o json apply plan.json
 track apply delete-plan.json --allow-delete
 ```
 
-Local refs from create operations are written as `$name` and resolve to the created or dedupe-reused issue ID in later operations. `--resume` uses only the explicit JSON state path you pass; it does not write hidden project state. Real `delete_issue` operations require `--allow-delete`; dry-runs can inspect delete plans without it.
+Local refs from `create_item` are written as `$name` and resolve to the created or dedupe-reused work item `key` in later operations. `--resume` writes a `0600` JSON journal only to the explicit path you pass; it does not write hidden project state. Real `delete_item` operations require `--allow-delete`; dry-runs can inspect delete plans without it.
 
 ```json
 {
-  "version": 1,
+  "version": 3,
   "defaults": {"project": "PROJ", "validate": true},
   "operations": [
     {
       "ref": "parent",
-      "op": "create_issue",
-      "summary": "Parent issue",
-      "fields": {"Priority": "Major"}
+      "op": "create_item",
+      "title": "Parent item",
+      "priority": "High",
+      "attributes": {"Components": ["Core"]},
+      "dedupe": {
+        "query": {"project": "PROJ", "stages_not_in": ["done", "canceled"], "text": "Parent item"},
+        "on_match": "reuse"
+      }
+    },
+    {
+      "op": "patch_item",
+      "item": "$parent",
+      "body": {"append": "\nUpdated by apply plan."},
+      "attributes": {"Components": null}
+    },
+    {
+      "op": "transition_item",
+      "item": "$parent",
+      "target": {"stage": "in_progress"}
     },
     {
       "op": "comment",
-      "issue": "$parent",
+      "item": "$parent",
       "body": "Created from an apply plan."
     }
   ]
 }
 ```
 
-**Field values** in `fields`: a string sets one value, an array sets multiple, and an **empty array (`[]`) clears the field**.
+**Attribute values** in `attributes`: plain values (`"TLS"`, `3`, `true`, `["Core", "CLI"]`) coerced via the project schema; in `patch_item`, `null` clears an attribute and omitting leaves it unchanged. `body` accepts a string (replace) or `{"append": "..."}`.
 
 ### Batch Output Format
-
-Text output shows success/failure summary:
-```
- 3 issues updated
-   PROJ-1
-   PROJ-2
-   PROJ-3
-```
-
-Partial failures show both:
-```
- 2/3 issues updated (1 failed)
-   PROJ-1
-   PROJ-2 - Invalid value for field 'State'
-   PROJ-3
-```
 
 JSON output provides structured results:
 ```json
 {
-  "total": 3,
+  "action": "updated",
   "succeeded": 2,
   "failed": 1,
-  "results": [
-    {"id": "PROJ-1", "success": true, "id_readable": "PROJ-1"},
-    {"id": "PROJ-2", "success": false, "error": "Invalid value..."},
-    {"id": "PROJ-3", "success": true, "id_readable": "PROJ-3"}
-  ]
+  "items": [{"id": "10234", "key": "PROJ-1", "...": "..."}],
+  "errors": [{"key": "PROJ-2", "code": "invalid_state", "error": "Invalid state..."}]
 }
 ```
 
-Every result is printed first; the command then exits `1` if any issue failed.
+Every item is reported first; the command then exits `6` (`partial_failure`) if any item failed.
 
 ---
 
@@ -1259,34 +1256,34 @@ track --format json p ls
 track -o jsonl i s "project: PROJ #Unresolved"
 track -o jsonl PROJ-123              # an object prints on a single line
 
-# Projected JSON/JSONL for `issue search` only
-track i s "project: PROJ #Unresolved" -o json --select id_readable,summary
+# Projected JSON/JSONL
+track i s --stage in_progress -o json --select key,title,status.stage,attributes.Components.value
 ```
 
 **Always use `-o json` or `-o jsonl` when parsing output programmatically.**
 
 `-o jsonl` works for every command that prints JSON (`completions` rejects it) and prints the
 same document as `-o json`, rendered compactly. When the document is an array (list commands
-such as `i s`, `p ls`, `i comments`), each element is one line and an empty array prints
-nothing; anything else (an object such as `i g`, a batch summary, a report) is a single line.
-Nested arrays stay inside their line. In both modes stdout holds only JSON; warnings, progress
-and errors go to stderr. `issue inspect --jsonl` is different: it streams one result per issue
-instead of the report.
+such as `i s`, `p ls`, `i comments`, `i history`), each element is one line and an empty array
+prints nothing; anything else (an object such as `i g`, a batch summary, a report) is a single
+line. Nested arrays stay inside their line. In both modes stdout holds only JSON; warnings,
+progress and errors go to stderr. `issue inspect --jsonl` streams one result per item.
 
 `--select` keeps only the listed fields of whatever JSON a command prints: comma-separated
 dotted paths, on any command, with `-o json` or `-o jsonl`. Paths walk into nested arrays, so
 they work on the `--full` and `inspect` envelopes too.
 
 ```bash
-track -o json i s "project: PROJ #Unresolved" --select id_readable,summary,fields.Priority
-track -o json PROJ-1 --full --select issue.id_readable,issue.fields.Stage,comments.text
-track -o jsonl p ls --select short_name
+track -o json i s --stage in_progress --select key,title,status.stage,status.name,priority,assignees.handle,attributes.Components.value
+track -o json PROJ-1 --full --select item.key,item.status.stage,comments.items.body
+track -o jsonl p ls --select key,name
 ```
 
-- `fields.<Name>` is an issue's custom field by name, as a plain value
-  (`{"fields": {"Priority": "Major"}}`); a field the issue has but with no value is `null`. It
-  exists only under `--select`; the default JSON is unchanged. Quote a name that holds `.` or
-  `,`: `fields."Est. time"`.
+- `attributes.<Name>.value` reads a custom attribute by name (matched **case-insensitively**,
+  emitting the canonical key). Quote a name that holds `.` or `,`:
+  `attributes."Story Points".value`.
+- Selecting a child on a nullable object field (`priority.name`, `parent.key`, `author.handle`)
+  projects `null` when that object is `null`.
 - A path missing from one record is omitted from that record.
 - A selection that matches nothing at all is an error (`select_no_match`, exit 5), not `{}`.
   After a write (create, update, delete, comment, ...) it is a warning on stderr instead: the
@@ -1295,40 +1292,39 @@ track -o jsonl p ls --select short_name
 
 ### Agent output (`-o agent`)
 
-`-o agent` is text written for an AI agent to read: no colour, no decoration, and nothing cut
+`-o agent` is text written for an AI agent to read: no color, no decoration, and nothing cut
 without saying so. Set `TRACK_OUTPUT=agent` to make it the default (an explicit `-o` still
 wins; an empty or unknown value is ignored).
 
 ```
-$ track -o agent i s "project: DEMO #Unresolved" --limit 2
-# id	state	priority	assignee	summary
-DEMO-1	Open	Normal	jdoe	Implement user authentication
-DEMO-2	In Progress	High	-	Fix login timeout
+$ track -o agent i s --stage todo,in_progress --limit 2
+# key	stage	status	priority	assignee	title
+DEMO-1	todo	Open	Normal	jdoe	Implement user authentication
+DEMO-2	in_progress	In Progress	High	-	Fix login timeout
 # 2 shown of 57; more may exist: --skip 2, or --all for everything
 ```
 
 | Command | Agent output |
 |---------|--------------|
-| `issue search` | One tab-separated line per issue, then a last line that says `complete` or how to get the rest |
-| `issue get` | Summary, every set field on one line, then the full description |
-| `issue get --full` | The same, plus every link (with its link id) and the last 20 comments in full; more are named with the command that lists them |
-| `issue create` / `update` | One line: what was done and the field values the issue ended up with |
+| `issue search` | TSV rows (`# key\tstage\tstatus\tpriority\tassignee\ttitle`), then a last line stating completeness |
+| `issue get` | Key and title, status/stage/priority/kind/assignees/milestone/parent, attributes, dates, then full body |
+| `issue get --full` | Same, plus relations (`[id] kind -> target_key`) and comments |
+| `issue create` / `update` / `start` / `done` | One line: what was done and the final status/stage/field values |
 | `issue comments`, `project fields`, batch results | One line per item; `project fields` includes the values |
-| `article list` / `search` | One line per article, without its content (`article get` prints it whole), then the same last line as `issue search` |
-| `context` | The `track prime` briefing |
-| everything else | The usual text, uncoloured |
+| `article list` / `search` | One line per document without body (`article get` prints it whole), then completeness footer |
+| `context` | The `track prime` briefing (plus unresolved items TSV when `--include-issues`) |
+| everything else | Uncolored plain text |
 
 It is typically a third to a fifth of the size of the JSON for the same data.
 
-When a search or list fills its limit, a one-line hint with the next `--skip` value (and a
-total when one is known) goes to stderr, in JSON and JSONL mode too: a full page of JSON
+When a search or list fills its limit, a one-line hint with the next `--cursor` or `--skip` value
+(and a total when one is known) goes to stderr, in JSON and JSONL mode too: a full page of JSON
 otherwise looks exactly like a complete result. `-o agent` puts the verdict on the last line of
 stdout instead, `complete` or how to get the rest, for `issue search`, `article list` and
 `article search` alike.
 
-`issue start` / `issue complete` JSON reports what the tracker did, not only what was asked:
-`state` is the requested state, `actual_state` the one the issue is in afterwards, `verified`
-whether they agree, and `warnings` why not. `id_readable` is the issue id.
+`issue start` / `issue complete` JSON reports:
+`{"success": true, "id": "10234", "key": "PROJ-123", "action": "completed", "requested": {"stage": "done"}, "status": {"name": "Done", "stage": "done"}}`.
 
 Subcommand help lists that command's own options. The global options (`-o`, `--select`, `-v`,
 `--color`, `-b`, `--config`, `--url`, `--token`, `--no-cache`, `--error-format`) are documented

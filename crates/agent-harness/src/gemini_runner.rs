@@ -8,13 +8,13 @@
 use crate::claude_code::{build_system_prompt, build_task_prompt, run_stream_json_session};
 use crate::permissions::format_allowed_bash_pattern;
 use crate::runner::{RunSetup, SessionResult};
+use crate::scenario::Scenario;
 use crate::subprocess::route_track_to_mock;
 use crate::tools::find_track_binary;
 use anyhow::Result;
 use colored::Colorize;
 use std::path::PathBuf;
 use std::process::Command;
-use tracker_mock::Scenario;
 
 /// Configuration for Gemini CLI invocation
 pub struct GeminiRunnerConfig {

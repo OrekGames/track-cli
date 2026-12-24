@@ -21,7 +21,7 @@ impl Client {
             api_key,
             model,
             agent: ureq::Agent::config_builder()
-                .tls_config(tracker_core::tls::tls_config())
+                .tls_config(track::adapters::tls::tls_config(false))
                 .build()
                 .into(),
         }

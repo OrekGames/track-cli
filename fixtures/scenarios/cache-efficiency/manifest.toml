@@ -1,8 +1,4 @@
-# Request-to-Response Mapping for cache-efficiency scenario
-
-# =============================================================================
-# Project Operations
-# =============================================================================
+# v3.0 MockBackend manifest
 
 [[responses]]
 method = "list_projects"
@@ -12,62 +8,50 @@ file = "list_projects.json"
 method = "get_project"
 file = "get_project_DEMO.json"
 [responses.args]
-id = "*"
+key = "*"
 
 [[responses]]
-method = "get_project_custom_fields"
+method = "project_schema"
 file = "project_custom_fields.json"
 [responses.args]
-project_id = "*"
+project = "*"
 
-# =============================================================================
-# Issue Creation - Return created issues
-# =============================================================================
-
-# First issue
 [[responses]]
-method = "create_issue"
+method = "create_item"
 file = "create_issue_1.json"
 [responses.args]
-summary = "*"
+title = "*"
 [responses.when]
 body_contains = "login"
 
-# Second issue
 [[responses]]
-method = "create_issue"
+method = "create_item"
 file = "create_issue_2.json"
 [responses.args]
-summary = "*"
+title = "*"
 [responses.when]
 body_contains = "remember"
 
-# Third issue
 [[responses]]
-method = "create_issue"
+method = "create_item"
 file = "create_issue_3.json"
 [responses.args]
-summary = "*"
+title = "*"
 [responses.when]
 body_contains = "password"
 
-# Fallback for any create
 [[responses]]
-method = "create_issue"
+method = "create_item"
 file = "create_issue_fallback.json"
 [responses.args]
-summary = "*"
-
-# =============================================================================
-# Other Operations
-# =============================================================================
+title = "*"
 
 [[responses]]
-method = "list_tags"
+method = "list_labels"
 file = "list_tags.json"
 
 [[responses]]
-method = "search_issues"
+method = "search_items"
 file = "search_issues.json"
 [responses.args]
 query = "*"

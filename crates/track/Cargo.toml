@@ -1,36 +1,40 @@
 [package]
 name = "track"
-version = "2.0.1"
+version = "3.0.0"
 edition = "2024"
-description = "CLI for issue tracking systems (YouTrack, Jira, etc.)"
+description = "CLI for issue tracking systems (YouTrack, Jira, GitHub, GitLab, Linear)"
 
 [[bin]]
 name = "track"
-path = "src/main.rs"
+path = "src/bin/track.rs"
+
+[lib]
+name = "track"
+path = "src/lib.rs"
+
+[features]
+default = ["mock"]
+mock = []
 
 [dependencies]
-tracker-core = { workspace = true }
-youtrack-backend = { workspace = true }
-jira-backend = { workspace = true }
-github-backend = { workspace = true }
-gitlab-backend = { workspace = true }
-linear-backend = { workspace = true }
-tracker-mock = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }
 colored = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 indexmap = { workspace = true }
+thiserror = { workspace = true }
 anyhow = { workspace = true }
-figment = { workspace = true }
 directories = { workspace = true }
 chrono = { workspace = true }
 toml = { workspace = true }
-toml_edit = "0.25"
+toml_edit = "0.22"
 open = { workspace = true }
 ureq = { workspace = true }
-
+webpki-root-certs = { workspace = true }
+rustls-native-certs = { workspace = true }
+pulldown-cmark = { workspace = true }
+urlencoding = "2.1"
 
 [dev-dependencies]
 assert_cmd = { workspace = true }
@@ -38,4 +42,5 @@ predicates = { workspace = true }
 serial_test = "4"
 rcgen = { workspace = true }
 rustls = { workspace = true }
+webpki-roots = { workspace = true }
 tempfile = "3.27.0"

@@ -4,7 +4,7 @@ Read when a command fails for configuration reasons, or to set up or audit a bac
 
 ## Configuration
 
-**Preferred**: Use a `.track.toml` config file (created by `track init` or manually). Avoid passing `--url`/`--token` as CLI flags — those are a last resort for one-off commands.
+**Preferred**: Use `.track.toml` (created by `track init` or manually). Avoid passing `--url`/`--token` as CLI flags except for one-off calls.
 
 ### Config File (`.track.toml`)
 
@@ -18,12 +18,18 @@ token = "perm:xxx"
 default_project = "PROJ"
 ```
 
-**Jira**:
+**Jira (+ optional Confluence)**:
 ```toml
 backend = "jira"
 url = "https://your-domain.atlassian.net"
 email = "you@example.com"
 token = "your-api-token"
+
+[jira.confluence]
+url = "https://your-domain.atlassian.net/wiki" # optional; defaults to Jira host /wiki
+# email = "you@example.com"                    # optional; defaults to jira.email
+# token = "your-confluence-token"              # optional; defaults to jira.token
+# disabled = false
 ```
 
 **GitHub**:
@@ -60,9 +66,7 @@ url = "https://linear.app/your-workspace" # used by track open
 # default_linear_project = "Track CLI"
 ```
 
-### Quick Setup with `track init`
-
-`track init` creates a `.track.toml` in the current directory (or globally with `-g`/`--global`). **GitHub and GitLab require `--project`**:
+### Quick Setup (`track init`)
 
 ```bash
 track init --url https://youtrack.example.com --token YOUR_TOKEN --project PROJ
@@ -72,80 +76,69 @@ track init --url https://gitlab.com/api/v4 --token glpat-TOKEN --backend gitlab 
 track init --url https://linear.app/your-workspace --token lin_api_TOKEN --backend linear --project ORE
 ```
 
-Note: `init` does NOT set `default_project` for GitHub/GitLab (scope comes from `owner`/`repo` / `project_id`), but `issue create` still requires `-p` or `default_project` — see Issue Operations notes.
+Pass `-g`/`--global` to write `~/.tracker-cli/.track.toml`. GitHub and GitLab require `--project`.
 
-### Install Agent Skills
+### Install Agent Skills & Hooks
 
 ```bash
-track agent install    # Skills, session-start hooks and instructions for every supported tool
-track init --skills    # The skills only
+track agent install    # Skills, session-start hooks, and instructions for supported tools
+track agent status     # Show installed skills/hooks/instructions
+track agent uninstall  # Remove what `agent install` wrote
+track init --skills    # Skills only
 ```
 
-Can be combined: `track init --url ... --token ... --skills`
-
-Installed destinations:
-
-| Agent | Path |
-|-------|------|
+| Agent | User Skill Path |
+|-------|-----------------|
 | Orek.ai | Orek's user config folder, `skills/track/` |
 | Claude Code | `~/.claude/skills/track/` |
 | Codex, Cursor, Gemini CLI | `~/.agents/skills/track/` |
 | Antigravity | `~/.gemini/config/skills/track/` |
 | GitHub Copilot | `~/.copilot/skills/track/` |
 
-Each holds `SKILL.md` plus `references/`. Orek's user config folder is `$OREK_HOME/config/`,
-else `~/Library/Application Support/orek-ai/` (macOS), `~/.config/orek-ai/` (Linux) or
-`%APPDATA%\orek-ai\config\` (Windows).
-
-### Environment Variables (alternative)
+### Environment Variables
 
 | Backend | Variables |
 |---------|-----------|
-| Any backend | `TRACKER_BACKEND`, `TRACKER_URL`, `TRACKER_TOKEN`, `TRACKER_CONFIG` (alt config path), `TRACKER_<KEY>` (any config key, e.g. `TRACKER_DEFAULT_PROJECT`) |
+| Any backend | `TRACKER_BACKEND`, `TRACKER_URL`, `TRACKER_TOKEN`, `TRACKER_CONFIG`, `TRACKER_<KEY>`, `TRACK_OUTPUT`, `TRACK_ERROR_FORMAT`, `TRACK_NO_CACHE`, `TRACK_CACHE_DIR`, `TRACK_SCHEMA_TTL`, `TRACK_MAX_RESULTS` |
 | YouTrack | `YOUTRACK_URL`, `YOUTRACK_TOKEN` |
-| Jira | `JIRA_URL`, `JIRA_EMAIL`, `JIRA_TOKEN` |
+| Jira | `JIRA_URL`, `JIRA_EMAIL`, `JIRA_TOKEN`, `JIRA_CONFLUENCE_URL`, `JIRA_CONFLUENCE_EMAIL`, `JIRA_CONFLUENCE_TOKEN`, `JIRA_CONFLUENCE_DISABLED` |
 | GitHub | `GITHUB_TOKEN`, `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_API_URL` |
 | GitLab | `GITLAB_TOKEN`, `GITLAB_URL`, `GITLAB_PROJECT_ID`, `GITLAB_NAMESPACE` |
 | Linear | `LINEAR_TOKEN`, `LINEAR_API_URL`, `LINEAR_URL`, `LINEAR_DEFAULT_TEAM`, `LINEAR_DEFAULT_PROJECT` |
 
-**Priority** (highest wins): CLI flags → env vars → local `.track.toml` → global `~/.tracker-cli/.track.toml`. Note `TRACKER_URL`/`TRACKER_TOKEN` bind to the global `--url`/`--token` flags, so they get CLI-flag-level priority.
+**Precedence** (highest wins): CLI flags → env vars → local `.track.toml` → global `~/.tracker-cli/.track.toml`.
 
-**Repository configs cannot redirect your token.** If the current directory's `.track.toml` sets a backend URL (or `github.api_url` / `linear.api_url`) but not its token, commands fail with `Refusing to send your <backend> token to <host>` instead of sending the token from your global config, environment, or `--token` there. Do **not** run `track config trust` yourself to get past this: it lets that repository receive the user's credentials, so ask the user. To keep working with the user's own setup, pass `--config ~/.tracker-cli/.track.toml` (or set `TRACKER_CONFIG`), which ignores the repository file.
-
-Every command also accepts `--config <PATH>` to point at an alternate TOML file:
-```bash
-track --config ./ops/.track.jira.toml i s "project = OPS"
-```
+**Repository token guard**: If a repo's `.track.toml` sets a backend URL (or `github.api_url` / `linear.api_url`) without its own token, `track` refuses with `token_refused` (exit `4`) rather than forwarding a global/env token to that host. Never run `track config trust` yourself; ask the user or pass `--config ~/.tracker-cli/.track.toml`.
 
 ### Config Management
 
 ```bash
-track config show              # Show current config
-track config test              # Test connection (needs API; everything else below is offline)
-track config keys              # List all config keys
-track config backend github    # Switch default backend
-track config set <key> <value> # Set a value (-g writes the global file)
-track config get <key>         # Get a value
-track config clear [-g]        # Delete a config file
-track config trust             # Let this directory's .track.toml receive your token (user decision only)
-track config untrust           # Revoke that trust
+track config show               # Show config with origin markers
+track config test               # Single connectivity probe (online)
+track config keys               # List all settable keys
+track config backend github     # Switch default backend
+track config project PROJ       # Set default project
+track config set <key> <value>  # Set a value (-g writes global config)
+track config get <key>          # Read a value (secrets print redacted)
+track config clear [-g]         # Delete config file
+track config path               # Show config file paths
+track config trust              # User decision only
+track config untrust            # Revoke trust
 ```
 
-**Config keys** (settable via `config set`): `backend`, `url`, `token`, `email`, `default_project`, `youtrack.url`, `youtrack.token`, `jira.url`, `jira.email`, `jira.token`, `github.token`, `github.owner`, `github.repo`, `github.api_url`, `gitlab.token`, `gitlab.url`, `gitlab.project_id`, `gitlab.namespace`, `linear.token`, `linear.api_url`, `linear.url`, `linear.default_team`, `linear.default_linear_project`
-
-**Notes**:
-- `link_mappings` tables (`[youtrack.link_mappings]`, `[jira.link_mappings]`, `[gitlab.link_mappings]`, `[linear.link_mappings]`) are **config-file-only** — `config set/get` rejects them; edit `.track.toml` directly.
-- Secret keys are **redacted on read**: `config get token` prints `(set - hidden)`. You can verify a token is set but never read it back.
+`link_mappings` tables and `[workflow_pack]` are config-file-only. Set `system_certs = true` (or `SSL_CERT_FILE`) when behind a corporate TLS inspection proxy.
 
 ### Doctor (Capability Audit)
 
 ```bash
-track doctor -o json                 # Audit the effective backend
-track doctor --all-backends -o json  # Audit every backend configured in .track.toml/global/env
-track -b gitlab doctor -o json       # Audit a specific backend (global -b flag)
-track doctor --project PROJ         # Use PROJ for project-scoped checks
-track doctor --write-check          # + local write-payload validation (never mutates remote trackers)
-track doctor --all-backends --strict # Exit non-zero if any check or backend failed (degraded still exits 0)
+track doctor -o json
+track doctor --all-backends -o json
+track -b gitlab doctor -o json
+track doctor --project PROJ --write-check
+track doctor --all-backends --strict
 ```
 
-**`config test` vs `doctor`**: `config test` is a single connectivity probe (`list_projects`). `doctor` reports per-check capability statuses — `config_valid`, `auth_connectivity`, `project_resolution`, `issue_search`, `issue_read`, `comments_read`, `links_read`, `field_schema`, `field_admin`, `articles`, `write_validation` — each `ok`/`degraded`/`failed`/`skipped`. `degraded` usually means a scope-limited token (403); `skipped` means the backend doesn't support the capability. A backend with failing checks but working search/read is reported `degraded`, not `failed`; it rolls up `failed` when nothing practical works (bad credentials, or a broken read path — e.g. every call 404s under a wrong project id). JSON shape: `{summary: {backends_checked, ok, degraded, failed}, backends: [{backend, status, config, checks: [{name, status, message?, sample_count?}], recommendation?}]}`. Run `track doctor --all-backends -o json` at session start to learn which backends are trustworthy before drawing conclusions from individual command failures.
+`track doctor` combines static **`capabilities`** (`filter`, `deletable_items`, `relation_kinds`, `unlink`, `knowledge_base`, `knowledge_hierarchy`, `knowledge_comments`, `history`, `item_attachments`, `comment_attachments`, `atomic_batch`, `label_write`, `schema_ddl`, `optimistic_locking`) with live non-mutating probes. Unsupported ports immediately report `skipped` without firing failing HTTP requests.
+
+JSON shape:
+`{"summary": {"backends_checked", "ok", "degraded", "failed"}, "backends": [{"backend", "status", "capabilities": {...}, "checks": [{"name", "status", "message?", "sample_count?"}], "recommendation?"}]}`.

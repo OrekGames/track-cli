@@ -1,9 +1,9 @@
 {
   "id": "comment-457",
-  "text": "Found this issue after recovery",
+  "body": "Found this issue after recovery",
   "author": {
-    "login": "agent",
+    "handle": "agent",
     "name": "AI Agent"
   },
-  "created": "2024-01-15T16:00:00Z"
+  "created_at": "2024-01-15T16:00:00Z"
 }

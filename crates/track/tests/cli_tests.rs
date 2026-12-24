@@ -204,8 +204,7 @@ fn test_config_file_is_used_for_defaults() {
 
     let json: serde_json::Value = serde_json::from_slice(&output).unwrap();
     assert!(json.is_array());
-    // The output uses snake_case from tracker_core models
-    assert_eq!(json[0]["short_name"], "PROJ");
+    assert_eq!(json[0]["key"], "PROJ");
 }
 
 /// Write a `TRACK_MOCK_DIR` scenario that answers each `(method, JSON body)`
@@ -226,18 +225,20 @@ fn write_mock_scenario(responses: &[(&str, &str)]) -> TestDir {
     dir
 }
 
-const MOCK_ARTICLE: &str = r#"{
+const MOCK_DOC: &str = r#"{
     "id": "kb-1",
-    "id_readable": "KB-A-1",
-    "summary": "Setup Guide",
-    "content": null,
-    "project": { "id": "0-1", "name": "Demo", "short_name": "DEMO" },
-    "parent_article": { "id": "kb-2", "id_readable": "KB-A-2", "summary": null },
+    "key": "KB-A-1",
+    "project": { "id": "0-1", "key": "DEMO", "name": "Demo" },
+    "title": "Setup Guide",
+    "body": null,
+    "body_lossy": false,
+    "parent": { "id": "kb-2", "key": "KB-A-2", "title": null },
     "has_children": false,
-    "tags": [],
-    "created": "2024-01-05T11:00:00Z",
-    "updated": "2024-01-10T09:00:00Z",
-    "reporter": null
+    "labels": [],
+    "author": null,
+    "url": null,
+    "created_at": "2024-01-05T11:00:00Z",
+    "updated_at": "2024-01-10T09:00:00Z"
 }"#;
 
 fn stdout_json(args: &[&str], mock_dir: &Path) -> serde_json::Value {
@@ -259,7 +260,7 @@ fn stdout_json(args: &[&str], mock_dir: &Path) -> serde_json::Value {
 
 #[test]
 fn article_move_json_output_is_only_the_article() {
-    let mock_dir = write_mock_scenario(&[("move_article", MOCK_ARTICLE)]);
+    let mock_dir = write_mock_scenario(&[("move_doc", MOCK_DOC)]);
 
     let json = stdout_json(
         &[
@@ -267,12 +268,12 @@ fn article_move_json_output_is_only_the_article() {
         ],
         &mock_dir,
     );
-    assert_eq!(json["id_readable"], "KB-A-1");
+    assert_eq!(json["key"], "KB-A-1");
 }
 
 #[test]
 fn article_delete_json_output_is_json() {
-    let mock_dir = write_mock_scenario(&[("delete_article", "null")]);
+    let mock_dir = write_mock_scenario(&[("delete_doc", "null")]);
 
     let json = stdout_json(&["-o", "json", "article", "delete", "KB-A-1"], &mock_dir);
     assert_eq!(json["success"], true);

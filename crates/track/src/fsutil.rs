@@ -34,11 +34,15 @@ pub(crate) fn create_dir_all_secure(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Temp file used to atomically replace `path`. The process id keeps
-/// concurrent `track` runs from truncating each other's half-written file.
+/// Temp file used to atomically replace `path`. The process id and monotonic
+/// counter keep concurrent `track` runs and threads from truncating each
+/// other's half-written file.
 pub(crate) fn atomic_write_temp_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.tmp", std::process::id()));
+    name.push(format!(".{}.{seq}.tmp", std::process::id()));
     path.with_file_name(name)
 }
 

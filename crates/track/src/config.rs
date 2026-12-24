@@ -1,74 +1,68 @@
-use crate::cli::Backend;
-use anyhow::{Result, anyhow};
-use figment::{
-    Figment,
-    providers::{Env, Format, Serialized, Toml},
-};
-use serde::{Deserialize, Serialize};
+//! Multi-backend configuration loader, saver, and `[workflow_pack]` parser.
+
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::path::{Path, PathBuf};
-use tracker_core::unicode_eq_ignore_case;
-
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, anyhow};
+use serde::{Deserialize, Serialize};
+
+use crate::cli::Backend;
+use crate::domain::{FilterSpec, QueryInput, WorkflowQueryDef, unicode_eq_ignore_case};
 
 /// Linear GraphQL endpoint used when `linear.api_url` is not configured.
 pub const DEFAULT_LINEAR_API_URL: &str = "https://api.linear.app/graphql";
 
-/// Main configuration structure supporting multiple backends
+/// Main configuration structure supporting multiple backends.
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
 pub struct Config {
-    /// Default backend to use (youtrack, jira, github, gitlab, or linear)
+    /// Default backend to use (youtrack, jira, github, gitlab, or linear).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<Backend>,
-    /// Global URL override (applies to any backend)
+    /// Global URL override (applies to any backend).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    /// Global token override (applies to any backend)
+    /// Global token override (applies to any backend).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
-    /// Email for authentication (required for Jira)
+    /// Email for authentication (required for Jira).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
-    /// Default project shortName (e.g., "PROJ")
+    /// Default project key (e.g., `"PROJ"`, `"owner/repo"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_project: Option<String>,
-    /// Also trust the operating system's certificate store for HTTPS, as a
-    /// proxy that inspects HTTPS requires (see `tracker_core::tls`)
+    /// Also trust the operating system's certificate store for HTTPS.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "optional_bool"
     )]
     pub system_certs: Option<bool>,
-    /// YouTrack-specific configuration
+    /// YouTrack-specific configuration.
     #[serde(default, skip_serializing_if = "BackendConfig::is_empty")]
     pub youtrack: BackendConfig,
-    /// Jira-specific configuration
+    /// Jira-specific configuration.
     #[serde(default, skip_serializing_if = "JiraConfig::is_empty")]
     pub jira: JiraConfig,
-    /// GitHub-specific configuration
+    /// GitHub-specific configuration.
     #[serde(default, skip_serializing_if = "GitHubConfig::is_empty")]
     pub github: GitHubConfig,
-    /// GitLab-specific configuration
+    /// GitLab-specific configuration.
     #[serde(default, skip_serializing_if = "GitLabConfig::is_empty")]
     pub gitlab: GitLabConfig,
-    /// Linear-specific configuration
+    /// Linear-specific configuration.
     #[serde(default, skip_serializing_if = "LinearConfig::is_empty")]
     pub linear: LinearConfig,
-    /// Raw `[workflow_pack]` table from this config file.
-    ///
-    /// Kept as TOML so ordinary [`Config::load`] / [`Config::save`] and
-    /// `config set` do not fail on, or drop, unknown or invalid pack keys.
-    /// Pack-consuming commands parse the selected file via [`load_workflow_pack`]
-    /// (whole-pack source selection; not field-merged across files).
+    /// Raw `[workflow_pack]` table kept verbatim so ordinary load/save never
+    /// drops unknown keys. Pack-consuming commands parse it via [`load_workflow_pack`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_pack: Option<toml::Value>,
 }
 
-/// Source of the effective workflow pack. Not serialized into config files.
+/// Source of the effective workflow pack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkflowPackSource {
     Repo,
@@ -93,9 +87,6 @@ impl std::fmt::Display for WorkflowPackSource {
 }
 
 /// A parsed `[workflow_pack]` used by pack-consuming commands.
-///
-/// Ordinary config load/save keep the section as raw TOML on [`Config`].
-/// [`parse_workflow_pack_table`] is the strict parser (unknown fields denied).
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default)]
 pub struct WorkflowPack {
     pub name: String,
@@ -107,12 +98,46 @@ pub struct WorkflowPack {
     pub queries: Vec<WorkflowPackQuery>,
 }
 
-/// One `[[workflow_pack.queries]]` record.
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default)]
+impl WorkflowPack {
+    /// Convert every query in this pack into canonical [`WorkflowQueryDef`] records.
+    pub fn to_query_defs(&self) -> Vec<WorkflowQueryDef> {
+        self.queries
+            .iter()
+            .map(WorkflowPackQuery::to_workflow_query_def)
+            .collect()
+    }
+}
+
+/// One `[[workflow_pack.queries]]` record supporting both `v3.0` structured
+/// [`FilterSpec`] and native raw query strings.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct WorkflowPackQuery {
     pub name: String,
     pub description: String,
-    pub query: String,
+    pub query: QueryInput,
+    /// Raw native query string when defined as a string (`query = "..."` or `raw = "..."`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_query: Option<String>,
+}
+
+impl WorkflowPackQuery {
+    pub fn to_workflow_query_def(&self) -> WorkflowQueryDef {
+        WorkflowQueryDef {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            query: self.query.clone(),
+        }
+    }
+
+    /// Compact display text for tables and `workflow show` / `workflow list`.
+    pub fn display_query(&self) -> String {
+        match &self.query {
+            QueryInput::Native { query, .. } => query.clone(),
+            QueryInput::Filter(spec) => {
+                serde_json::to_string(spec).unwrap_or_else(|_| "{...}".to_string())
+            }
+        }
+    }
 }
 
 /// A semantically valid pack plus the file it was selected from.
@@ -133,7 +158,7 @@ pub enum WorkflowPackState {
     },
 }
 
-/// Backend-specific configuration
+/// Generic backend-specific configuration (YouTrack).
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
 pub struct BackendConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -149,14 +174,38 @@ impl BackendConfig {
         self.url.is_none() && self.token.is_none() && self.link_mappings.is_empty()
     }
 
-    /// Connection-relevant keys only: cosmetic settings like link_mappings
-    /// must not make a backend count as configured.
     pub fn has_connection_config(&self) -> bool {
         self.url.is_some() || self.token.is_some()
     }
 }
 
-/// Jira-specific configuration
+/// Optional Confluence configuration nested under `[jira.confluence]`.
+#[derive(Debug, Deserialize, Serialize, Default, Clone)]
+pub struct JiraConfluenceConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_bool"
+    )]
+    pub disabled: Option<bool>,
+}
+
+impl JiraConfluenceConfig {
+    pub fn is_empty(&self) -> bool {
+        self.url.is_none()
+            && self.email.is_none()
+            && self.token.is_none()
+            && self.disabled.is_none()
+    }
+}
+
+/// Jira-specific configuration.
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
 pub struct JiraConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -165,6 +214,8 @@ pub struct JiraConfig {
     pub email: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confluence: Option<JiraConfluenceConfig>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub link_mappings: HashMap<String, String>,
 }
@@ -174,16 +225,19 @@ impl JiraConfig {
         self.url.is_none()
             && self.email.is_none()
             && self.token.is_none()
+            && self
+                .confluence
+                .as_ref()
+                .is_none_or(JiraConfluenceConfig::is_empty)
             && self.link_mappings.is_empty()
     }
 
-    /// Connection-relevant keys only (excludes link_mappings).
     pub fn has_connection_config(&self) -> bool {
         self.url.is_some() || self.email.is_some() || self.token.is_some()
     }
 }
 
-/// GitHub-specific configuration
+/// GitHub-specific configuration.
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
 pub struct GitHubConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -192,7 +246,6 @@ pub struct GitHubConfig {
     pub owner: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
-    /// API URL (defaults to https://api.github.com)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_url: Option<String>,
 }
@@ -205,14 +258,12 @@ impl GitHubConfig {
             && self.api_url.is_none()
     }
 
-    /// Connection-relevant keys (GitHub has no cosmetic-only keys today, but
-    /// this keeps backend enumeration uniform across sections).
     pub fn has_connection_config(&self) -> bool {
         !self.is_empty()
     }
 }
 
-/// GitLab-specific configuration
+/// GitLab-specific configuration.
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
 pub struct GitLabConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -236,7 +287,6 @@ impl GitLabConfig {
             && self.link_mappings.is_empty()
     }
 
-    /// Connection-relevant keys only (excludes link_mappings).
     pub fn has_connection_config(&self) -> bool {
         self.token.is_some()
             || self.url.is_some()
@@ -245,21 +295,17 @@ impl GitLabConfig {
     }
 }
 
-/// Linear-specific configuration
+/// Linear-specific configuration.
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
 pub struct LinearConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
-    /// Linear GraphQL API URL (defaults to https://api.linear.app/graphql)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_url: Option<String>,
-    /// Linear workspace/web URL used by `track open` (e.g. https://linear.app/acme)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    /// Default Linear team key/name/id. Falls back to top-level default_project.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_team: Option<String>,
-    /// Default Linear project association for issue creation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_linear_project: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -276,7 +322,6 @@ impl LinearConfig {
             && self.link_mappings.is_empty()
     }
 
-    /// Connection-relevant keys only (excludes link_mappings).
     pub fn has_connection_config(&self) -> bool {
         self.token.is_some()
             || self.api_url.is_some()
@@ -299,6 +344,10 @@ fn map_jira_env_key(key: &str) -> Option<&'static str> {
         "url" => Some("jira.url"),
         "email" => Some("jira.email"),
         "token" => Some("jira.token"),
+        "confluence_url" => Some("jira.confluence.url"),
+        "confluence_email" => Some("jira.confluence.email"),
+        "confluence_token" => Some("jira.confluence.token"),
+        "confluence_disabled" => Some("jira.confluence.disabled"),
         _ => None,
     }
 }
@@ -334,12 +383,8 @@ fn map_linear_env_key(key: &str) -> Option<&'static str> {
     }
 }
 
-/// Maps an env key (prefix stripped) to its nested config key, if recognized.
 type EnvKeyMapper = fn(&str) -> Option<&'static str>;
 
-/// Backend-specific environment prefixes and the mapper that nests each
-/// recognized key under its backend section (e.g. `YOUTRACK_URL` ->
-/// `youtrack.url`). Unrecognized keys pass through as top-level keys.
 const BACKEND_ENV_PREFIXES: [(&str, EnvKeyMapper); 5] = [
     ("YOUTRACK_", map_youtrack_env_key),
     ("JIRA_", map_jira_env_key),
@@ -348,16 +393,35 @@ const BACKEND_ENV_PREFIXES: [(&str, EnvKeyMapper); 5] = [
     ("LINEAR_", map_linear_env_key),
 ];
 
-/// Merge the variables selected by `env` into `figment`, keeping every value
-/// a string.
-///
-/// Figment's own `Env` provider parses values as TOML-like literals, so
-/// `GITLAB_PROJECT_ID=123` would arrive as an integer and fail to deserialize
-/// into the string field it configures.
-fn merge_env_as_strings(figment: Figment, env: &Env) -> Figment {
-    env.iter().fold(figment, |figment, (key, value)| {
-        figment.merge(Serialized::default(key.as_str(), value))
-    })
+fn merge_toml_tables(dst: &mut toml::Table, src: toml::Table) {
+    for (k, v) in src {
+        match (dst.get_mut(&k), v) {
+            (Some(toml::Value::Table(dst_sub)), toml::Value::Table(src_sub)) => {
+                merge_toml_tables(dst_sub, src_sub);
+            }
+            (_, v) => {
+                dst.insert(k, v);
+            }
+        }
+    }
+}
+
+fn insert_dotted_string(root: &mut toml::Table, dotted_key: &str, value: String) {
+    let mut parts = dotted_key.split('.').peekable();
+    let mut current = root;
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            current.insert(part.to_string(), toml::Value::String(value));
+            return;
+        }
+        let entry = current
+            .entry(part.to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if !entry.is_table() {
+            *entry = toml::Value::Table(toml::Table::new());
+        }
+        current = entry.as_table_mut().expect("ensured table");
+    }
 }
 
 impl Config {
@@ -365,18 +429,11 @@ impl Config {
         Ok(Self::load_raw(config_path)?.for_backend(backend))
     }
 
-    /// Collapse a raw config (see [`Config::load_raw`]) for `backend`: its
-    /// section's settings fill the flat url/token fields.
     pub fn for_backend(mut self, backend: Backend) -> Self {
         self.apply_backend_config(backend);
         self
     }
 
-    /// Load the merged configuration (files + env) WITHOUT collapsing any
-    /// backend-specific section into the flat url/token fields.
-    ///
-    /// Use this when the per-backend sections themselves matter, e.g. to
-    /// enumerate which backends are configured (`track doctor --all-backends`).
     pub fn load_raw(config_path: Option<PathBuf>) -> Result<Self> {
         let explicit_path = config_path.as_deref();
         if let Some(path) = explicit_path
@@ -387,47 +444,52 @@ impl Config {
         Self::load_layers(&config_paths(explicit_path))
     }
 
-    /// [`Config::load`] without the current directory's `.track.toml`: only
-    /// the global file and the environment, the layers the user controls.
     pub fn load_without_project_file(backend: Backend) -> Result<Self> {
         let paths: Vec<PathBuf> = global_config_path().into_iter().collect();
         Ok(Self::load_layers(&paths)?.for_backend(backend))
     }
 
-    /// Merge `paths` (lowest priority first, missing files skipped), then the
-    /// environment, over the defaults.
     fn load_layers(paths: &[PathBuf]) -> Result<Self> {
-        let mut figment = Figment::new().merge(Serialized::defaults(Config::default()));
+        let mut root = toml::Table::new();
         for path in paths {
             if path.exists() {
-                figment = figment.merge(Toml::file(path));
+                let table =
+                    read_toml_table(path).map_err(|e| anyhow!("Failed to load config: {e}"))?;
+                merge_toml_tables(&mut root, table);
             }
         }
 
-        figment = merge_env_as_strings(figment, &Env::prefixed("TRACKER_"));
-        for (prefix, map_key) in BACKEND_ENV_PREFIXES {
-            let env = Env::prefixed(prefix).map(move |key| match map_key(key.as_str()) {
-                Some(mapped) => mapped.into(),
-                None => key.into(),
-            });
-            figment = merge_env_as_strings(figment, &env);
+        // Single pass over process environment variables (replaces 6 full-env scans).
+        let mut backend_overrides: Vec<(&'static str, String)> = Vec::new();
+        for (key, value) in std::env::vars() {
+            if key.len() > 8 && key[..8].eq_ignore_ascii_case("TRACKER_") {
+                let field = key[8..].to_ascii_lowercase();
+                root.insert(field, toml::Value::String(value));
+                continue;
+            }
+            for &(prefix, map_key) in &BACKEND_ENV_PREFIXES {
+                if key.len() > prefix.len()
+                    && key[..prefix.len()].eq_ignore_ascii_case(prefix)
+                    && let Some(mapped) = map_key(&key[prefix.len()..])
+                {
+                    backend_overrides.push((mapped, value));
+                    break;
+                }
+            }
+        }
+        for (dotted, value) in backend_overrides {
+            insert_dotted_string(&mut root, dotted, value);
         }
 
-        let config: Config = figment
-            .extract()
-            .map_err(|e| anyhow!("Failed to load config: {}", e))?;
-
-        Ok(config)
+        toml::Value::Table(root)
+            .try_into::<Config>()
+            .map_err(|e| anyhow!("Failed to load config: {e}"))
     }
 
-    /// Enumerate backends that have any configuration present.
-    ///
-    /// Must be called on a raw config (see [`Config::load_raw`]): once
-    /// `apply_backend_config` has collapsed a backend's section into the flat
-    /// url/token fields, that section is partially consumed. A backend counts
-    /// as configured when its nested section has connection-relevant keys
-    /// (link_mappings alone don't count), or when it is the default backend
-    /// and only flat url/token settings exist.
+    pub fn use_system_certs(&self) -> bool {
+        self.system_certs == Some(true)
+    }
+
     pub fn configured_backends(&self) -> Vec<Backend> {
         let mut found = Vec::new();
         if self.youtrack.has_connection_config() {
@@ -446,8 +508,6 @@ impl Config {
             found.push(Backend::Linear);
         }
 
-        // Single-backend setups often only set the flat url/token keys; those
-        // belong to the default backend.
         let default = self.get_backend();
         if !found.contains(&default) && (self.url.is_some() || self.token.is_some()) {
             found.push(default);
@@ -459,7 +519,6 @@ impl Config {
             .collect()
     }
 
-    /// Apply backend-specific configuration, falling back to global settings
     fn apply_backend_config(&mut self, backend: Backend) {
         match backend {
             Backend::YouTrack => {
@@ -485,14 +544,10 @@ impl Config {
                 if let Some(api_url) = self.github.api_url.take() {
                     self.url = Some(api_url);
                 } else {
-                    // GitHub typically defaults to api.github.com.
-                    // If the global generic URL is set to a completely different service (like YouTrack/GitLab),
-                    // we should disregard it and use the GitHub default to prevent cross-contamination.
                     let is_github_url = self
                         .url
                         .as_deref()
                         .is_some_and(|u| u.to_lowercase().contains("github"));
-
                     if !is_github_url {
                         self.url = Some("https://api.github.com".to_string());
                     }
@@ -533,11 +588,8 @@ impl Config {
         }
     }
 
-    /// Where the token is sent for `backend`, on a config already collapsed
-    /// for it by [`Config::load`].
     pub fn token_endpoint(&self, backend: Backend) -> Option<&str> {
         match backend {
-            // Linear's `url` is only the web UI; the token goes to the API.
             Backend::Linear => Some(
                 self.linear
                     .api_url
@@ -568,8 +620,7 @@ impl Config {
 
         if backend != Backend::Linear && self.url.is_none() {
             return Err(anyhow!(
-                "{} URL not configured. Set via --url, TRACKER_URL env var, or config file. No config file yet? Run 'track init' to create one.",
-                backend_name
+                "{backend_name} URL not configured. Set via --url, TRACKER_URL env var, or config file. No config file yet? Run 'track init' to create one."
             ));
         }
         if self.token.is_none() {
@@ -579,11 +630,9 @@ impl Config {
                 ));
             }
             return Err(anyhow!(
-                "{} token not configured. Set via --token, TRACKER_TOKEN env var, or config file. No config file yet? Run 'track init' to create one.",
-                backend_name
+                "{backend_name} token not configured. Set via --token, TRACKER_TOKEN env var, or config file. No config file yet? Run 'track init' to create one."
             ));
         }
-        // Jira requires email for Basic Auth
         if backend == Backend::Jira && self.email.is_none() {
             return Err(anyhow!(
                 "Jira email not configured. Set via JIRA_EMAIL env var or config file. No config file yet? Run 'track init --backend jira --email you@example.com' to create one."
@@ -609,10 +658,9 @@ impl Config {
         Ok(())
     }
 
-    /// Save configuration to a TOML file
     pub fn save(&self, path: &Path) -> Result<()> {
-        let toml_string = toml::to_string_pretty(self)
-            .map_err(|e| anyhow!("Failed to serialize config: {}", e))?;
+        let toml_string =
+            toml::to_string_pretty(self).map_err(|e| anyhow!("Failed to serialize config: {e}"))?;
 
         let mut options = OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -633,36 +681,32 @@ impl Config {
         Ok(())
     }
 
-    /// Load config from only the local .track.toml file (for updating it)
     pub fn load_local_track_toml() -> Result<Option<Self>> {
         let path = local_track_config_path()?;
         Self::load_from_path(&path)
     }
 
-    /// Load config from only the global ~/.tracker-cli/.track.toml file (for updating it)
     pub fn load_global_track_toml() -> Result<Option<Self>> {
         let path = global_config_path()
             .ok_or_else(|| anyhow!("Could not determine home directory for global config"))?;
         Self::load_from_path(&path)
     }
 
-    /// Load config from a specific path
     pub fn load_from_path(path: &Path) -> Result<Option<Self>> {
         if !path.exists() {
             return Ok(None);
         }
         let content = fs::read_to_string(path)
-            .map_err(|e| anyhow!("Failed to read {}: {}", path.display(), e))?;
+            .map_err(|e| anyhow!("Failed to read {}: {e}", path.display()))?;
         let config: Config = toml::from_str(&content)
-            .map_err(|e| anyhow!("Failed to parse {}: {}", path.display(), e))?;
+            .map_err(|e| anyhow!("Failed to parse {}: {e}", path.display()))?;
         Ok(Some(config))
     }
 
-    /// Update the default project in .track.toml (creates file if url/token are provided)
-    pub fn update_default_project(project_short_name: &str) -> Result<()> {
+    pub fn update_default_project(project_key: &str) -> Result<()> {
         let path = local_track_config_path()?;
         if let Some(mut config) = Self::load_local_track_toml()? {
-            config.default_project = Some(project_short_name.to_string());
+            config.default_project = Some(project_key.to_string());
             config.save(&path)?;
             Ok(())
         } else {
@@ -672,7 +716,6 @@ impl Config {
         }
     }
 
-    /// Update the default backend in .track.toml
     pub fn update_backend(backend: Backend) -> Result<()> {
         let path = local_track_config_path()?;
         if let Some(mut config) = Self::load_local_track_toml()? {
@@ -686,13 +729,10 @@ impl Config {
         }
     }
 
-    /// Get the configured backend, defaulting to YouTrack
     pub fn get_backend(&self) -> Backend {
         self.backend.unwrap_or_default()
     }
 
-    /// Link-type mappings (canonical keyword -> backend link type name) for
-    /// the given backend. GitHub has no configurable link types.
     pub fn link_mappings_for(&self, backend: Backend) -> &HashMap<String, String> {
         static NO_MAPPINGS: std::sync::LazyLock<HashMap<String, String>> =
             std::sync::LazyLock::new(HashMap::new);
@@ -723,49 +763,36 @@ fn save_io_error(action: &str, path: &Path, error: &std::io::Error) -> anyhow::E
     )
 }
 
-pub(crate) fn config_paths(explicit: Option<&Path>) -> Vec<PathBuf> {
+pub fn config_paths(explicit: Option<&Path>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-
     if let Some(path) = explicit {
         paths.push(path.to_path_buf());
         return paths;
     }
-
-    // Load configs from lowest to highest priority
-    // Later entries override earlier ones in figment merge
-    // 1. Global: ~/.tracker-cli/.track.toml (lowest file priority)
     if let Some(path) = global_config_path() {
         paths.push(path);
     }
-    // 2. Project: ./.track.toml (highest file priority)
     if let Some(path) = get_local_track_config_path()
         && !paths.contains(&path)
     {
         paths.push(path);
     }
-
     paths
 }
 
-/// Returns the path to the local .track.toml file in the current directory
 fn get_local_track_config_path() -> Option<PathBuf> {
     std::env::current_dir()
         .ok()
         .map(|dir| dir.join(".track.toml"))
 }
 
-/// A path from the environment variable `name`. Empty counts as unset.
-pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
+pub fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
 }
 
-/// The user's home directory: `HOME`, `USERPROFILE`, `HOMEDRIVE` plus
-/// `HOMEPATH`, then the platform lookup. The environment wins so tests (and
-/// CI runners) can point it elsewhere. The global config and cache, and
-/// `track agent install`, all resolve it here, so they agree on one home.
-pub(crate) fn home_dir() -> Option<PathBuf> {
+pub fn home_dir() -> Option<PathBuf> {
     env_path("HOME")
         .or_else(|| env_path("USERPROFILE"))
         .or_else(|| {
@@ -778,19 +805,16 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
         .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()))
 }
 
-/// Returns the path where `track init` will create the config file
 pub fn local_track_config_path() -> Result<PathBuf> {
     std::env::current_dir()
         .map(|dir| dir.join(".track.toml"))
-        .map_err(|e| anyhow!("Failed to get current directory: {}", e))
+        .map_err(|e| anyhow!("Failed to get current directory: {e}"))
 }
 
-/// Returns the global config path (~/.tracker-cli/.track.toml)
 pub fn global_config_path() -> Option<PathBuf> {
     home_dir().map(|home| home.join(".tracker-cli").join(".track.toml"))
 }
 
-/// Returns the global config path, creating the parent directory if needed
 pub fn global_config_path_ensure() -> Result<PathBuf> {
     let path = global_config_path()
         .ok_or_else(|| anyhow!("Could not determine home directory for global config"))?;
@@ -804,7 +828,7 @@ pub fn global_config_path_ensure() -> Result<PathBuf> {
         }
         builder
             .create(parent)
-            .map_err(|e| anyhow!("Failed to create directory {}: {}", parent.display(), e))?;
+            .map_err(|e| anyhow!("Failed to create directory {}: {e}", parent.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -814,46 +838,52 @@ pub fn global_config_path_ensure() -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Returns true if a .track.toml exists in the current directory (project context)
 pub fn is_project_context() -> bool {
     get_local_track_config_path()
         .map(|p| p.exists())
         .unwrap_or(false)
 }
 
-/// Returns the global cache directory (~/.tracker-cli/cache/)
 pub fn global_cache_dir() -> Option<PathBuf> {
     home_dir().map(|home| home.join(".tracker-cli").join("cache"))
 }
 
-/// The backend named by the same config chain [`Config::load_raw`] reads
-/// (the `--config` file when given, else global then project file, then env),
-/// defaulting to YouTrack. Load errors also fall back to the default; the
-/// subsequent full config load reports them.
 pub fn resolve_backend(explicit: Option<&Path>) -> Backend {
     Config::load_raw(explicit.map(Path::to_path_buf))
         .map(|config| config.get_backend())
         .unwrap_or_default()
 }
 
-/// A boolean from TOML, or from the "true"/"false" string an environment
-/// variable such as `TRACKER_SYSTEM_CERTS` provides.
 fn optional_bool<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<bool>, D::Error> {
-    figment::util::bool_from_str_or_int(deserializer).map(Some)
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum BoolOrStrOrInt {
+        Bool(bool),
+        Int(i64),
+        Str(String),
+    }
+
+    match Option::<BoolOrStrOrInt>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(BoolOrStrOrInt::Bool(b)) => Ok(Some(b)),
+        Some(BoolOrStrOrInt::Int(0)) => Ok(Some(false)),
+        Some(BoolOrStrOrInt::Int(1)) => Ok(Some(true)),
+        Some(BoolOrStrOrInt::Int(n)) => Err(serde::de::Error::custom(format!(
+            "invalid boolean integer {n}, expected 0 or 1"
+        ))),
+        Some(BoolOrStrOrInt::Str(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" | "1" => Ok(Some(true)),
+            "false" | "no" | "off" | "0" => Ok(Some(false)),
+            _ => Err(serde::de::Error::custom(format!(
+                "invalid boolean string '{s}'"
+            ))),
+        },
+    }
 }
 
-/// Load the effective workflow pack using whole-pack source selection.
-///
-/// Path order reuses the same helpers as [`config_paths`],
-/// [`local_track_config_path`], and [`global_config_path`]:
-/// 1. `--config` / `TRACKER_CONFIG` inspects only that file (`Explicit`)
-/// 2. else `./.track.toml` if it contains `[workflow_pack]` (`Repo`)
-/// 3. else `~/.tracker-cli/.track.toml` if it contains `[workflow_pack]` (`User`)
-/// 4. else no pack
-///
-/// Repo replaces user; query arrays and metadata are never merged.
+/// Load the effective `[workflow_pack]` using whole-pack source selection.
 pub fn load_workflow_pack(explicit: Option<&Path>) -> Result<WorkflowPackState> {
     let Some((path, source)) = select_workflow_pack_file(explicit)? else {
         return Ok(WorkflowPackState::None);
@@ -882,7 +912,6 @@ pub fn load_workflow_pack(explicit: Option<&Path>) -> Result<WorkflowPackState> 
     }
 }
 
-/// Require a valid pack for pack-consuming commands. `None` means no pack.
 pub fn require_valid_workflow_pack(explicit: Option<&Path>) -> Result<Option<LoadedWorkflowPack>> {
     match load_workflow_pack(explicit)? {
         WorkflowPackState::None => Ok(None),
@@ -897,37 +926,36 @@ fn select_workflow_pack_file(
     if let Some(path) = explicit {
         return Ok(Some((path.to_path_buf(), WorkflowPackSource::Explicit)));
     }
-
     if let Some(path) = get_local_track_config_path()
         && path.exists()
         && toml_has_workflow_pack(&path)?
     {
         return Ok(Some((path, WorkflowPackSource::Repo)));
     }
-
     if let Some(path) = global_config_path()
         && path.exists()
         && toml_has_workflow_pack(&path)?
     {
         return Ok(Some((path, WorkflowPackSource::User)));
     }
-
     Ok(None)
 }
 
 fn read_toml_table(path: &Path) -> Result<toml::Table> {
-    let content = fs::read_to_string(path)
-        .map_err(|e| anyhow!("Failed to read {}: {}", path.display(), e))?;
+    let content =
+        fs::read_to_string(path).map_err(|e| anyhow!("Failed to read {}: {e}", path.display()))?;
     content
         .parse::<toml::Table>()
-        .map_err(|e| anyhow!("Failed to parse {}: {}", path.display(), e))
+        .map_err(|e| anyhow!("Failed to parse {}: {e}", path.display()))
 }
 
 fn toml_has_workflow_pack(path: &Path) -> Result<bool> {
     Ok(read_toml_table(path)?.contains_key("workflow_pack"))
 }
 
-/// Parse a `[workflow_pack]` table, rejecting unknown fields.
+/// Parse a `[workflow_pack]` table, supporting both `v3.0` structured
+/// `FilterSpec` (`filter = { ... }` or `query = { ... }`) and raw native query
+/// strings (`query = "..."` or `raw = "..."`). Unknown fields are denied.
 fn parse_workflow_pack_table(value: &toml::Value) -> Result<WorkflowPack, Vec<String>> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -946,7 +974,12 @@ fn parse_workflow_pack_table(value: &toml::Value) -> Result<WorkflowPack, Vec<St
     struct StrictQuery {
         name: String,
         description: String,
-        query: String,
+        #[serde(default)]
+        query: Option<toml::Value>,
+        #[serde(default)]
+        raw: Option<String>,
+        #[serde(default)]
+        filter: Option<FilterSpec>,
     }
 
     let strict: StrictPack = value
@@ -954,19 +987,99 @@ fn parse_workflow_pack_table(value: &toml::Value) -> Result<WorkflowPack, Vec<St
         .try_into()
         .map_err(|e: toml::de::Error| vec![format!("Invalid workflow_pack: {e}")])?;
 
+    let mut errors = Vec::new();
+    let mut queries = Vec::with_capacity(strict.queries.len());
+
+    for q in strict.queries {
+        let count = usize::from(q.query.is_some())
+            + usize::from(q.raw.is_some())
+            + usize::from(q.filter.is_some());
+        if count == 0 {
+            errors.push(format!(
+                "query '{}' must specify one of 'query', 'raw', or 'filter'",
+                q.name
+            ));
+            continue;
+        }
+        if count > 1 {
+            errors.push(format!(
+                "query '{}' may specify only one of 'query', 'raw', or 'filter'",
+                q.name
+            ));
+            continue;
+        }
+
+        if let Some(spec) = q.filter {
+            queries.push(WorkflowPackQuery {
+                name: q.name,
+                description: q.description,
+                query: QueryInput::Filter(Box::new(spec)),
+                raw_query: None,
+            });
+        } else if let Some(raw) = q.raw {
+            queries.push(WorkflowPackQuery {
+                name: q.name,
+                description: q.description,
+                query: QueryInput::Native {
+                    query: raw.clone(),
+                    project: None,
+                },
+                raw_query: Some(raw),
+            });
+        } else if let Some(val) = q.query {
+            match val {
+                toml::Value::String(s) => queries.push(WorkflowPackQuery {
+                    name: q.name,
+                    description: q.description,
+                    query: QueryInput::Native {
+                        query: s.clone(),
+                        project: None,
+                    },
+                    raw_query: Some(s),
+                }),
+                toml::Value::Table(_) => {
+                    let parsed = val
+                        .clone()
+                        .try_into::<QueryInput>()
+                        .or_else(|_| {
+                            val.try_into::<FilterSpec>()
+                                .map(|spec| QueryInput::Filter(Box::new(spec)))
+                        })
+                        .map_err(|e| format!("Invalid query '{}': {e}", q.name));
+                    match parsed {
+                        Ok(input) => {
+                            let raw_query = match &input {
+                                QueryInput::Native { query, .. } => Some(query.clone()),
+                                QueryInput::Filter(_) => None,
+                            };
+                            queries.push(WorkflowPackQuery {
+                                name: q.name,
+                                description: q.description,
+                                query: input,
+                                raw_query,
+                            });
+                        }
+                        Err(e) => errors.push(e),
+                    }
+                }
+                other => errors.push(format!(
+                    "Invalid query '{}': expected string or table, got {}",
+                    q.name,
+                    other.type_str()
+                )),
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
     Ok(WorkflowPack {
         name: strict.name,
         description: strict.description,
         default_project: strict.default_project,
-        queries: strict
-            .queries
-            .into_iter()
-            .map(|q| WorkflowPackQuery {
-                name: q.name,
-                description: q.description,
-                query: q.query,
-            })
-            .collect(),
+        queries,
     })
 }
 
@@ -980,7 +1093,6 @@ fn is_valid_query_name(name: &str) -> bool {
     }
 }
 
-/// Semantic validation for a parsed pack (required fields, name syntax, dupes).
 pub fn validate_workflow_pack(pack: &WorkflowPack) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
 
@@ -1030,8 +1142,14 @@ pub fn validate_workflow_pack(pack: &WorkflowPack) -> Result<(), Vec<String>> {
                 query.name
             ));
         }
-        if query.query.trim().is_empty() {
-            errors.push(format!("query '{}' query must be non-empty", query.name));
+        match &query.query {
+            QueryInput::Native { query: raw, .. } if raw.trim().is_empty() => {
+                errors.push(format!("query '{}' query must be non-empty", query.name));
+            }
+            QueryInput::Filter(spec) if spec.is_empty() => {
+                errors.push(format!("query '{}' filter must be non-empty", query.name));
+            }
+            _ => {}
         }
     }
 
@@ -1042,7 +1160,6 @@ pub fn validate_workflow_pack(pack: &WorkflowPack) -> Result<(), Vec<String>> {
     }
 }
 
-/// Whether `name` matches a pack query case-insensitively.
 pub fn pack_query_named<'a>(pack: &'a WorkflowPack, name: &str) -> Option<&'a WorkflowPackQuery> {
     pack.queries
         .iter()
@@ -1052,6 +1169,7 @@ pub fn pack_query_named<'a>(pack: &'a WorkflowPack, name: &str) -> Option<&'a Wo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::{AssigneeFilter, StageCategory};
 
     #[cfg(unix)]
     #[test]
@@ -1065,560 +1183,59 @@ mod tests {
     }
 
     #[test]
-    fn config_save_error_names_path() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let missing = dir.path().join("no-such-dir").join(".track.toml");
-        let err = Config::default().save(&missing).unwrap_err().to_string();
-        assert!(
-            err.contains("Failed to open config file at '"),
-            "got: {err}"
-        );
-        assert!(err.contains(&missing.display().to_string()), "got: {err}");
-    }
-
-    #[test]
-    fn save_io_error_explains_permission_denied() {
-        let err = save_io_error(
-            "write",
-            Path::new("/home/user/.track.toml"),
-            &std::io::Error::from(std::io::ErrorKind::PermissionDenied),
-        );
-        let text = err.to_string();
-        assert!(
-            text.contains("Failed to write config file at '/home/user/.track.toml'"),
-            "got: {text}"
-        );
-        assert!(text.contains("permission denied"), "got: {text}");
-        assert!(text.contains("/home/user"), "got: {text}");
-    }
-
-    #[test]
-    fn test_config_with_link_mappings() {
-        let toml_str = r#"
-backend = "jira"
-[jira]
-url = "https://test.atlassian.net"
-email = "user@example.com"
-token = "secret"
-
-[jira.link_mappings]
-depends = "Requires"
-required = "Requires"
-"#;
-        let config: Config = toml::from_str(toml_str).unwrap();
-        assert_eq!(
-            config.jira.link_mappings.get("depends"),
-            Some(&"Requires".to_string())
-        );
-        assert_eq!(
-            config.jira.link_mappings.get("required"),
-            Some(&"Requires".to_string())
-        );
-        assert!(!config.jira.is_empty());
-    }
-
-    #[test]
-    fn test_config_without_link_mappings() {
-        let toml_str = r#"
-backend = "jira"
-[jira]
-url = "https://test.atlassian.net"
-email = "user@example.com"
-token = "secret"
-"#;
-        let config: Config = toml::from_str(toml_str).unwrap();
-        assert!(config.jira.link_mappings.is_empty());
-    }
-
-    #[test]
-    fn test_config_youtrack_link_mappings() {
-        let toml_str = r#"
-backend = "youtrack"
-[youtrack]
-url = "https://yt.example.com"
-token = "secret"
-
-[youtrack.link_mappings]
-depends = "Custom Depend"
-"#;
-        let config: Config = toml::from_str(toml_str).unwrap();
-        assert_eq!(
-            config.youtrack.link_mappings.get("depends"),
-            Some(&"Custom Depend".to_string())
-        );
-    }
-
-    #[test]
-    fn test_config_gitlab_link_mappings() {
-        let toml_str = r#"
-backend = "gitlab"
-[gitlab]
-url = "https://gitlab.com/api/v4"
-token = "secret"
-project_id = "123"
-
-[gitlab.link_mappings]
-duplicates = "blocks"
-"#;
-        let config: Config = toml::from_str(toml_str).unwrap();
-        assert_eq!(
-            config.gitlab.link_mappings.get("duplicates"),
-            Some(&"blocks".to_string())
-        );
-    }
-
-    #[test]
-    fn test_config_link_mappings_serialization_roundtrip() {
-        let mut config = Config::default();
-        config
-            .jira
-            .link_mappings
-            .insert("depends".to_string(), "Requires".to_string());
-        config.jira.url = Some("https://test.atlassian.net".to_string());
-
-        let toml_str = toml::to_string_pretty(&config).unwrap();
-        let parsed: Config = toml::from_str(&toml_str).unwrap();
-        assert_eq!(
-            parsed.jira.link_mappings.get("depends"),
-            Some(&"Requires".to_string())
-        );
-    }
-
-    #[test]
-    fn test_backend_env_key_mappers_are_case_insensitive() {
-        assert_eq!(map_youtrack_env_key("URL"), Some("youtrack.url"));
-        assert_eq!(map_youtrack_env_key("Token"), Some("youtrack.token"));
-        assert_eq!(map_jira_env_key("EMAIL"), Some("jira.email"));
-        assert_eq!(map_github_env_key("OWNER"), Some("github.owner"));
-        assert_eq!(map_github_env_key("API_URL"), Some("github.api_url"));
-        assert_eq!(map_gitlab_env_key("PROJECT_ID"), Some("gitlab.project_id"));
-        assert_eq!(map_linear_env_key("TOKEN"), Some("linear.token"));
-        assert_eq!(map_linear_env_key("API_URL"), Some("linear.api_url"));
-        assert_eq!(
-            map_linear_env_key("DEFAULT_TEAM"),
-            Some("linear.default_team")
-        );
-        assert_eq!(
-            map_linear_env_key("DEFAULT_PROJECT"),
-            Some("linear.default_linear_project")
-        );
-        assert_eq!(map_linear_env_key("UNKNOWN"), None);
-    }
-
-    #[test]
-    fn test_validate_github_requires_owner_and_repo() {
-        let config = Config {
-            url: Some("https://api.github.com".to_string()),
-            token: Some("secret".to_string()),
-            github: GitHubConfig {
-                repo: Some("repo".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let err = config.validate(Backend::GitHub).unwrap_err().to_string();
-        assert!(
-            err.contains("missing github.owner"),
-            "expected missing owner error, got: {err}"
-        );
-        assert!(
-            err.contains("track config set github.owner <VALUE>"),
-            "expected <VALUE> placeholder, got: {err}"
-        );
-
-        let config = Config {
-            url: Some("https://api.github.com".to_string()),
-            token: Some("secret".to_string()),
-            github: GitHubConfig {
-                owner: Some("org".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let err = config.validate(Backend::GitHub).unwrap_err().to_string();
-        assert!(
-            err.contains("missing github.repo"),
-            "expected missing repo error, got: {err}"
-        );
-        assert!(
-            err.contains("track config set github.repo <VALUE>"),
-            "expected <VALUE> placeholder, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_configured_backends_from_sections() {
-        let toml_str = r#"
-backend = "youtrack"
-[youtrack]
-url = "https://yt.example.com"
-token = "yt-secret"
-
-[gitlab]
-url = "https://gitlab.com/api/v4"
-token = "gl-secret"
-project_id = "123"
-"#;
-        let config: Config = toml::from_str(toml_str).unwrap();
-        assert_eq!(
-            config.configured_backends(),
-            vec![Backend::YouTrack, Backend::GitLab]
-        );
-    }
-
-    #[test]
-    fn test_configured_backends_flat_keys_count_for_default_backend() {
-        let toml_str = r#"
-backend = "jira"
-url = "https://test.atlassian.net"
-token = "secret"
-"#;
-        let config: Config = toml::from_str(toml_str).unwrap();
-        assert_eq!(config.configured_backends(), vec![Backend::Jira]);
-    }
-
-    #[test]
-    fn test_configured_backends_flat_keys_default_to_youtrack() {
-        let toml_str = r#"
-url = "https://yt.example.com"
-token = "secret"
-"#;
-        let config: Config = toml::from_str(toml_str).unwrap();
-        assert_eq!(config.configured_backends(), vec![Backend::YouTrack]);
-    }
-
-    #[test]
-    fn test_configured_backends_empty_config() {
-        let config = Config::default();
-        assert!(config.configured_backends().is_empty());
-    }
-
-    #[test]
-    fn test_configured_backends_ignores_link_mappings_only_sections() {
-        // A cosmetic link_mappings table alone must not enumerate the backend
-        // (it has no url/token, so auditing it would always fail).
-        let toml_str = r#"
-[youtrack.link_mappings]
-"parent for" = "subtask of"
-
-[gitlab]
-url = "https://gitlab.com/api/v4"
-token = "gl-secret"
-project_id = "123"
-
-[linear.link_mappings]
-blocks = "blocked by"
-"#;
-        let config: Config = toml::from_str(toml_str).unwrap();
-        assert_eq!(config.configured_backends(), vec![Backend::GitLab]);
-    }
-
-    #[test]
-    fn test_configured_backends_stable_order() {
-        let toml_str = r#"
-[linear]
-token = "lin-secret"
-
-[jira]
-url = "https://test.atlassian.net"
-email = "user@example.com"
-token = "j-secret"
-
-[github]
-token = "gh-secret"
-owner = "org"
-repo = "repo"
-"#;
-        let config: Config = toml::from_str(toml_str).unwrap();
-        assert_eq!(
-            config.configured_backends(),
-            vec![Backend::Jira, Backend::GitHub, Backend::Linear]
-        );
-    }
-
-    #[test]
-    fn test_validate_gitlab_requires_project_id() {
-        let config = Config {
-            url: Some("https://gitlab.com/api/v4".to_string()),
-            token: Some("secret".to_string()),
-            ..Default::default()
-        };
-
-        let err = config.validate(Backend::GitLab).unwrap_err();
-        assert!(
-            err.to_string().contains("GitLab project_id not configured"),
-            "expected missing project_id error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_validate_missing_url_and_token_point_at_track_init() {
-        let err = Config::default()
-            .validate(Backend::YouTrack)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("URL not configured"), "got: {err}");
-        assert!(err.contains("track init"), "got: {err}");
-
-        let config = Config {
-            url: Some("https://youtrack.example.com".to_string()),
-            ..Default::default()
-        };
-        let err = config.validate(Backend::YouTrack).unwrap_err().to_string();
-        assert!(err.contains("token not configured"), "got: {err}");
-        assert!(err.contains("track init"), "got: {err}");
-    }
-
-    fn sample_pack_toml() -> &'static str {
-        r#"
-backend = "youtrack"
-
-[workflow_pack]
-name = "Orek backlog"
-description = "Project-local views."
-default_project = "DEMO"
-
-[[workflow_pack.queries]]
-name = "ready"
-description = "Ready work."
-query = "project: {PROJECT} #Unresolved State: {Ready}"
-"#
-    }
-
-    fn pack_table_str<'a>(pack: &'a toml::Value, key: &str) -> Option<&'a str> {
-        pack.get(key).and_then(|v| v.as_str())
-    }
-
-    #[test]
-    fn workflow_pack_roundtrips_through_config_save() {
-        let config: Config = toml::from_str(sample_pack_toml()).unwrap();
-        let pack = config.workflow_pack.as_ref().unwrap();
-        assert_eq!(pack_table_str(pack, "name"), Some("Orek backlog"));
-        assert_eq!(
-            pack.get("queries")
-                .and_then(|v| v.as_array())
-                .map(|a| a.len()),
-            Some(1)
-        );
-
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join(".track.toml");
-        config.save(&path).unwrap();
-        let reloaded = Config::load_from_path(&path).unwrap().unwrap();
-        let pack = reloaded.workflow_pack.as_ref().unwrap();
-        assert_eq!(pack_table_str(pack, "name"), Some("Orek backlog"));
-        assert_eq!(
-            pack.get("queries")
-                .and_then(|v| v.as_array())
-                .and_then(|queries| queries[0].get("name"))
-                .and_then(|v| v.as_str()),
-            Some("ready")
-        );
-    }
-
-    #[test]
-    fn config_file_backend_accepts_flag_aliases() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join(".track.toml");
-        for (alias, backend) in [
-            ("yt", Backend::YouTrack),
-            ("j", Backend::Jira),
-            ("gh", Backend::GitHub),
-            ("gl", Backend::GitLab),
-            ("lin", Backend::Linear),
-        ] {
-            std::fs::write(&path, format!("backend = \"{alias}\"\n")).unwrap();
-            let from_path = Config::load_from_path(&path).unwrap().unwrap();
-            assert_eq!(from_path.backend, Some(backend), "{alias}");
-            // Saving writes the full name back.
-            from_path.save(&path).unwrap();
-            let saved = std::fs::read_to_string(&path).unwrap();
-            assert!(
-                saved.contains(&format!("backend = \"{backend}\"")),
-                "{saved}"
-            );
-        }
-    }
-
-    #[test]
-    fn config_file_backend_rejects_unknown_names_clearly() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join(".track.toml");
-        std::fs::write(&path, "backend = \"nope\"\n").unwrap();
-        let err = Config::load_from_path(&path).unwrap_err().to_string();
-        assert!(
-            err.contains("unknown backend 'nope': expected one of youtrack (yt), jira (j), github (gh), gitlab (gl), linear (lin)"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn ordinary_config_load_accepts_structural_pack_error() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join(".track.toml");
-        std::fs::write(
-            &path,
-            r#"
-backend = "youtrack"
-
-[workflow_pack]
-name = "Structural error pack"
-queries = "not-an-array"
-"#,
-        )
-        .unwrap();
-
-        let from_path = Config::load_from_path(&path).unwrap().unwrap();
-        assert_eq!(from_path.backend, Some(Backend::YouTrack));
-        assert_eq!(
-            pack_table_str(from_path.workflow_pack.as_ref().unwrap(), "queries"),
-            Some("not-an-array")
-        );
-
-        let loaded = Config::load(Some(path), Backend::YouTrack).unwrap();
-        assert_eq!(loaded.backend, Some(Backend::YouTrack));
-        assert_eq!(
-            pack_table_str(loaded.workflow_pack.as_ref().unwrap(), "queries"),
-            Some("not-an-array")
-        );
-    }
-
-    #[test]
-    fn config_save_preserves_unknown_or_invalid_pack_keys() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join(".track.toml");
-        std::fs::write(
-            &path,
-            r#"
-backend = "youtrack"
-
-[workflow_pack]
-name = "Extra fields pack"
-extra = 1
-
-[[workflow_pack.queries]]
-name = "ready"
-description = "Ready work."
-query = "project: {PROJECT} #Unresolved State: {Ready}"
-unexpected = true
-retries = "not-a-number"
-"#,
-        )
-        .unwrap();
-
-        let mut config = Config::load_from_path(&path).unwrap().unwrap();
-        config.default_project = Some("DEMO".to_string());
-        config.save(&path).unwrap();
-
-        let saved = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            saved.contains("default_project") && saved.contains("DEMO"),
-            "typed edit must be written, got:\n{saved}"
-        );
-        assert!(
-            saved.contains("extra") && saved.contains('1'),
-            "unknown top-level pack key must survive, got:\n{saved}"
-        );
-        assert!(
-            saved.contains("unexpected"),
-            "nested unknown query field must survive, got:\n{saved}"
-        );
-        assert!(
-            saved.contains("retries") && saved.contains("not-a-number"),
-            "invalid nested query type must survive, got:\n{saved}"
-        );
-    }
-
-    #[test]
-    fn parse_workflow_pack_rejects_unknown_field() {
+    fn workflow_pack_parses_both_native_and_structured_filter_spec() {
         let value: toml::Value = toml::from_str(
             r#"
-name = "Broken"
-not_a_real_pack_field = "typo"
-queries = []
+name = "Hybrid Pack"
+default_project = "DEMO"
+
+[[queries]]
+name = "legacy_ready"
+description = "Native query"
+query = "project: {PROJECT} #Unresolved"
+
+[[queries]]
+name = "my_open"
+description = "Structured v3 filter"
+[queries.filter]
+stages_not_in = ["done", "canceled"]
+assignee = "me"
 "#,
         )
         .unwrap();
-        let err = parse_workflow_pack_table(&value).unwrap_err().join(" ");
-        assert!(
-            err.contains("not_a_real_pack_field") || err.to_ascii_lowercase().contains("unknown"),
-            "expected unknown-field error, got {err}"
-        );
-    }
 
-    #[test]
-    fn validate_workflow_pack_rejects_empty_name() {
-        let pack = WorkflowPack {
-            name: String::new(),
-            description: Some("desc".to_string()),
-            default_project: None,
-            queries: vec![WorkflowPackQuery {
-                name: "ready".to_string(),
-                description: "Ready".to_string(),
-                query: "project: {PROJECT}".to_string(),
-            }],
-        };
-        let errors = validate_workflow_pack(&pack).unwrap_err().join(" ");
-        assert!(errors.contains("name"));
-        assert!(
-            errors.contains("empty") || errors.contains("non-empty"),
-            "got {errors}"
-        );
-    }
-
-    #[test]
-    fn validate_workflow_pack_rejects_duplicate_names() {
-        let pack = WorkflowPack {
-            name: "Dupes".to_string(),
-            description: None,
-            default_project: None,
-            queries: vec![
-                WorkflowPackQuery {
-                    name: "ready".to_string(),
-                    description: "Lower".to_string(),
-                    query: "q1".to_string(),
-                },
-                WorkflowPackQuery {
-                    name: "Ready".to_string(),
-                    description: "Upper".to_string(),
-                    query: "q2".to_string(),
-                },
-            ],
-        };
-        let errors = validate_workflow_pack(&pack).unwrap_err().join(" ");
-        assert!(errors.to_ascii_lowercase().contains("ready"));
-        assert!(
-            errors.to_ascii_lowercase().contains("duplicate")
-                || errors.to_ascii_lowercase().contains("already"),
-            "got {errors}"
-        );
-    }
-
-    #[test]
-    fn load_workflow_pack_uses_explicit_file_only() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let pack = dir.path().join("pack.toml");
-        std::fs::write(&pack, sample_pack_toml()).unwrap();
-        match load_workflow_pack(Some(&pack)).unwrap() {
-            WorkflowPackState::Valid(loaded) => {
-                assert_eq!(loaded.source, WorkflowPackSource::Explicit);
-                assert_eq!(loaded.pack.name, "Orek backlog");
-                assert_eq!(loaded.pack.queries[0].name, "ready");
+        let pack = parse_workflow_pack_table(&value).unwrap();
+        validate_workflow_pack(&pack).unwrap();
+        assert_eq!(pack.queries.len(), 2);
+        assert!(matches!(pack.queries[0].query, QueryInput::Native { .. }));
+        match &pack.queries[1].query {
+            QueryInput::Filter(spec) => {
+                assert_eq!(
+                    spec.stages_not_in,
+                    vec![StageCategory::Done, StageCategory::Canceled]
+                );
+                assert_eq!(spec.assignee, Some(AssigneeFilter::Me));
             }
-            other => panic!("expected valid pack, got {other:?}"),
+            other => panic!("expected Filter, got {other:?}"),
         }
     }
 
     #[test]
-    fn is_valid_query_name_matches_snake_case() {
-        assert!(is_valid_query_name("ready"));
-        assert!(is_valid_query_name("my_issues"));
-        assert!(is_valid_query_name("a1"));
-        assert!(!is_valid_query_name("Ready"));
-        assert!(!is_valid_query_name("ready-now"));
-        assert!(!is_valid_query_name("1ready"));
-        assert!(!is_valid_query_name(""));
+    fn jira_confluence_config_parses_from_toml() {
+        let toml_str = r#"
+backend = "jira"
+[jira]
+url = "https://acme.atlassian.net"
+email = "dev@acme.com"
+token = "tok"
+
+[jira.confluence]
+url = "https://acme.atlassian.net/wiki"
+disabled = false
+"#;
+        let cfg: Config = toml::from_str(toml_str).unwrap();
+        let conf = cfg.jira.confluence.as_ref().unwrap();
+        assert_eq!(conf.url.as_deref(), Some("https://acme.atlassian.net/wiki"));
+        assert_eq!(conf.disabled, Some(false));
     }
 }

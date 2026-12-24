@@ -8,6 +8,7 @@
 
 use crate::permissions::format_allowed_bash_pattern;
 use crate::runner::{CommandExecution, RunSetup, SessionResult};
+use crate::scenario::Scenario;
 use crate::subprocess::{StderrCapture, ensure_success, route_track_to_mock};
 use crate::tools::{find_track_binary, is_track_command, parse_track_args};
 use anyhow::{Context, Result};
@@ -16,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use tracker_mock::Scenario;
 
 /// Configuration for Claude Code invocation
 pub struct ClaudeCodeConfig {

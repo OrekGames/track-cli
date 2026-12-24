@@ -1,0 +1,187 @@
+//! Work item relationship graph types and canonical link type mapping.
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::HashMap;
+use std::fmt;
+use std::str::FromStr;
+
+/// Canonical relationship kind between two work items.
+///
+/// Serializes as a snake_case string (`"blocks"`, `"blocked_by"`, `"parent_of"`,
+/// `"child_of"`, `"relates_to"`, `"duplicates"`, `"duplicated_by"`, or any
+/// backend-specific custom string). Defaults to [`RelationKind::RelatesTo`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RelationKind {
+    Blocks,
+    BlockedBy,
+    ParentOf,
+    ChildOf,
+    #[default]
+    RelatesTo,
+    Duplicates,
+    DuplicatedBy,
+    Custom(String),
+}
+
+impl RelationKind {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Blocks => "blocks",
+            Self::BlockedBy => "blocked_by",
+            Self::ParentOf => "parent_of",
+            Self::ChildOf => "child_of",
+            Self::RelatesTo => "relates_to",
+            Self::Duplicates => "duplicates",
+            Self::DuplicatedBy => "duplicated_by",
+            Self::Custom(s) => s.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for RelationKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RelationKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err("relation kind cannot be empty".to_string());
+        }
+        Ok(match trimmed {
+            "blocks" => Self::Blocks,
+            "blocked_by" => Self::BlockedBy,
+            "parent_of" => Self::ParentOf,
+            "child_of" => Self::ChildOf,
+            "relates_to" => Self::RelatesTo,
+            "duplicates" => Self::Duplicates,
+            "duplicated_by" => Self::DuplicatedBy,
+            other => Self::Custom(other.to_string()),
+        })
+    }
+}
+
+impl Serialize for RelationKind {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for RelationKind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse::<Self>().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Directed or undirected relationship edge attached to a work item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Relation {
+    pub id: String,
+    pub kind: RelationKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    pub target_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_type: Option<String>,
+}
+
+/// Backend link type definition returned by [`crate::ports::GraphPort::list_link_types`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkTypeDef {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outward: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inward: Option<String>,
+    pub directed: bool,
+}
+
+/// Maps canonical link type names to one backend's native names.
+///
+/// A name resolves to the user's override from `[<backend>.link_mappings]`,
+/// else the backend's default, else itself, so admin-defined types pass
+/// through verbatim. Lookups are exact and case-sensitive.
+#[derive(Debug, Clone)]
+pub struct LinkTypeMap {
+    defaults: &'static [(&'static str, &'static str)],
+    overrides: HashMap<String, String>,
+}
+
+impl LinkTypeMap {
+    pub fn new(
+        defaults: &'static [(&'static str, &'static str)],
+        overrides: HashMap<String, String>,
+    ) -> Self {
+        Self {
+            defaults,
+            overrides,
+        }
+    }
+
+    /// Resolve `canonical` to its native backend link type name.
+    pub fn resolve(&self, canonical: &str) -> String {
+        if let Some(native) = self.overrides.get(canonical) {
+            return native.clone();
+        }
+        self.defaults
+            .iter()
+            .find(|(name, _)| *name == canonical)
+            .map_or(canonical, |&(_, native)| native)
+            .to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relation_kind_round_trip_and_custom() {
+        let cases = [
+            (RelationKind::Blocks, "\"blocks\""),
+            (RelationKind::BlockedBy, "\"blocked_by\""),
+            (RelationKind::ParentOf, "\"parent_of\""),
+            (RelationKind::ChildOf, "\"child_of\""),
+            (RelationKind::RelatesTo, "\"relates_to\""),
+            (RelationKind::Duplicates, "\"duplicates\""),
+            (RelationKind::DuplicatedBy, "\"duplicated_by\""),
+            (RelationKind::Custom("clones".into()), "\"clones\""),
+        ];
+        for (kind, expected_json) in cases {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), expected_json);
+            assert_eq!(
+                serde_json::from_str::<RelationKind>(expected_json).unwrap(),
+                kind
+            );
+        }
+        assert!(serde_json::from_str::<RelationKind>("\"\"").is_err());
+        assert_eq!(RelationKind::default(), RelationKind::RelatesTo);
+    }
+
+    #[test]
+    fn link_type_map_override_default_passthrough() {
+        let overrides = HashMap::from([
+            ("blocks".to_string(), "Custom Block".to_string()),
+            ("clones".to_string(), "Cloners".to_string()),
+        ]);
+        let map = LinkTypeMap::new(
+            &[("relates_to", "Relates"), ("blocks", "Depend")],
+            overrides,
+        );
+        assert_eq!(map.resolve("blocks"), "Custom Block");
+        assert_eq!(map.resolve("clones"), "Cloners");
+        assert_eq!(map.resolve("relates_to"), "Relates");
+        assert_eq!(map.resolve("nonexistent"), "nonexistent");
+        assert_eq!(map.resolve("BLOCKS"), "BLOCKS");
+    }
+}

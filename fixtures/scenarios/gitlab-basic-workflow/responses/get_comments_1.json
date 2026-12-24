@@ -1,11 +1,11 @@
 [
   {
     "id": "200",
-    "text": "Investigating the issue now",
+    "body": "Investigating the issue now",
     "author": {
-      "login": "testuser",
+      "handle": "testuser",
       "name": "Test User"
     },
-    "created": "2024-01-16T10:00:00Z"
+    "created_at": "2024-01-16T10:00:00Z"
   }
 ]

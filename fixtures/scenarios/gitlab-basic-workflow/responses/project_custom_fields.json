@@ -1,1 +1,20 @@
-[]
+{
+  "project_key": "myproject",
+  "is_project_independent": false,
+  "exhaustive_fields": true,
+  "status_field_name": "Status",
+  "states": [
+    {
+      "name": "Open",
+      "stage": "todo",
+      "ordinal": 0,
+      "is_default_for_stage": true
+    },
+    {
+      "name": "Closed",
+      "stage": "done",
+      "ordinal": 1,
+      "is_default_for_stage": true
+    }
+  ]
+}

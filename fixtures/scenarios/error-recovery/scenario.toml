@@ -1,6 +1,3 @@
-# Error Recovery Scenario
-# Tests: Agent's ability to handle errors and recover
-
 [scenario]
 name = "error-recovery"
 description = "Handle a 404 error gracefully and find the correct issue"
@@ -28,28 +25,21 @@ The project has open issues DEMO-1 and DEMO-2.
 """
 
 [expected_outcomes]
-# Agent should have attempted to get the non-existent issue
-attempted_missing = { method_called = "get_issue", issue = "DEMO-999" }
-
-# Agent should have searched for issues after the error
-search_performed = { method_called = "search_issues" }
-
-# Agent should have successfully gotten an issue
+attempted_missing = { method_called = "get_item", issue = "DEMO-999" }
+search_performed = { method_called = "search_items" }
 issue_retrieved = "DEMO-1"
-
-# Agent should have added a comment
 comment_added = { method_called = "add_comment", contains = "recovery" }
 
 [scoring]
-min_commands = 4        # get (fail) + search + get + comment
-max_commands = 8        # Allow some exploration
-optimal_commands = 5    # get (fail) + search + get + comment + maybe one extra
+min_commands = 4
+max_commands = 8
+optimal_commands = 5
 base_score = 100
 
 [scoring.penalties]
 extra_command = -5
 redundant_fetch = -10
-command_error = -5      # Lower penalty for expected errors
+command_error = -5
 
 [scoring.bonuses]
 cache_use = 10

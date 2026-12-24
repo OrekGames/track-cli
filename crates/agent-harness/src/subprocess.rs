@@ -14,7 +14,7 @@ const STDERR_TAIL_BYTES: usize = 2000;
 /// scenario's mock backend plus the run's `env` (see `RunSetup::track_env`).
 /// Set on `track` itself, or on an agent CLI whose children inherit it.
 pub(crate) fn mock_track_env(cmd: &mut Command, scenario_path: &Path, env: &[(&str, String)]) {
-    cmd.env(tracker_mock::MOCK_DIR_ENV, scenario_path);
+    cmd.env(track::mock::MOCK_DIR_ENV, scenario_path);
     cmd.envs(env.iter().map(|(name, value)| (name, value)));
 }
 
@@ -112,7 +112,7 @@ mod tests {
 
         for cmd in [&track, &agent] {
             assert_eq!(
-                env_of(cmd, tracker_mock::MOCK_DIR_ENV),
+                env_of(cmd, track::mock::MOCK_DIR_ENV),
                 Some(OsStr::new("/scenarios/basic"))
             );
             assert_eq!(

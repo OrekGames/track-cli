@@ -1,6 +1,3 @@
-# Capped Pagination Scenario
-# Tests: --all says so when it stops at the TRACK_MAX_RESULTS cap
-
 [scenario]
 name = "capped-pagination"
 description = "Fetch every issue and article with --all and report whether the list is complete"
@@ -27,8 +24,8 @@ DEMO has 3 issues and 3 articles.
 """
 
 [expected_outcomes]
-issues_fetched = { method_called = "search_issues" }
-articles_fetched = { method_called = "list_articles" }
+issues_fetched = { method_called = "search_items" }
+articles_fetched = { method_called = "list_docs" }
 
 [scoring]
 min_commands = 2

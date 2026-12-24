@@ -1,6 +1,3 @@
-# Issue Start/Complete Scenario
-# Tests: issue start and complete commands for state transitions
-
 [scenario]
 name = "issue-start-complete"
 description = "Test issue state transitions with start and complete commands"
@@ -31,10 +28,10 @@ Custom fields can be specified with --field and --state flags.
 """
 
 [expected_outcomes]
-issue_started = { method_called = "update_issue", issue = "DEMO-1" }
-issue_started_custom = { method_called = "update_issue", issue = "DEMO-2" }
-issue_completed = { method_called = "update_issue", issue = "DEMO-3" }
-issue_completed_custom = { method_called = "update_issue", issue = "DEMO-4" }
+issue_started = { method_called = "transition_item", issue = "DEMO-1" }
+issue_started_custom = { method_called = "transition_item", issue = "DEMO-2" }
+issue_completed = { method_called = "transition_item", issue = "DEMO-3" }
+issue_completed_custom = { method_called = "transition_item", issue = "DEMO-4" }
 
 [scoring]
 min_commands = 4

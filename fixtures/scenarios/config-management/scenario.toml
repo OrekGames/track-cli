@@ -1,6 +1,3 @@
-# Config Management Scenario
-# Tests: configuration operations including API-based validation
-
 [scenario]
 name = "config-management"
 description = "Test configuration verification via API"

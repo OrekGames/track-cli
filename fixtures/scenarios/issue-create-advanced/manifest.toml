@@ -1,8 +1,4 @@
-# Request-to-Response Mapping for issue-create-advanced scenario
-
-# =============================================================================
-# Project Operations
-# =============================================================================
+# v3.0 MockBackend manifest
 
 [[responses]]
 method = "list_projects"
@@ -12,76 +8,54 @@ file = "list_projects.json"
 method = "get_project"
 file = "get_project_DEMO.json"
 [responses.args]
-id = "DEMO"
+key = "DEMO"
 
 [[responses]]
-method = "get_project_custom_fields"
+method = "project_schema"
 file = "project_custom_fields.json"
 [responses.args]
-project_id = "*"
-
-# =============================================================================
-# Issue Get Operations (for parent reference)
-# =============================================================================
+project = "*"
 
 [[responses]]
-method = "get_issue"
+method = "get_item"
 file = "get_issue_DEMO-1.json"
 [responses.args]
-id = "DEMO-1"
+key = "DEMO-1"
 
-# =============================================================================
-# Issue Create Operations
-# =============================================================================
-
-# Create subtask (before "Basic create": its summary also contains "feature X")
 [[responses]]
-method = "create_issue"
+method = "create_item"
 file = "create_issue_subtask.json"
 [responses.when]
 body_contains = "Subtask"
 
-# Basic create
 [[responses]]
-method = "create_issue"
+method = "create_item"
 file = "create_issue_basic.json"
 [responses.when]
 body_contains = "feature X"
 
-# Create with custom fields
 [[responses]]
-method = "create_issue"
+method = "create_item"
 file = "create_issue_custom_fields.json"
 [responses.when]
 body_contains = "priority bug"
 
-# Create with tags
 [[responses]]
-method = "create_issue"
+method = "create_item"
 file = "create_issue_with_tags.json"
 [responses.when]
 body_contains = "Tagged"
 
-# Create via JSON
 [[responses]]
-method = "create_issue"
+method = "create_item"
 file = "create_issue_json.json"
 [responses.when]
 body_contains = "JSON"
 
-# Generic fallback
 [[responses]]
-method = "create_issue"
+method = "create_item"
 file = "create_issue_success.json"
 
-# =============================================================================
-# Supporting Operations
-# =============================================================================
-
 [[responses]]
-method = "list_tags"
+method = "list_labels"
 file = "list_tags.json"
-
-[[responses]]
-method = "list_users"
-file = "list_users.json"

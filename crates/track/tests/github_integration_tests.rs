@@ -58,7 +58,7 @@ fn has_write_access() -> bool {
             // Clean up probe issue
             if let Ok(s) = String::from_utf8(output.stdout)
                 && let Ok(v) = serde_json::from_str::<Value>(&s)
-                && let Some(id) = v["id_readable"].as_str()
+                && let Some(id) = v["key"].as_str()
             {
                 let number = id.split('#').next_back().unwrap_or("");
                 let _ = track_github()
@@ -123,10 +123,7 @@ fn test_github_project_list() {
     let project = &projects[0];
     assert!(project["id"].is_string(), "Project should have id");
     assert!(project["name"].is_string(), "Project should have name");
-    assert!(
-        project["short_name"].is_string(),
-        "Project should have short_name"
-    );
+    assert!(project["key"].is_string(), "Project should have short_name");
 }
 
 #[test]
@@ -158,7 +155,7 @@ fn test_github_project_get() {
     let json: Value = serde_json::from_str(&output_str).unwrap();
 
     assert!(json["name"].is_string());
-    assert!(json["short_name"].is_string());
+    assert!(json["key"].is_string());
 }
 
 #[test]
@@ -292,10 +289,10 @@ fn test_github_issue_create_get_and_close() {
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
 
-    let issue_id = created["id_readable"].as_str().unwrap();
+    let issue_id = created["key"].as_str().unwrap();
     assert!(
         issue_id.contains('#'),
-        "GitHub issue should have # in id_readable, got: {}",
+        "GitHub issue should have # in key, got: {}",
         issue_id
     );
 
@@ -313,7 +310,7 @@ fn test_github_issue_create_get_and_close() {
 
     let get_str = String::from_utf8(get_output).unwrap();
     let fetched: Value = serde_json::from_str(&get_str).unwrap();
-    assert_eq!(fetched["summary"], "Integration Test Issue - DELETE ME");
+    assert_eq!(fetched["title"], "Integration Test Issue - DELETE ME");
 
     // Verify it's open (State custom field with is_resolved: false)
     let state_field = fetched["custom_fields"]
@@ -376,7 +373,7 @@ fn test_github_issue_update() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_number = created["id_readable"]
+    let issue_number = created["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -409,7 +406,7 @@ fn test_github_issue_update() {
 
     let get_str = String::from_utf8(get_output).unwrap();
     let fetched: Value = serde_json::from_str(&get_str).unwrap();
-    assert_eq!(fetched["summary"], "Updated Test Issue Summary");
+    assert_eq!(fetched["title"], "Updated Test Issue Summary");
 
     // Clean up: close the issue
     track_github()
@@ -446,7 +443,7 @@ fn test_github_issue_create_with_labels() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_number = created["id_readable"]
+    let issue_number = created["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -455,7 +452,7 @@ fn test_github_issue_create_with_labels() {
         .to_string();
 
     // Verify tags were applied
-    let tags = created["tags"].as_array();
+    let tags = created["labels"].as_array();
     if let Some(tags) = tags {
         let has_bug = tags.iter().any(|t| t["name"].as_str() == Some("bug"));
         assert!(has_bug, "Issue should have 'bug' label");
@@ -498,7 +495,7 @@ fn test_github_issue_get_shortcut() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_number = created["id_readable"]
+    let issue_number = created["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -563,7 +560,7 @@ fn test_github_issue_get_with_full_flag() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_number = created["id_readable"]
+    let issue_number = created["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -614,7 +611,7 @@ fn test_github_issue_comments() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_number = created["id_readable"]
+    let issue_number = created["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -870,7 +867,7 @@ fn test_github_issue_links_returns_empty() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_number = created["id_readable"]
+    let issue_number = created["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -953,14 +950,14 @@ fn test_github_issue_link_subtask() {
 
     let parent: Value = serde_json::from_str(&String::from_utf8(create_parent).unwrap()).unwrap();
     let child: Value = serde_json::from_str(&String::from_utf8(create_child).unwrap()).unwrap();
-    let parent_number = parent["id_readable"]
+    let parent_number = parent["key"]
         .as_str()
         .unwrap()
         .split('#')
         .next_back()
         .unwrap()
         .to_string();
-    let child_number = child["id_readable"]
+    let child_number = child["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -1031,14 +1028,14 @@ fn test_github_issue_link_parent() {
 
     let parent: Value = serde_json::from_str(&String::from_utf8(create_parent).unwrap()).unwrap();
     let child: Value = serde_json::from_str(&String::from_utf8(create_child).unwrap()).unwrap();
-    let parent_number = parent["id_readable"]
+    let parent_number = parent["key"]
         .as_str()
         .unwrap()
         .split('#')
         .next_back()
         .unwrap()
         .to_string();
-    let child_number = child["id_readable"]
+    let child_number = child["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -1210,7 +1207,7 @@ fn test_github_create_issue_with_parent() {
         .clone();
 
     let parent: Value = serde_json::from_str(&String::from_utf8(parent_output).unwrap()).unwrap();
-    let parent_number = parent["id_readable"]
+    let parent_number = parent["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -1237,7 +1234,7 @@ fn test_github_create_issue_with_parent() {
         .clone();
 
     let child: Value = serde_json::from_str(&String::from_utf8(child_output).unwrap()).unwrap();
-    let child_number = child["id_readable"]
+    let child_number = child["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -1295,14 +1292,14 @@ fn test_github_update_issue_with_parent() {
 
     let parent: Value = serde_json::from_str(&String::from_utf8(parent_output).unwrap()).unwrap();
     let child: Value = serde_json::from_str(&String::from_utf8(child_output).unwrap()).unwrap();
-    let parent_number = parent["id_readable"]
+    let parent_number = parent["key"]
         .as_str()
         .unwrap()
         .split('#')
         .next_back()
         .unwrap()
         .to_string();
-    let child_number = child["id_readable"]
+    let child_number = child["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -1360,14 +1357,8 @@ fn test_github_issue_structure() {
 
     // Verify the structure matches tracker-core Issue
     assert!(issue.get("id").is_some(), "Issue should have 'id'");
-    assert!(
-        issue.get("id_readable").is_some(),
-        "Issue should have 'id_readable'"
-    );
-    assert!(
-        issue.get("summary").is_some(),
-        "Issue should have 'summary'"
-    );
+    assert!(issue.get("key").is_some(), "Issue should have 'key'");
+    assert!(issue.get("title").is_some(), "Issue should have 'summary'");
     assert!(
         issue.get("project").is_some(),
         "Issue should have 'project'"
@@ -1381,7 +1372,7 @@ fn test_github_issue_structure() {
         "Issue should have 'updated'"
     );
 
-    let issue_number = issue["id_readable"]
+    let issue_number = issue["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -1417,7 +1408,7 @@ fn test_github_project_structure() {
         assert!(project.get("id").is_some(), "Project should have 'id'");
         assert!(project.get("name").is_some(), "Project should have 'name'");
         assert!(
-            project.get("short_name").is_some(),
+            project.get("key").is_some(),
             "Project should have 'short_name'"
         );
     }
@@ -1660,9 +1651,7 @@ fn test_github_strict_validation_refuses_what_github_would_drop() {
         ])
         .assert()
         .code(5)
-        .stderr(predicate::str::contains(
-            "Field 'Labels' cannot be set with --field on this backend",
-        ));
+        .stderr(predicate::str::contains("Unknown field 'Labels'"));
 }
 
 #[test]

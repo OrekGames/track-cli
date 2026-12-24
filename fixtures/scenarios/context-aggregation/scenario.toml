@@ -1,6 +1,3 @@
-# Context Aggregation Scenario
-# Tests: context command which aggregates multiple API calls
-
 [scenario]
 name = "context-aggregation"
 description = "Test the context aggregation command for AI sessions"
@@ -28,12 +25,9 @@ Without --refresh, it returns cached data and doesn't make API calls.
 """
 
 [expected_outcomes]
-# Context command fetches projects
 projects_fetched = { method_called = "list_projects" }
-# Context command fetches custom fields
-fields_fetched = { method_called = "get_project_custom_fields" }
-# Context command fetches tags
-tags_fetched = { method_called = "list_tags" }
+fields_fetched = { method_called = "project_schema" }
+tags_fetched = { method_called = "list_labels" }
 
 [scoring]
 min_commands = 1

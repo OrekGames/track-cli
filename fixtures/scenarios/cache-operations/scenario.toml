@@ -1,6 +1,3 @@
-# Cache Operations Scenario
-# Tests: cache refresh which triggers API calls to fetch fresh data
-
 [scenario]
 name = "cache-operations"
 description = "Test cache refresh operations that fetch data from API"
@@ -29,7 +26,7 @@ Commands: track cache refresh, track project list, track project fields DEMO
 
 [expected_outcomes]
 projects_listed = { method_called = "list_projects" }
-fields_fetched = { method_called = "get_project_custom_fields" }
+fields_fetched = { method_called = "project_schema" }
 
 [scoring]
 min_commands = 2

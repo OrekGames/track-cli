@@ -1,30 +1,20 @@
 [
   {
     "id": "link-8a",
-    "direction": "OUTWARD",
-    "link_type": {
-      "id": "lt-relates",
-      "name": "Relates",
-      "source_to_target": "relates to",
-      "target_to_source": "relates to",
-      "directed": false
-    },
-    "issues": [
-      { "id": "2-9", "id_readable": "DEMO-9", "summary": "Related issue" }
-    ]
+    "kind": "relates_to",
+    "direction": "outward",
+    "target_key": "DEMO-9",
+    "native_type": "Relates",
+    "target_id": "2-9",
+    "target_title": "Related issue"
   },
   {
     "id": "link-8b",
-    "direction": "OUTWARD",
-    "link_type": {
-      "id": "lt-depends",
-      "name": "Depends",
-      "source_to_target": "depends on",
-      "target_to_source": "is required for",
-      "directed": true
-    },
-    "issues": [
-      { "id": "2-10", "id_readable": "DEMO-10", "summary": "Dependency" }
-    ]
+    "kind": "depends",
+    "direction": "outward",
+    "target_key": "DEMO-10",
+    "native_type": "Depends",
+    "target_id": "2-10",
+    "target_title": "Dependency"
   }
 ]

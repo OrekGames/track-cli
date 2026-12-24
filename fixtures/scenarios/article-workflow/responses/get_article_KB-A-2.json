@@ -1,13 +1,27 @@
 {
   "id": "kb-2",
-  "id_readable": "KB-A-2",
-  "summary": "API Reference",
-  "content": "API documentation for developers.\n\n## Endpoints\n\n...",
-  "project": { "id": "0-1", "name": "Demo Project", "short_name": "DEMO" },
-  "parent_article": null,
+  "key": "KB-A-2",
+  "project": {
+    "id": "0-1",
+    "key": "DEMO",
+    "name": "Demo Project"
+  },
+  "title": "API Reference",
+  "body": "API documentation for developers.\n\n## Endpoints\n\n...",
+  "body_lossy": false,
+  "parent": null,
   "has_children": false,
-  "tags": [{ "id": "tag-api", "name": "api" }],
-  "created": "2024-01-05T11:00:00Z",
-  "updated": "2024-01-10T09:00:00Z",
-  "reporter": { "login": "jane.smith", "name": "Jane Smith" }
+  "labels": [
+    {
+      "id": "tag-api",
+      "name": "api"
+    }
+  ],
+  "author": {
+    "handle": "jane.smith",
+    "name": "Jane Smith"
+  },
+  "url": null,
+  "created_at": "2024-01-05T11:00:00Z",
+  "updated_at": "2024-01-10T09:00:00Z"
 }

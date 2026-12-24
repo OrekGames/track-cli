@@ -1,443 +1,423 @@
-use crate::cli::{ArticleCommands, OutputFormat};
-use crate::output::{
-    Fetched, output_cap_notice, output_json, output_list, output_page_hint, output_progress,
-    output_result,
-};
+//! Knowledge base document (`track article` / `track doc`) handlers over
+//! optional `KnowledgePort` and `AttachmentPort`.
+
 use anyhow::{Context, Result, anyhow};
 use colored::Colorize;
-use tracker_core::{
-    CreateArticle, IssueTracker, KnowledgeBase, UpdateArticle, fetch_capped, get_max_results,
+use serde::Serialize;
+
+use crate::adapters::http::{fetch_capped, get_max_results};
+use crate::app::AppContext;
+use crate::cli::{
+    ArticleAttachArgs, ArticleCommands, ArticleCommentArgs, ArticleCreateArgs, ArticleUpdateArgs,
 };
+use crate::domain::{BodyPatch, CreateDoc, DocPatch, Document, LabelPatch, PageReq, Patch};
+use crate::errors::CliError;
+use crate::output::{Fetched, PageTotal, Presenter};
 
 pub fn handle_article(
-    issue_client: &dyn IssueTracker,
-    kb_client: &dyn KnowledgeBase,
+    ctx: &AppContext<'_>,
     action: &ArticleCommands,
-    format: OutputFormat,
+    presenter: &Presenter<'_>,
 ) -> Result<()> {
+    let kb = ctx.backend.as_knowledge().ok_or_else(|| {
+        CliError::unsupported("Knowledge base", &ctx.backend.capabilities().backend_kind)
+    })?;
+
     match action {
-        ArticleCommands::Get { id } => handle_get(kb_client, id, format),
+        ArticleCommands::Get { id } => {
+            let doc = kb
+                .get_doc(id)
+                .with_context(|| format!("Failed to fetch document '{id}'"))?;
+            presenter.render_item(&doc)
+        }
         ArticleCommands::List {
             project,
             limit,
             skip,
+            cursor,
             all,
-        } => handle_list(kb_client, project.as_deref(), *limit, *skip, *all, format),
+        } => {
+            let (docs, next_cursor, total, fetched) = if *all {
+                let capped = fetch_capped(get_max_results(), |max| {
+                    let mut out = Vec::new();
+                    let mut cur: Option<String> = None;
+                    while out.len() < max {
+                        let need = max - out.len();
+                        let page = kb.list_docs(
+                            project.as_deref(),
+                            PageReq::new(need.min(100)).with_cursor(cur),
+                        )?;
+                        let empty = page.items.is_empty();
+                        out.extend(page.items);
+                        match page.next_cursor {
+                            Some(next) if !empty => cur = Some(next),
+                            _ => break,
+                        }
+                    }
+                    Ok(out)
+                })
+                .context("Failed to list documents")?;
+                presenter.progress(&format!("Fetched {} documents", capped.items.len()));
+                let fetched = Fetched::from_all(Some(&capped));
+                (capped.items, None, None, fetched)
+            } else if cursor.is_some() {
+                let page = kb
+                    .list_docs(
+                        project.as_deref(),
+                        PageReq::new(*limit).with_cursor(cursor.clone()),
+                    )
+                    .context("Failed to list documents")?;
+                (page.items, page.next_cursor, page.total, Fetched::Page)
+            } else {
+                let (items, next, total) =
+                    fetch_offset_docs(|req| kb.list_docs(project.as_deref(), req), *limit, *skip)
+                        .context("Failed to list documents")?;
+                (items, next, total, Fetched::Page)
+            };
+
+            let shown = docs.len();
+            presenter.render_list(&docs)?;
+            presenter.render_page_hint(
+                shown,
+                *limit,
+                *skip,
+                next_cursor.as_deref(),
+                total.map(PageTotal::Live),
+                fetched,
+            );
+            Ok(())
+        }
         ArticleCommands::Search {
             query,
             limit,
             skip,
+            cursor,
             all,
-        } => handle_search(kb_client, query, *limit, *skip, *all, format),
-        ArticleCommands::Create {
-            project,
-            summary,
-            content,
-            body_file,
-            content_file,
-            parent,
-            tags,
         } => {
-            let file = body_file.as_deref().or(content_file.as_deref());
-            let resolved_content = super::resolve_body(content.as_deref(), file)?;
-            handle_create(
-                issue_client,
-                kb_client,
-                project,
-                summary,
-                resolved_content.as_deref(),
-                parent.as_deref(),
-                tags,
-                format,
-            )
+            let (docs, next_cursor, total, fetched) = if *all {
+                let capped = fetch_capped(get_max_results(), |max| {
+                    let mut out = Vec::new();
+                    let mut cur: Option<String> = None;
+                    while out.len() < max {
+                        let need = max - out.len();
+                        let page =
+                            kb.search_docs(query, PageReq::new(need.min(100)).with_cursor(cur))?;
+                        let empty = page.items.is_empty();
+                        out.extend(page.items);
+                        match page.next_cursor {
+                            Some(next) if !empty => cur = Some(next),
+                            _ => break,
+                        }
+                    }
+                    Ok(out)
+                })
+                .with_context(|| format!("Failed to search documents with query '{query}'"))?;
+                presenter.progress(&format!("Fetched {} documents", capped.items.len()));
+                let fetched = Fetched::from_all(Some(&capped));
+                (capped.items, None, None, fetched)
+            } else if cursor.is_some() {
+                let page = kb
+                    .search_docs(query, PageReq::new(*limit).with_cursor(cursor.clone()))
+                    .with_context(|| format!("Failed to search documents with query '{query}'"))?;
+                (page.items, page.next_cursor, page.total, Fetched::Page)
+            } else {
+                let (items, next, total) =
+                    fetch_offset_docs(|req| kb.search_docs(query, req), *limit, *skip)
+                        .with_context(|| {
+                            format!("Failed to search documents with query '{query}'")
+                        })?;
+                (items, next, total, Fetched::Page)
+            };
+
+            let shown = docs.len();
+            presenter.render_list(&docs)?;
+            presenter.render_page_hint(
+                shown,
+                *limit,
+                *skip,
+                next_cursor.as_deref(),
+                total.map(PageTotal::Live),
+                fetched,
+            );
+            Ok(())
         }
-        ArticleCommands::Update {
-            id,
-            summary,
-            content,
-            body_file,
-            content_file,
-            tags,
-        } => {
-            let file = body_file.as_deref().or(content_file.as_deref());
-            let resolved_content = super::resolve_body(content.as_deref(), file)?;
-            handle_update(
-                kb_client,
-                id,
-                summary.as_deref(),
-                resolved_content.as_deref(),
-                tags,
-                format,
-            )
+        ArticleCommands::Create(args) => handle_create(ctx, kb, args, presenter),
+        ArticleCommands::Update(args) => handle_update(kb, args, presenter),
+        ArticleCommands::Delete { id } => {
+            kb.delete_doc(id)
+                .with_context(|| format!("Failed to delete document '{id}'"))?;
+            if presenter.is_json() {
+                presenter.render_json(&serde_json::json!({
+                    "success": true,
+                    "message": "Document deleted",
+                }))
+            } else {
+                presenter.render_text(&format!("Document {} deleted.\n", id.cyan().bold()))
+            }
         }
-        ArticleCommands::Delete { id } => handle_delete(kb_client, id, format),
-        ArticleCommands::Tree { id } => handle_tree(kb_client, id, format),
+        ArticleCommands::Tree { id } => handle_tree(kb, id, presenter),
         ArticleCommands::Move { id, parent } => {
-            handle_move(kb_client, id, parent.as_deref(), format)
+            if !ctx.backend.capabilities().knowledge_hierarchy {
+                return Err(CliError::unsupported(
+                    "Moving documents in a hierarchy",
+                    &ctx.backend.capabilities().backend_kind,
+                )
+                .into());
+            }
+            let doc = kb
+                .move_doc(id, parent.as_deref())
+                .with_context(|| format!("Failed to move document '{id}'"))?;
+            if !presenter.is_json() {
+                match parent {
+                    Some(p) => presenter.render_text(&format!(
+                        "Document {} moved to parent {}.\n",
+                        id.cyan().bold(),
+                        p.cyan()
+                    ))?,
+                    None => presenter
+                        .render_text(&format!("Document {} moved to root.\n", id.cyan().bold()))?,
+                }
+            }
+            presenter.render_item(&doc)
         }
-        ArticleCommands::Attachments { id } => handle_attachments(kb_client, id, format),
-        ArticleCommands::Attach {
-            id,
-            paths,
-            name,
-            mime_type,
-            comment,
-            silent,
-            minor_edit,
-        } => handle_attach(
-            kb_client,
-            id,
-            paths,
-            name.as_deref(),
-            mime_type.as_deref(),
-            comment.as_deref(),
-            *silent,
-            *minor_edit,
-            format,
-        ),
-        ArticleCommands::Comment {
-            id,
-            text,
-            body_file,
-            attach,
-            name,
-            mime_type,
-            silent,
-        } => {
-            let resolved_text = super::resolve_body(text.as_deref(), body_file.as_deref())?
-                .ok_or_else(|| anyhow!("Comment text is required"))?;
-            handle_comment(
-                kb_client,
-                id,
-                &resolved_text,
-                attach,
-                name.as_deref(),
-                mime_type.as_deref(),
-                *silent,
-                format,
-            )
+        ArticleCommands::Attachments { id } => {
+            let attachments_port = ctx.backend.as_attachments().ok_or_else(|| {
+                CliError::unsupported(
+                    "Document attachments",
+                    &ctx.backend.capabilities().backend_kind,
+                )
+            })?;
+            let list = attachments_port
+                .list_doc_attachments(id)
+                .with_context(|| format!("Failed to list attachments for document '{id}'"))?;
+            presenter.render_list(&list)
         }
+        ArticleCommands::Attach(args) => handle_attach(ctx, args, presenter),
+        ArticleCommands::Comment(args) => handle_comment(ctx, kb, args, presenter),
         ArticleCommands::Comments { id, limit, all } => {
-            handle_comments(kb_client, id, *limit, *all, format)
+            if !ctx.backend.capabilities().knowledge_comments {
+                return Err(CliError::unsupported(
+                    "Document comments",
+                    &ctx.backend.capabilities().backend_kind,
+                )
+                .into());
+            }
+            let (comments, fetched) = if *all {
+                let capped = fetch_capped(get_max_results(), |max| {
+                    let mut out = Vec::new();
+                    let mut cur: Option<String> = None;
+                    while out.len() < max {
+                        let need = max - out.len();
+                        let page =
+                            kb.list_doc_comments(id, PageReq::new(need.min(100)).with_cursor(cur))?;
+                        let empty = page.items.is_empty();
+                        out.extend(page.items);
+                        match page.next_cursor {
+                            Some(next) if !empty => cur = Some(next),
+                            _ => break,
+                        }
+                    }
+                    Ok(out)
+                })
+                .with_context(|| format!("Failed to fetch comments for document '{id}'"))?;
+                let fetched = Fetched::from_all(Some(&capped));
+                (capped.items, fetched)
+            } else {
+                let page = kb
+                    .list_doc_comments(id, PageReq::new(*limit))
+                    .with_context(|| format!("Failed to fetch comments for document '{id}'"))?;
+                (page.items, Fetched::Page)
+            };
+            let shown = comments.len();
+            presenter.render_list(&comments)?;
+            presenter.render_cap_notice(shown, fetched);
+            Ok(())
         }
     }
 }
 
-fn handle_get(client: &dyn KnowledgeBase, id: &str, format: OutputFormat) -> Result<()> {
-    let article = client
-        .get_article(id)
-        .with_context(|| format!("Failed to fetch article '{}'", id))?;
-
-    output_result(&article, format)?;
-    Ok(())
-}
-
-fn handle_list(
-    client: &dyn KnowledgeBase,
-    project: Option<&str>,
-    limit: usize,
-    skip: usize,
-    all: bool,
-    format: OutputFormat,
-) -> Result<()> {
-    let (articles, fetched) = if all {
-        let res = fetch_capped(get_max_results(), |max| {
-            client.list_all_articles(project, max)
-        })
-        .context("Failed to list articles (pagination)")?;
-        output_progress(&format!("Fetched {} articles", res.items.len()), format);
-        let fetched = Fetched::from_all(Some(&res));
-        (res.items, fetched)
-    } else {
-        let articles = client
-            .list_articles(project, limit, skip)
-            .context("Failed to list articles")?;
-        (articles, Fetched::Page)
-    };
-
-    output_list(&articles, format)?;
-    output_page_hint(articles.len(), limit, skip, None, fetched);
-    Ok(())
-}
-
-fn handle_search(
-    client: &dyn KnowledgeBase,
-    query: &str,
-    limit: usize,
-    skip: usize,
-    all: bool,
-    format: OutputFormat,
-) -> Result<()> {
-    let (articles, fetched) = if all {
-        let res = fetch_capped(get_max_results(), |max| {
-            client.search_all_articles(query, max)
-        })
-        .with_context(|| {
-            format!(
-                "Failed to search articles with query '{}' (pagination)",
-                query
-            )
-        })?;
-        output_progress(&format!("Fetched {} articles", res.items.len()), format);
-        let fetched = Fetched::from_all(Some(&res));
-        (res.items, fetched)
-    } else {
-        let articles = client
-            .search_articles(query, limit, skip)
-            .with_context(|| format!("Failed to search articles with query '{}'", query))?;
-        (articles, Fetched::Page)
-    };
-
-    output_list(&articles, format)?;
-    output_page_hint(articles.len(), limit, skip, None, fetched);
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
 fn handle_create(
-    issue_client: &dyn IssueTracker,
-    kb_client: &dyn KnowledgeBase,
-    project: &str,
-    summary: &str,
-    content: Option<&str>,
-    parent: Option<&str>,
-    tags: &[String],
-    format: OutputFormat,
+    ctx: &AppContext<'_>,
+    kb: &dyn crate::ports::KnowledgePort,
+    args: &ArticleCreateArgs,
+    presenter: &Presenter<'_>,
 ) -> Result<()> {
-    // For Confluence (Jira backend), space IDs are numeric and should be used directly
-    // For YouTrack, we need to resolve the project shortName to internal ID
-    let project_id = if project.chars().all(|c| c.is_ascii_digit()) {
-        // Numeric ID - use directly (Confluence space ID)
-        project.to_string()
+    let file = args.body_file.as_deref().or(args.content_file.as_deref());
+    let body = super::resolve_body(args.body.as_deref(), file)?;
+    let project_key = if args.project.chars().all(|c| c.is_ascii_digit()) {
+        args.project.clone()
     } else {
-        // Named project - resolve via issue tracker
-        issue_client
-            .resolve_project_id(project)
-            .with_context(|| format!("Failed to resolve project '{}'", project))?
+        ctx.lookup()
+            .resolve_project_key(&args.project)
+            .with_context(|| format!("Failed to resolve project '{}'", args.project))?
     };
 
-    // Resolve parent article ID if provided (fetch article to get internal ID)
-    let parent_article_id = if let Some(parent_id) = parent {
-        let parent_article = kb_client
-            .get_article(parent_id)
-            .with_context(|| format!("Failed to resolve parent article '{}'", parent_id))?;
-        Some(parent_article.id)
-    } else {
-        None
+    let cmd = CreateDoc {
+        project_key,
+        title: args.title.clone(),
+        body,
+        parent_key: args.parent.clone(),
+        labels: args.labels.clone(),
     };
-
-    let create = CreateArticle {
-        project_id,
-        summary: summary.to_string(),
-        content: content.map(String::from),
-        parent_article_id,
-        tags: tags.to_vec(),
-    };
-
-    let article = kb_client
-        .create_article(&create)
-        .context("Failed to create article")?;
-
-    output_result(&article, format)?;
-    Ok(())
+    let doc = kb.create_doc(&cmd).context("Failed to create document")?;
+    presenter.render_item(&doc)
 }
 
 fn handle_update(
-    client: &dyn KnowledgeBase,
-    id: &str,
-    summary: Option<&str>,
-    content: Option<&str>,
-    tags: &[String],
-    format: OutputFormat,
+    kb: &dyn crate::ports::KnowledgePort,
+    args: &ArticleUpdateArgs,
+    presenter: &Presenter<'_>,
 ) -> Result<()> {
-    let update = UpdateArticle {
-        summary: summary.map(String::from),
-        content: content.map(String::from),
-        tags: tags.to_vec(),
+    let body = if let Some(append) = args.append_body.as_deref() {
+        Patch::Set(BodyPatch::Append(append.to_string()))
+    } else {
+        let file = args.body_file.as_deref().or(args.content_file.as_deref());
+        match super::resolve_body(args.body.as_deref(), file)? {
+            Some(md) => Patch::Set(BodyPatch::Replace(md)),
+            None => Patch::Unchanged,
+        }
     };
-
-    let article = client
-        .update_article(id, &update)
-        .with_context(|| format!("Failed to update article '{}'", id))?;
-
-    output_result(&article, format)?;
-    Ok(())
+    let labels = if args.labels.is_empty() {
+        LabelPatch::Unchanged
+    } else {
+        LabelPatch::Replace(args.labels.clone())
+    };
+    let patch = DocPatch {
+        title: args.title.clone(),
+        body,
+        labels,
+    };
+    let doc = kb
+        .patch_doc(&args.id, &patch)
+        .with_context(|| format!("Failed to update document '{}'", args.id))?;
+    presenter.render_item(&doc)
 }
 
-fn handle_delete(client: &dyn KnowledgeBase, id: &str, format: OutputFormat) -> Result<()> {
-    client
-        .delete_article(id)
-        .with_context(|| format!("Failed to delete article '{}'", id))?;
-
-    match format {
-        // Same shape as `issue delete` so JSON consumers can parse stdout.
-        OutputFormat::Json => output_json(&serde_json::json!({
-            "success": true,
-            "message": "Article deleted",
-        }))?,
-        OutputFormat::Text => println!("Article {} deleted.", id.cyan().bold()),
-    }
-    Ok(())
-}
-
-fn handle_tree(client: &dyn KnowledgeBase, id: &str, format: OutputFormat) -> Result<()> {
-    // First get the parent article
-    let parent = client
-        .get_article(id)
-        .with_context(|| format!("Failed to fetch article '{}'", id))?;
-
-    // Then get children
-    let children = client
-        .get_child_articles(id)
-        .with_context(|| format!("Failed to fetch child articles for '{}'", id))?;
-
-    match format {
-        OutputFormat::Json => {
-            #[derive(serde::Serialize)]
-            struct ArticleTree {
-                article: tracker_core::Article,
-                children: Vec<tracker_core::Article>,
-            }
-            let tree = ArticleTree {
-                article: parent,
-                children,
-            };
-            output_json(&tree)?;
-        }
-        OutputFormat::Text => {
-            println!(
-                "{} - {}",
-                parent.id_readable.cyan().bold(),
-                parent.summary.white().bold()
-            );
-            for child in &children {
-                println!("  {} - {}", child.id_readable.cyan(), child.summary);
-            }
-            if children.is_empty() {
-                println!("  {}", "(no children)".dimmed());
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn handle_move(
-    client: &dyn KnowledgeBase,
+fn handle_tree(
+    kb: &dyn crate::ports::KnowledgePort,
     id: &str,
-    new_parent: Option<&str>,
-    format: OutputFormat,
+    presenter: &Presenter<'_>,
 ) -> Result<()> {
-    let article = client
-        .move_article(id, new_parent)
-        .with_context(|| format!("Failed to move article '{}'", id))?;
+    let parent = kb
+        .get_doc(id)
+        .with_context(|| format!("Failed to fetch document '{id}'"))?;
+    let children = kb
+        .list_child_docs(id)
+        .with_context(|| format!("Failed to fetch child documents for '{id}'"))?;
 
-    // The confirmation line is text-only: in JSON mode stdout must hold just the article.
-    if format == OutputFormat::Text {
-        match new_parent {
-            Some(parent) => println!(
-                "Article {} moved to parent {}.",
-                id.cyan().bold(),
-                parent.cyan()
-            ),
-            None => println!("Article {} moved to root.", id.cyan().bold()),
+    if presenter.is_json() {
+        #[derive(Serialize)]
+        struct DocTree {
+            document: Document,
+            children: Vec<Document>,
         }
+        presenter.render_json(&DocTree {
+            document: parent,
+            children,
+        })
+    } else {
+        let mut out = format!(
+            "{} - {}\n",
+            parent.key.cyan().bold(),
+            parent.title.white().bold()
+        );
+        for child in &children {
+            out.push_str(&format!("  {} - {}\n", child.key.cyan(), child.title));
+        }
+        if children.is_empty() {
+            out.push_str(&format!("  {}\n", "(no children)".dimmed()));
+        }
+        presenter.render_text(&out)
     }
-
-    output_result(&article, format)?;
-    Ok(())
 }
 
-fn handle_attachments(client: &dyn KnowledgeBase, id: &str, format: OutputFormat) -> Result<()> {
-    let attachments = client
-        .list_article_attachments(id)
-        .with_context(|| format!("Failed to list attachments for article '{}'", id))?;
-
-    output_list(&attachments, format)?;
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
 fn handle_attach(
-    client: &dyn KnowledgeBase,
-    id: &str,
-    paths: &[std::path::PathBuf],
-    name: Option<&str>,
-    mime_type: Option<&str>,
-    comment: Option<&str>,
-    silent: bool,
-    minor_edit: bool,
-    format: OutputFormat,
+    ctx: &AppContext<'_>,
+    args: &ArticleAttachArgs,
+    presenter: &Presenter<'_>,
 ) -> Result<()> {
+    let attachments_port = ctx.backend.as_attachments().ok_or_else(|| {
+        CliError::unsupported(
+            "Document attachments",
+            &ctx.backend.capabilities().backend_kind,
+        )
+    })?;
     let upload = super::attachments::build_attachment_upload(
-        paths, name, mime_type, comment, silent, minor_edit,
+        &args.paths,
+        args.name.as_deref(),
+        args.mime_type.as_deref(),
+        args.comment.as_deref(),
+        args.silent,
+        args.minor_edit,
     )?;
-
-    let attachments = client
-        .add_article_attachment(id, &upload)
-        .with_context(|| format!("Failed to upload attachment(s) to article '{}'", id))?;
-
-    output_list(&attachments, format)?;
-    Ok(())
+    let uploaded = attachments_port
+        .upload_doc_attachments(&args.id, &upload)
+        .with_context(|| format!("Failed to upload attachment(s) to document '{}'", args.id))?;
+    presenter.render_list(&uploaded)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_comment(
-    client: &dyn KnowledgeBase,
-    id: &str,
-    text: &str,
-    attach: &[std::path::PathBuf],
-    name: Option<&str>,
-    mime_type: Option<&str>,
-    silent: bool,
-    format: OutputFormat,
+    ctx: &AppContext<'_>,
+    kb: &dyn crate::ports::KnowledgePort,
+    args: &ArticleCommentArgs,
+    presenter: &Presenter<'_>,
 ) -> Result<()> {
-    let comment = if attach.is_empty() {
-        client
-            .add_article_comment(id, text)
-            .with_context(|| format!("Failed to add comment to article '{}'", id))?
-    } else {
-        if !client.supports_article_comment_attachments() {
-            return Err(anyhow!(
-                "Article comment attachment upload is not supported by this backend"
-            ));
-        }
-
-        let upload = super::attachments::build_attachment_upload(
-            attach, name, mime_type, None, silent, false,
-        )?;
-
-        client
-            .add_article_comment_attachment(id, text, &upload)
-            .with_context(|| format!("Failed to add comment attachment(s) to article '{}'", id))?
-    };
-
-    output_result(&comment, format)?;
-    Ok(())
+    if !ctx.backend.capabilities().knowledge_comments {
+        return Err(CliError::unsupported(
+            "Document comments",
+            &ctx.backend.capabilities().backend_kind,
+        )
+        .into());
+    }
+    if !args.attach.is_empty() {
+        return Err(CliError::unsupported(
+            "Document comment attachments",
+            &ctx.backend.capabilities().backend_kind,
+        )
+        .into());
+    }
+    let body = super::resolve_body(args.text.as_deref(), args.body_file.as_deref())?
+        .ok_or_else(|| anyhow!("Comment text is required"))?;
+    let comment = kb
+        .add_doc_comment(&args.id, &body)
+        .with_context(|| format!("Failed to add comment to document '{}'", args.id))?;
+    presenter.render_item(&comment)
 }
 
-fn handle_comments(
-    client: &dyn KnowledgeBase,
-    id: &str,
+fn fetch_offset_docs<F>(
+    mut fetch: F,
     limit: usize,
-    all: bool,
-    format: OutputFormat,
-) -> Result<()> {
-    let context = || format!("Failed to fetch comments for article '{}'", id);
+    skip: usize,
+) -> crate::domain::DomainResult<(Vec<Document>, Option<String>, Option<u64>)>
+where
+    F: FnMut(PageReq) -> crate::domain::DomainResult<crate::domain::Page<Document>>,
+{
+    let mut items = Vec::new();
+    let mut remaining_skip = skip;
+    let mut cursor: Option<String> = None;
+    let mut total: Option<u64> = None;
 
-    // Backends return an article's comments in one call, so --all applies
-    // the cap to that list, like every other --all.
-    let (comments, fetched) = if all {
-        let res = fetch_capped(get_max_results(), |_| client.get_article_comments(id))
-            .with_context(context)?;
-        let fetched = Fetched::from_all(Some(&res));
-        (res.items, fetched)
-    } else {
-        let comments = client.get_article_comments(id).with_context(context)?;
-        (comments.into_iter().take(limit).collect(), Fetched::Page)
-    };
+    while items.len() < limit {
+        let need = (limit - items.len())
+            .saturating_add(remaining_skip)
+            .min(100);
+        let page = fetch(PageReq::new(need).with_cursor(cursor))?;
+        if total.is_none() {
+            total = page.total;
+        }
+        let next = page.next_cursor;
+        if remaining_skip >= page.items.len() {
+            remaining_skip -= page.items.len();
+        } else {
+            let take = limit - items.len();
+            items.extend(page.items.into_iter().skip(remaining_skip).take(take));
+            remaining_skip = 0;
+        }
+        cursor = next;
+        if cursor.is_none() {
+            break;
+        }
+    }
 
-    output_list(&comments, format)?;
-    output_cap_notice(comments.len(), fetched);
-    Ok(())
+    Ok((items, cursor, total))
 }
