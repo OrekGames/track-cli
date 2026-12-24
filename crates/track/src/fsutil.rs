@@ -61,6 +61,8 @@ fn open_unique_temp(
     mut next_temp: impl FnMut() -> PathBuf,
     mode: &Mode,
 ) -> Result<(PathBuf, fs::File)> {
+    #[cfg(not(unix))]
+    let _ = mode;
     const MAX_ATTEMPTS: usize = 8;
     let mut last_err = None;
     for _ in 0..MAX_ATTEMPTS {
