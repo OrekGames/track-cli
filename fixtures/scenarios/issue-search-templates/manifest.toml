@@ -20,13 +20,19 @@ project = "*"
 method = "search_items"
 file = "search_my_issues.json"
 [responses.when]
-body_contains = "Assignee: me"
+body_contains = "\"assignee\":\"me\""
+
+[[responses]]
+method = "search_items"
+file = "search_high_priority.json"
+[responses.when]
+body_contains = "\"urgent\""
 
 [[responses]]
 method = "search_items"
 file = "search_unresolved.json"
 [responses.when]
-body_contains = "Unresolved"
+body_contains = "\"stages_not_in\""
 
 [[responses]]
 method = "search_items"
@@ -37,6 +43,8 @@ body_contains = "High"
 [[responses]]
 method = "search_items"
 file = "search_page_1.json"
+[responses.args]
+limit = "10"
 
 [[responses]]
 method = "search_items"

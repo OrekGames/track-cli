@@ -54,6 +54,18 @@ key = "DEMO-5"
 
 [[responses]]
 method = "list_relations"
+file = "get_issue_links_DEMO-5.json"
+[responses.args]
+key = "DEMO-5"
+
+[[responses]]
+method = "list_comments"
+file = "get_comments_DEMO-8.json"
+[responses.args]
+key = "DEMO-8"
+
+[[responses]]
+method = "list_relations"
 file = "get_issue_links_DEMO-8.json"
 [responses.args]
 key = "DEMO-8"

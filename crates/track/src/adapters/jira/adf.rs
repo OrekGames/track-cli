@@ -36,7 +36,8 @@ pub(crate) fn markdown_to_adf(text: &str) -> Value {
     let mut doc_content: Vec<Value> = Vec::new();
     let mut inline_buf: Vec<Value> = Vec::new();
     let mut mark_stack: Vec<String> = Vec::new();
-    let mut link_href: Option<String> = None;
+    let mut link_stack: Vec<String> = Vec::new();
+    let mut image_has_text = false;
     let mut in_table_head = false;
     let mut html_block = String::new();
     let mut local_id: u32 = 0;
@@ -239,21 +240,44 @@ pub(crate) fn markdown_to_adf(text: &str) -> Value {
             }
 
             Event::Start(Tag::Link { dest_url, .. }) => {
-                link_href = Some(dest_url.to_string());
-                mark_stack.push("link".to_string());
+                link_stack.push(dest_url.to_string());
+                if !mark_stack.iter().any(|m| m == "link") {
+                    mark_stack.push("link".to_string());
+                }
             }
             Event::End(TagEnd::Link) => {
-                mark_stack.retain(|m| m != "link");
-                link_href = None;
+                link_stack.pop();
+                if link_stack.is_empty() {
+                    mark_stack.retain(|m| m != "link");
+                }
             }
 
             Event::Start(Tag::Image { dest_url, .. }) => {
-                link_href = Some(dest_url.to_string());
-                mark_stack.push("link".to_string());
+                link_stack.push(dest_url.to_string());
+                image_has_text = false;
+                if !mark_stack.iter().any(|m| m == "link") {
+                    mark_stack.push("link".to_string());
+                }
             }
             Event::End(TagEnd::Image) => {
-                mark_stack.retain(|m| m != "link");
-                link_href = None;
+                let image_href = link_stack.pop().unwrap_or_default();
+                let active_href = link_stack.last().cloned().unwrap_or(image_href.clone());
+                if !image_has_text && !active_href.is_empty() {
+                    let display = if !image_href.is_empty() {
+                        image_href
+                    } else {
+                        active_href.clone()
+                    };
+                    inline_buf.push(json!({
+                        "type": "text",
+                        "text": display,
+                        "marks": [link_mark(&active_href)]
+                    }));
+                }
+                if link_stack.is_empty() {
+                    mark_stack.retain(|m| m != "link");
+                }
+                image_has_text = false;
             }
 
             Event::TaskListMarker(checked) => {
@@ -332,16 +356,21 @@ pub(crate) fn markdown_to_adf(text: &str) -> Value {
             }
 
             Event::Text(t) => {
-                let marks: Vec<Value> = mark_stack
-                    .iter()
-                    .map(|m| {
-                        if m == "link" {
-                            link_mark(link_href.as_deref().unwrap_or(""))
-                        } else {
-                            json!({ "type": m })
+                if !link_stack.is_empty() {
+                    image_has_text = true;
+                }
+                let mut emitted_link = false;
+                let mut marks: Vec<Value> = Vec::with_capacity(mark_stack.len());
+                for m in &mark_stack {
+                    if m == "link" {
+                        if !emitted_link && let Some(href) = link_stack.last() {
+                            emitted_link = true;
+                            marks.push(link_mark(href));
                         }
-                    })
-                    .collect();
+                    } else {
+                        marks.push(json!({ "type": m }));
+                    }
+                }
 
                 let node = if marks.is_empty() {
                     json!({ "type": "text", "text": t.as_ref() })
@@ -363,8 +392,11 @@ pub(crate) fn markdown_to_adf(text: &str) -> Value {
             }
 
             Event::Code(t) => {
+                if !link_stack.is_empty() {
+                    image_has_text = true;
+                }
                 let mut marks = vec![json!({ "type": "code" })];
-                if let Some(href) = &link_href {
+                if let Some(href) = link_stack.last() {
                     marks.push(link_mark(href));
                 }
                 inline_buf.push(json!({ "type": "text", "text": t.as_ref(), "marks": marks }));
@@ -381,7 +413,11 @@ pub(crate) fn markdown_to_adf(text: &str) -> Value {
             Event::Rule => {
                 flush_list_item_inline_as_paragraph(&mut inline_buf, &mut block_stack);
                 flush_inline(&mut inline_buf, &mut block_stack, &mut doc_content);
-                doc_content.push(json!({ "type": "rule" }));
+                push_block(
+                    json!({ "type": "rule" }),
+                    &mut block_stack,
+                    &mut doc_content,
+                );
             }
 
             Event::InlineHtml(_) => {}
@@ -485,19 +521,7 @@ pub(crate) fn adf_to_text(adf: &Value) -> String {
 /// Used to populate `WorkItem.body_lossy` so callers prefer `BodyPatch::Append`
 /// over full read-modify-write replacement.
 pub(crate) fn adf_is_lossy(adf: &Value) -> bool {
-    const LOSSLESS_NODES: &[&str] = &[
-        "doc",
-        "paragraph",
-        "heading",
-        "text",
-        "hardBreak",
-        "bulletList",
-        "orderedList",
-        "listItem",
-        "blockquote",
-        "codeBlock",
-        "rule",
-    ];
+    const LOSSLESS_NODES: &[&str] = &["doc", "paragraph", "text", "hardBreak"];
 
     fn check(value: &Value) -> bool {
         match value {
@@ -533,15 +557,23 @@ pub(crate) fn append_markdown_to_adf(existing: Option<&Value>, markdown: &str) -
         .cloned()
         .unwrap_or_default();
 
-    if let Some(existing_doc) = existing
-        && existing_doc.get("type").and_then(Value::as_str) == Some("doc")
-    {
-        let mut doc = existing_doc.clone();
-        if let Some(obj) = doc.as_object_mut() {
-            let content = obj
-                .entry("content")
-                .or_insert_with(|| Value::Array(Vec::new()));
-            if let Some(arr) = content.as_array_mut() {
+    if let Some(existing_doc) = existing {
+        if existing_doc.get("type").and_then(Value::as_str) == Some("doc") {
+            let mut doc = existing_doc.clone();
+            if let Some(obj) = doc.as_object_mut() {
+                let content = obj
+                    .entry("content")
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = content.as_array_mut() {
+                    arr.extend(new_blocks);
+                    return doc;
+                }
+            }
+        } else if let Value::String(prev) = existing_doc
+            && !prev.is_empty()
+        {
+            let mut doc = markdown_to_adf(prev);
+            if let Some(arr) = doc.get_mut("content").and_then(Value::as_array_mut) {
                 arr.extend(new_blocks);
                 return doc;
             }
@@ -660,5 +692,66 @@ mod tests {
         assert_eq!(blocks[0]["type"], "panel");
         assert_eq!(blocks[1]["type"], "paragraph");
         assert_eq!(blocks[1]["content"][0]["text"], "Appended note");
+    }
+
+    #[test]
+    fn adf_is_lossy_flags_structured_blocks() {
+        for md in [
+            "# Heading",
+            "- item",
+            "1. item",
+            "> quote",
+            "```rs\nfn main() {}\n```",
+            "---",
+            "**bold**",
+            "[link](https://example.com)",
+        ] {
+            let adf = markdown_to_adf(md);
+            assert!(adf_is_lossy(&adf), "expected lossy for markdown: {md}");
+        }
+        let plain = json!({
+            "type": "doc",
+            "version": 1,
+            "content": [{
+                "type": "paragraph",
+                "content": [
+                    { "type": "text", "text": "a" },
+                    { "type": "hardBreak" },
+                    { "type": "text", "text": "b" }
+                ]
+            }]
+        });
+        assert!(!adf_is_lossy(&plain));
+    }
+
+    #[test]
+    fn markdown_to_adf_handles_altless_image_nested_links_rule_and_string_append() {
+        let img = markdown_to_adf("![](https://example.com/pic.png)");
+        assert_eq!(
+            img["content"][0]["content"][0],
+            json!({
+                "type": "text",
+                "text": "https://example.com/pic.png",
+                "marks": [{ "type": "link", "attrs": { "href": "https://example.com/pic.png" } }]
+            })
+        );
+
+        let linked_img = markdown_to_adf("[![alt](https://img.test/a.png)](https://example.com)");
+        let marks = linked_img["content"][0]["content"][0]["marks"]
+            .as_array()
+            .unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0]["type"], "link");
+
+        let quoted_rule = markdown_to_adf("> hello\n>\n> ---\n>\n> world");
+        let bq_content = quoted_rule["content"][0]["content"].as_array().unwrap();
+        assert!(bq_content.iter().any(|n| n["type"] == "rule"));
+        assert_eq!(quoted_rule["content"].as_array().unwrap().len(), 1);
+
+        let appended = append_markdown_to_adf(Some(&json!("Existing text")), "New line");
+        let blocks = appended["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["content"][0]["text"], "Existing text");
+        assert_eq!(blocks[1]["content"][0]["text"], "New line");
     }
 }

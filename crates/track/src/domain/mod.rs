@@ -21,7 +21,9 @@ pub use admin::{
     CreateBundleValue, CreateCustomField, CreateProject, CustomFieldDefinition, CustomFieldType,
 };
 pub use doc::{
-    Attachment, AttachmentUpload, AttachmentUploadFile, CreateDoc, DocPatch, DocRef, Document,
+    ATTACHMENT_BLOCK_END, ATTACHMENT_BLOCK_START, Attachment, AttachmentUpload,
+    AttachmentUploadFile, CreateDoc, DocPatch, DocRef, Document, ManagedAttachmentEntry,
+    ManagedAttachments, base64_encode,
 };
 pub use error::{
     DomainError, DomainResult, ErrorCode, FieldProblem, STATE_FIELD_ALIASES, ValidationReport,
@@ -34,14 +36,17 @@ pub use item::{
 };
 pub use mutation::{
     AttributeInput, BodyPatch, CreateWorkItem, LabelPatch, Patch, TransitionRequest,
-    TransitionTarget, WorkItemPatch,
+    TransitionTarget, WorkItemPatch, check_expected_version,
 };
 pub use plan::{
     DeclarativePlan, DedupeAction, DedupeQuery, DedupeSpec, PLAN_VERSION, PlanDefaults, PlanOp,
-    PlanOpOutcome, PlanOutput, PlanSummary, ResolvedPlanOp, ResumeJournal,
+    PlanOpOutcome, PlanOpStatus, PlanOutput, PlanSummary, ResolvedPlanOp, ResumeJournal,
+    expand_refs_in_text, extract_text_refs,
 };
 pub use query::{
-    AssigneeFilter, Capped, FilterSpec, Page, PageReq, QueryInput, SortOrder, WorkflowQueryDef,
+    AssigneeFilter, Capped, DEFAULT_MAX_RESULTS, FilterSpec, MAX_PAGES, NumberedPage, Page,
+    PageReq, QueryInput, RawPage, SortOrder, WindowPage, WorkflowQueryDef, fetch_cursor_pages,
+    fetch_pages_to_end, fetch_window, paginate_numbered_pages, parse_offset_cursor,
 };
 pub use schema::{
     FieldSchemaDef, FieldValueType, KindSchemaDef, Project, ProjectSchema, StatusSchemaDef,

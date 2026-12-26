@@ -331,67 +331,398 @@ impl LinearConfig {
     }
 }
 
-fn map_youtrack_env_key(key: &str) -> Option<&'static str> {
-    match key.to_ascii_lowercase().as_str() {
-        "url" => Some("youtrack.url"),
-        "token" => Some("youtrack.token"),
-        _ => None,
+/// Declarative descriptor for one supported `.track.toml` configuration key.
+pub(crate) struct ConfigKeySpec {
+    pub key: &'static str,
+    pub env_prefix: &'static str,
+    pub env_suffix: &'static str,
+    pub value_type: &'static str,
+    pub description: &'static str,
+    pub secret: bool,
+    pub get: fn(&Config) -> Option<String>,
+    pub set: fn(&mut Config, &str) -> Result<()>,
+}
+
+impl ConfigKeySpec {
+    /// `value` as safe to print: secrets are replaced by `HIDDEN_SECRET`.
+    pub fn displayed<'a>(&self, value: &'a str, hidden: &'a str) -> &'a str {
+        if self.secret { hidden } else { value }
     }
 }
 
-fn map_jira_env_key(key: &str) -> Option<&'static str> {
-    match key.to_ascii_lowercase().as_str() {
-        "url" => Some("jira.url"),
-        "email" => Some("jira.email"),
-        "token" => Some("jira.token"),
-        "confluence_url" => Some("jira.confluence.url"),
-        "confluence_email" => Some("jira.confluence.email"),
-        "confluence_token" => Some("jira.confluence.token"),
-        "confluence_disabled" => Some("jira.confluence.disabled"),
-        _ => None,
-    }
+fn parse_bool_setting(key: &str, value: &str) -> Result<bool> {
+    value.parse().map_err(|_| {
+        crate::errors::CliError::new(
+            crate::errors::CliCode::InvalidInput,
+            format!("Invalid {key} '{value}'. Valid: true, false"),
+        )
+        .into()
+    })
 }
 
-fn map_github_env_key(key: &str) -> Option<&'static str> {
-    match key.to_ascii_lowercase().as_str() {
-        "token" => Some("github.token"),
-        "owner" => Some("github.owner"),
-        "repo" => Some("github.repo"),
-        "api_url" => Some("github.api_url"),
-        _ => None,
-    }
+fn set_backend(cfg: &mut Config, value: &str) -> Result<()> {
+    use clap::ValueEnum;
+    let backend = Backend::from_str(value, true).map_err(|_| {
+        crate::errors::CliError::new(
+            crate::errors::CliCode::InvalidInput,
+            format!("Invalid backend '{value}'. Valid: {}", Backend::spellings()),
+        )
+    })?;
+    cfg.backend = Some(backend);
+    Ok(())
 }
 
-fn map_gitlab_env_key(key: &str) -> Option<&'static str> {
-    match key.to_ascii_lowercase().as_str() {
-        "token" => Some("gitlab.token"),
-        "url" => Some("gitlab.url"),
-        "project_id" => Some("gitlab.project_id"),
-        "namespace" => Some("gitlab.namespace"),
-        _ => None,
-    }
+fn confluence_mut(cfg: &mut Config) -> &mut JiraConfluenceConfig {
+    cfg.jira.confluence.get_or_insert_with(Default::default)
 }
 
-fn map_linear_env_key(key: &str) -> Option<&'static str> {
-    match key.to_ascii_lowercase().as_str() {
-        "token" => Some("linear.token"),
-        "api_url" => Some("linear.api_url"),
-        "url" => Some("linear.url"),
-        "default_team" => Some("linear.default_team"),
-        "default_project" => Some("linear.default_linear_project"),
-        _ => None,
-    }
+macro_rules! str_key {
+    ($key:literal, $prefix:literal, $suffix:literal, $desc:literal, $secret:expr, $($field:ident).+) => {
+        ConfigKeySpec {
+            key: $key,
+            env_prefix: $prefix,
+            env_suffix: $suffix,
+            value_type: "string",
+            description: $desc,
+            secret: $secret,
+            get: |c| c.$($field).+.clone(),
+            set: |c, v| {
+                c.$($field).+ = Some(v.to_string());
+                Ok(())
+            },
+        }
+    };
 }
 
-type EnvKeyMapper = fn(&str) -> Option<&'static str>;
+macro_rules! conf_key {
+    ($key:literal, $suffix:literal, $desc:literal, $secret:expr, $field:ident) => {
+        ConfigKeySpec {
+            key: $key,
+            env_prefix: "JIRA_",
+            env_suffix: $suffix,
+            value_type: "string",
+            description: $desc,
+            secret: $secret,
+            get: |c| c.jira.confluence.as_ref().and_then(|cf| cf.$field.clone()),
+            set: |c, v| {
+                confluence_mut(c).$field = Some(v.to_string());
+                Ok(())
+            },
+        }
+    };
+}
 
-const BACKEND_ENV_PREFIXES: [(&str, EnvKeyMapper); 5] = [
-    ("YOUTRACK_", map_youtrack_env_key),
-    ("JIRA_", map_jira_env_key),
-    ("GITHUB_", map_github_env_key),
-    ("GITLAB_", map_gitlab_env_key),
-    ("LINEAR_", map_linear_env_key),
+/// All documented configuration keys, grouped with top-level keys first and each
+/// section contiguous so `track config show` emits one header per section.
+pub(crate) const CONFIG_KEYS: &[ConfigKeySpec] = &[
+    ConfigKeySpec {
+        key: "backend",
+        env_prefix: "TRACKER_",
+        env_suffix: "BACKEND",
+        value_type: "youtrack | jira | github | gitlab | linear",
+        description: "Default backend to use",
+        secret: false,
+        get: |c| c.backend.map(|b| b.to_string()),
+        set: set_backend,
+    },
+    str_key!("url", "TRACKER_", "URL", "Tracker instance URL", false, url),
+    str_key!("token", "TRACKER_", "TOKEN", "API token", true, token),
+    str_key!(
+        "email",
+        "TRACKER_",
+        "EMAIL",
+        "Email for authentication (required for Jira)",
+        false,
+        email
+    ),
+    str_key!(
+        "default_project",
+        "TRACKER_",
+        "DEFAULT_PROJECT",
+        "Default project shortName (e.g., \"PROJ\")",
+        false,
+        default_project
+    ),
+    ConfigKeySpec {
+        key: "system_certs",
+        env_prefix: "TRACKER_",
+        env_suffix: "SYSTEM_CERTS",
+        value_type: "true | false",
+        description: "Also trust the operating system's certificates for HTTPS (for proxies that inspect HTTPS)",
+        secret: false,
+        get: |c| c.system_certs.map(|enabled| enabled.to_string()),
+        set: |c, v| {
+            c.system_certs = Some(parse_bool_setting("system_certs", v)?);
+            Ok(())
+        },
+    },
+    str_key!(
+        "youtrack.url",
+        "YOUTRACK_",
+        "URL",
+        "YouTrack-specific URL (overrides 'url' when backend=youtrack)",
+        false,
+        youtrack.url
+    ),
+    str_key!(
+        "youtrack.token",
+        "YOUTRACK_",
+        "TOKEN",
+        "YouTrack-specific token",
+        true,
+        youtrack.token
+    ),
+    str_key!(
+        "jira.url",
+        "JIRA_",
+        "URL",
+        "Jira-specific URL (overrides 'url' when backend=jira)",
+        false,
+        jira.url
+    ),
+    str_key!(
+        "jira.email",
+        "JIRA_",
+        "EMAIL",
+        "Jira-specific email",
+        false,
+        jira.email
+    ),
+    str_key!(
+        "jira.token",
+        "JIRA_",
+        "TOKEN",
+        "Jira-specific token",
+        true,
+        jira.token
+    ),
+    conf_key!(
+        "jira.confluence.url",
+        "CONFLUENCE_URL",
+        "Confluence base URL (defaults to Jira URL)",
+        false,
+        url
+    ),
+    conf_key!(
+        "jira.confluence.email",
+        "CONFLUENCE_EMAIL",
+        "Confluence-specific email (defaults to Jira email)",
+        false,
+        email
+    ),
+    conf_key!(
+        "jira.confluence.token",
+        "CONFLUENCE_TOKEN",
+        "Confluence-specific API token (defaults to Jira token)",
+        true,
+        token
+    ),
+    ConfigKeySpec {
+        key: "jira.confluence.disabled",
+        env_prefix: "JIRA_",
+        env_suffix: "CONFLUENCE_DISABLED",
+        value_type: "true | false",
+        description: "Disable Confluence knowledge base integration for Jira",
+        secret: false,
+        get: |c| {
+            c.jira
+                .confluence
+                .as_ref()
+                .and_then(|cf| cf.disabled)
+                .map(|b| b.to_string())
+        },
+        set: |c, v| {
+            confluence_mut(c).disabled = Some(parse_bool_setting("jira.confluence.disabled", v)?);
+            Ok(())
+        },
+    },
+    str_key!(
+        "github.token",
+        "GITHUB_",
+        "TOKEN",
+        "GitHub personal access token",
+        true,
+        github.token
+    ),
+    str_key!(
+        "github.owner",
+        "GITHUB_",
+        "OWNER",
+        "GitHub repository owner (user or organization)",
+        false,
+        github.owner
+    ),
+    str_key!(
+        "github.repo",
+        "GITHUB_",
+        "REPO",
+        "GitHub repository name",
+        false,
+        github.repo
+    ),
+    str_key!(
+        "github.api_url",
+        "GITHUB_",
+        "API_URL",
+        "GitHub API URL (defaults to https://api.github.com)",
+        false,
+        github.api_url
+    ),
+    str_key!(
+        "gitlab.token",
+        "GITLAB_",
+        "TOKEN",
+        "GitLab personal access token",
+        true,
+        gitlab.token
+    ),
+    str_key!(
+        "gitlab.url",
+        "GITLAB_",
+        "URL",
+        "GitLab instance URL (e.g., https://gitlab.com)",
+        false,
+        gitlab.url
+    ),
+    str_key!(
+        "gitlab.project_id",
+        "GITLAB_",
+        "PROJECT_ID",
+        "GitLab numeric project ID",
+        false,
+        gitlab.project_id
+    ),
+    str_key!(
+        "gitlab.namespace",
+        "GITLAB_",
+        "NAMESPACE",
+        "GitLab namespace/group path",
+        false,
+        gitlab.namespace
+    ),
+    str_key!(
+        "linear.token",
+        "LINEAR_",
+        "TOKEN",
+        "Linear personal API key (env alias: LINEAR_API_KEY)",
+        true,
+        linear.token
+    ),
+    str_key!(
+        "linear.api_url",
+        "LINEAR_",
+        "API_URL",
+        "Linear GraphQL API URL (defaults to https://api.linear.app/graphql)",
+        false,
+        linear.api_url
+    ),
+    str_key!(
+        "linear.url",
+        "LINEAR_",
+        "URL",
+        "Linear workspace URL used by 'track open'",
+        false,
+        linear.url
+    ),
+    str_key!(
+        "linear.default_team",
+        "LINEAR_",
+        "DEFAULT_TEAM",
+        "Default Linear team key/name/id",
+        false,
+        linear.default_team
+    ),
+    str_key!(
+        "linear.default_linear_project",
+        "LINEAR_",
+        "DEFAULT_PROJECT",
+        "Default Linear project association for issue create",
+        false,
+        linear.default_linear_project
+    ),
 ];
+
+pub(crate) fn find_config_key(key: &str) -> Option<&'static ConfigKeySpec> {
+    CONFIG_KEYS.iter().find(|spec| spec.key == key)
+}
+
+fn strip_ascii_prefix<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
+    key.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+        .then(|| &key[prefix.len()..])
+}
+
+fn merge_tracker_env_vars<I>(root: &mut toml::Table, vars: I)
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    let mut backend_overrides: Vec<(&'static str, String)> = Vec::new();
+    let mut tracker_email: Option<String> = None;
+    let mut has_jira_email_env = false;
+    let mut has_linear_token_env = false;
+    let mut linear_api_key: Option<String> = None;
+
+    for (raw_key, raw_value) in vars {
+        let Some(key) = raw_key.to_str() else {
+            continue;
+        };
+        let Some(value) = raw_value.to_str() else {
+            continue;
+        };
+        if value.trim().is_empty() {
+            continue;
+        }
+
+        if let Some(suffix) = strip_ascii_prefix(key, "LINEAR_")
+            && suffix.eq_ignore_ascii_case("API_KEY")
+        {
+            linear_api_key = Some(value.to_string());
+            continue;
+        }
+
+        for spec in CONFIG_KEYS {
+            if let Some(suffix) = strip_ascii_prefix(key, spec.env_prefix)
+                && suffix.eq_ignore_ascii_case(spec.env_suffix)
+            {
+                if spec.env_prefix == "TRACKER_" {
+                    if spec.key == "email" {
+                        tracker_email = Some(value.to_string());
+                    }
+                    root.insert(spec.key.to_string(), toml::Value::String(value.to_string()));
+                } else {
+                    if spec.key == "jira.email" {
+                        has_jira_email_env = true;
+                    } else if spec.key == "linear.token" {
+                        has_linear_token_env = true;
+                    }
+                    backend_overrides.push((spec.key, value.to_string()));
+                }
+                break;
+            }
+        }
+    }
+
+    // Preserve TRACKER_EMAIL precedence over file `[jira].email` without
+    // falsely creating a `[jira]` section when none exists.
+    if let Some(email) = tracker_email
+        && !has_jira_email_env
+        && root
+            .get("jira")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|t| t.contains_key("email"))
+    {
+        insert_dotted_string(root, "jira.email", email);
+    }
+
+    if !has_linear_token_env && let Some(api_key) = linear_api_key {
+        backend_overrides.push(("linear.token", api_key));
+    }
+
+    for (dotted, value) in backend_overrides {
+        insert_dotted_string(root, dotted, value);
+    }
+}
 
 fn merge_toml_tables(dst: &mut toml::Table, src: toml::Table) {
     for (k, v) in src {
@@ -459,27 +790,7 @@ impl Config {
             }
         }
 
-        // Single pass over process environment variables (replaces 6 full-env scans).
-        let mut backend_overrides: Vec<(&'static str, String)> = Vec::new();
-        for (key, value) in std::env::vars() {
-            if key.len() > 8 && key[..8].eq_ignore_ascii_case("TRACKER_") {
-                let field = key[8..].to_ascii_lowercase();
-                root.insert(field, toml::Value::String(value));
-                continue;
-            }
-            for &(prefix, map_key) in &BACKEND_ENV_PREFIXES {
-                if key.len() > prefix.len()
-                    && key[..prefix.len()].eq_ignore_ascii_case(prefix)
-                    && let Some(mapped) = map_key(&key[prefix.len()..])
-                {
-                    backend_overrides.push((mapped, value));
-                    break;
-                }
-            }
-        }
-        for (dotted, value) in backend_overrides {
-            insert_dotted_string(&mut root, dotted, value);
-        }
+        merge_tracker_env_vars(&mut root, std::env::vars_os());
 
         toml::Value::Table(root)
             .try_into::<Config>()
@@ -623,7 +934,7 @@ impl Config {
                 "{backend_name} URL not configured. Set via --url, TRACKER_URL env var, or config file. No config file yet? Run 'track init' to create one."
             ));
         }
-        if self.token.is_none() {
+        if self.token.as_deref().is_none_or(|t| t.trim().is_empty()) {
             if backend == Backend::GitHub {
                 return Err(anyhow!(
                     "GitHub token is not configured. Set it with 'track config set github.token <TOKEN>', set GITHUB_TOKEN, or pass --token."
@@ -703,46 +1014,42 @@ impl Config {
         Ok(Some(config))
     }
 
-    pub fn update_default_project(project_key: &str) -> Result<()> {
-        let path = local_track_config_path()?;
-        if let Some(mut config) = Self::load_local_track_toml()? {
+    pub fn update_default_project(project_key: &str, explicit_config: Option<&Path>) -> Result<()> {
+        let path = match explicit_config {
+            Some(p) => p.to_path_buf(),
+            None => local_track_config_path()?,
+        };
+        if let Some(mut config) = Self::load_from_path(&path)? {
             config.default_project = Some(project_key.to_string());
             config.save(&path)?;
             Ok(())
         } else {
             Err(anyhow!(
-                "No .track.toml found. Run 'track init' first, or create the file manually."
+                "No {} found. Run 'track init' first, or create the file manually.",
+                path.display()
             ))
         }
     }
 
-    pub fn update_backend(backend: Backend) -> Result<()> {
-        let path = local_track_config_path()?;
-        if let Some(mut config) = Self::load_local_track_toml()? {
+    pub fn update_backend(backend: Backend, explicit_config: Option<&Path>) -> Result<()> {
+        let path = match explicit_config {
+            Some(p) => p.to_path_buf(),
+            None => local_track_config_path()?,
+        };
+        if let Some(mut config) = Self::load_from_path(&path)? {
             config.backend = Some(backend);
             config.save(&path)?;
             Ok(())
         } else {
             Err(anyhow!(
-                "No .track.toml found. Run 'track init' first, or create the file manually."
+                "No {} found. Run 'track init' first, or create the file manually.",
+                path.display()
             ))
         }
     }
 
     pub fn get_backend(&self) -> Backend {
         self.backend.unwrap_or_default()
-    }
-
-    pub fn link_mappings_for(&self, backend: Backend) -> &HashMap<String, String> {
-        static NO_MAPPINGS: std::sync::LazyLock<HashMap<String, String>> =
-            std::sync::LazyLock::new(HashMap::new);
-        match backend {
-            Backend::YouTrack => &self.youtrack.link_mappings,
-            Backend::Jira => &self.jira.link_mappings,
-            Backend::GitHub => &NO_MAPPINGS,
-            Backend::GitLab => &self.gitlab.link_mappings,
-            Backend::Linear => &self.linear.link_mappings,
-        }
     }
 }
 
@@ -916,7 +1223,11 @@ pub fn require_valid_workflow_pack(explicit: Option<&Path>) -> Result<Option<Loa
     match load_workflow_pack(explicit)? {
         WorkflowPackState::None => Ok(None),
         WorkflowPackState::Valid(loaded) => Ok(Some(loaded)),
-        WorkflowPackState::Invalid { errors, .. } => Err(anyhow!("{}", errors.join("\n"))),
+        WorkflowPackState::Invalid { errors, .. } => Err(crate::errors::CliError::new(
+            crate::errors::CliCode::InvalidInput,
+            errors.join("\n"),
+        )
+        .into()),
     }
 }
 
@@ -1237,5 +1548,91 @@ disabled = false
         let conf = cfg.jira.confluence.as_ref().unwrap();
         assert_eq!(conf.url.as_deref(), Some("https://acme.atlassian.net/wiki"));
         assert_eq!(conf.disabled, Some(false));
+    }
+
+    #[test]
+    fn merge_tracker_env_vars_handles_utf8_allowlist_email_and_linear_alias() {
+        use std::ffi::OsString;
+
+        let mut root: toml::Table = toml::from_str(
+            r#"
+[jira]
+email = "file@acme.com"
+"#,
+        )
+        .unwrap();
+
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut vars = vec![
+            // Multibyte UTF-8 key where byte 8 is mid-char (must not panic).
+            (OsString::from("ééééX"), OsString::from("boom")),
+            // Unknown TRACKER_* key must not clobber `[github]`.
+            (OsString::from("TRACKER_GITHUB"), OsString::from("oops")),
+            // Empty / whitespace values are ignored.
+            (OsString::from("TRACKER_URL"), OsString::from("   ")),
+            // TRACKER_EMAIL overrides file [jira].email.
+            (
+                OsString::from("TRACKER_EMAIL"),
+                OsString::from("env@acme.com"),
+            ),
+            // LINEAR_API_KEY alias maps to linear.token when LINEAR_TOKEN is unset.
+            (
+                OsString::from("LINEAR_API_KEY"),
+                OsString::from("lin_key_1"),
+            ),
+        ];
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            vars.push((OsString::from_vec(vec![0xff, 0xfe]), OsString::from("x")));
+            vars.push((
+                OsString::from("TRACKER_TOKEN"),
+                OsString::from_vec(vec![0xff]),
+            ));
+        }
+
+        merge_tracker_env_vars(&mut root, vars);
+        let cfg: Config = toml::Value::Table(root.clone()).try_into().unwrap();
+        assert!(cfg.url.is_none());
+        assert!(cfg.token.is_none());
+        assert_eq!(cfg.linear.token.as_deref(), Some("lin_key_1"));
+        assert_eq!(
+            cfg.clone().for_backend(Backend::Jira).email.as_deref(),
+            Some("env@acme.com")
+        );
+
+        // LINEAR_TOKEN takes precedence over LINEAR_API_KEY regardless of order.
+        merge_tracker_env_vars(
+            &mut root,
+            vec![
+                (
+                    OsString::from("LINEAR_TOKEN"),
+                    OsString::from("lin_primary"),
+                ),
+                (
+                    OsString::from("LINEAR_API_KEY"),
+                    OsString::from("lin_alias"),
+                ),
+            ],
+        );
+        let cfg2: Config = toml::Value::Table(root).try_into().unwrap();
+        assert_eq!(cfg2.linear.token.as_deref(), Some("lin_primary"));
+    }
+
+    #[test]
+    fn validate_rejects_empty_and_blank_tokens() {
+        let blank = Config {
+            url: Some("https://acme.example".into()),
+            token: Some("   ".into()),
+            ..Default::default()
+        };
+        assert!(blank.validate(Backend::YouTrack).is_err());
+
+        let empty = Config {
+            url: Some("https://acme.example".into()),
+            token: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(empty.validate(Backend::YouTrack).is_err());
     }
 }

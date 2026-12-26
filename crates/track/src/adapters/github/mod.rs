@@ -2,11 +2,12 @@
 //!
 //! Implements [`Backend`], [`CorePort`], [`GraphPort`] (GitHub sub-issues),
 //! [`KnowledgePort`] (pure-Rust `git` CLI [`GitHubWiki`]), [`HistoryPort`]
-//! (issue timeline events), and [`LabelWritePort`]. Leaves `as_deletable()`,
-//! `as_attachments()`, `as_batch()`, and `as_schema_admin()` as `None`.
+//! (issue timeline events), [`DocAttachmentPort`] (wiki `.track-attachments/`),
+//! and [`LabelWritePort`]. Leaves `as_deletable()`, `as_attachments()`,
+//! `as_batch()`, and `as_schema_admin()` as `None`.
 
 mod convert;
-pub mod wiki;
+pub(crate) mod wiki;
 
 #[cfg(test)]
 mod tests;
@@ -18,20 +19,21 @@ use std::sync::OnceLock;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use ureq::RequestBuilder;
 use ureq::typestate::{WithBody, WithoutBody};
-use ureq::{Agent, RequestBuilder};
 
-use crate::adapters::http::{self, RawPage, Response, fetch_pages_to_end, read_json};
+use crate::adapters::http::{self, AuthedHttp, RawPage, Response, fetch_pages_to_end};
+use crate::domain::query::{NumberedPage, paginate_numbered_pages, parse_offset_cursor};
 use crate::domain::{
-    ActorRef, BodyPatch, Comment, CreateDoc, CreateWorkItem, DocPatch, DocRef, Document,
-    DomainError, DomainResult, FieldProblem, HistoryEvent, LabelPatch, LabelRef, LinkTypeDef, Page,
-    PageReq, Patch, Project, ProjectRef, ProjectSchema, QueryInput, Relation, RelationKind,
-    TransitionRequest, UpsertLabel, ValidationReport, WorkItem, WorkItemPatch,
-    unicode_eq_ignore_case,
+    ActorRef, Attachment, AttachmentUpload, BodyPatch, Comment, CreateDoc, CreateWorkItem,
+    DocPatch, DocRef, Document, DomainError, DomainResult, FieldProblem, HistoryEvent, LabelRef,
+    LinkTypeDef, Page, PageReq, Patch, Project, ProjectRef, ProjectSchema, QueryInput, Relation,
+    RelationKind, TransitionRequest, UpsertLabel, ValidationReport, WorkItem, WorkItemPatch,
+    check_expected_version, unicode_eq_ignore_case,
 };
 use crate::ports::{
-    Backend, Capabilities, CorePort, FilterCaps, GraphPort, HistoryPort, KnowledgePort,
-    LabelWritePort,
+    Backend, Capabilities, CorePort, DocAttachmentPort, FilterCaps, GraphPort, HistoryPort,
+    KnowledgePort, LabelWritePort,
 };
 
 use convert::{
@@ -42,8 +44,7 @@ use convert::{
     github_project_schema, github_repo_to_project, github_timeline_to_events, github_user_to_actor,
     parse_repo_from_api_url, resolve_transition_target,
 };
-use wiki::slugify;
-pub use wiki::{GitHubWiki, WikiAttachment, WikiPage};
+use wiki::{GitHubWiki, WikiAttachment, WikiPage, slugify};
 
 /// Media type GitHub recommends for REST API requests.
 const GITHUB_ACCEPT: &str = "application/vnd.github+json";
@@ -94,7 +95,7 @@ fn github_capabilities() -> Capabilities {
             ready_dag: false,
         },
         deletable_items: false,
-        relation_kinds: BTreeSet::from([RelationKind::ParentOf]),
+        relation_kinds: BTreeSet::from([RelationKind::ParentOf, RelationKind::ChildOf]),
         unlink: true,
         knowledge_base: true,
         knowledge_hierarchy: true,
@@ -102,16 +103,31 @@ fn github_capabilities() -> Capabilities {
         history: true,
         item_attachments: false,
         comment_attachments: false,
+        doc_attachments: true,
         atomic_batch: false,
         label_write: true,
         schema_ddl: false,
-        optimistic_locking: false,
+        optimistic_locking: true,
+    }
+}
+
+fn map_item_not_found(err: DomainError, key: &str) -> DomainError {
+    match err {
+        DomainError::Api { status: 404, .. } => DomainError::ItemNotFound(key.to_string()),
+        other => other,
+    }
+}
+
+fn map_project_not_found(err: DomainError, project: &str) -> DomainError {
+    match err {
+        DomainError::Api { status: 404, .. } => DomainError::ProjectNotFound(project.to_string()),
+        other => other,
     }
 }
 
 /// Outbound adapter for GitHub Issues REST API and GitHub Wikis.
 pub struct GitHubAdapter {
-    agent: Agent,
+    http: AuthedHttp,
     base_url: String,
     owner: String,
     repo: String,
@@ -140,8 +156,24 @@ impl GitHubAdapter {
         token: &str,
         use_system_certs: bool,
     ) -> Self {
+        let auth_value = if token.is_empty() {
+            String::new()
+        } else {
+            format!("Bearer {token}")
+        };
+        let secrets = if token.is_empty() {
+            Vec::new()
+        } else {
+            vec![token.to_string(), auth_value.clone()]
+        };
         Self {
-            agent: http::agent(use_system_certs),
+            http: AuthedHttp::new(
+                http::agent(use_system_certs),
+                "Authorization",
+                auth_value,
+                secrets,
+                error_message,
+            ),
             base_url: base_url.trim_end_matches('/').to_string(),
             owner: owner.to_string(),
             repo: repo.to_string(),
@@ -157,16 +189,8 @@ impl GitHubAdapter {
         self
     }
 
-    pub fn owner(&self) -> &str {
-        &self.owner
-    }
-
-    pub fn repo(&self) -> &str {
-        &self.repo
-    }
-
     /// Lazily initialized [`GitHubWiki`] manager for this repository.
-    pub fn wiki(&self) -> &GitHubWiki {
+    pub(crate) fn wiki(&self) -> &GitHubWiki {
         self.wiki
             .get_or_init(|| GitHubWiki::new(&self.base_url, &self.owner, &self.repo, &self.token))
     }
@@ -175,22 +199,54 @@ impl GitHubAdapter {
         project_key.eq_ignore_ascii_case(&format!("{}/{}", self.owner, self.repo))
     }
 
+    fn repo_matches(owner: &str, repo: &str, target_owner: &str, target_repo: &str) -> bool {
+        owner.eq_ignore_ascii_case(target_owner) && repo.eq_ignore_ascii_case(target_repo)
+    }
+
+    fn resolve_repo_pair(&self, project_key: Option<&str>) -> (String, String) {
+        match project_key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(proj) => match proj.split_once('/') {
+                Some((owner, repo)) if !owner.is_empty() && !repo.is_empty() => {
+                    (owner.to_string(), repo.to_string())
+                }
+                _ => (self.owner.clone(), proj.to_string()),
+            },
+            None => (self.owner.clone(), self.repo.clone()),
+        }
+    }
+
+    fn resolve_issue_number_for_repo(
+        &self,
+        key: &str,
+        expected_owner: &str,
+        expected_repo: &str,
+    ) -> DomainResult<u64> {
+        let (repo_opt, number) = parse_issue_key(key)?;
+        if let Some((owner, repo)) = repo_opt
+            && !Self::repo_matches(&owner, &repo, expected_owner, expected_repo)
+        {
+            return Err(DomainError::InvalidInput(format!(
+                "Issue '{key}' belongs to '{owner}/{repo}', not target repository '{expected_owner}/{expected_repo}'"
+            )));
+        }
+        Ok(number)
+    }
+
+    fn resolve_configured_issue_number(&self, key: &str) -> DomainResult<u64> {
+        self.resolve_issue_number_for_repo(key, &self.owner, &self.repo)
+    }
+
+    fn repo_url_for(&self, owner: &str, repo: &str, path: &str) -> String {
+        format!("{}/repos/{owner}/{repo}{path}", self.base_url)
+    }
+
     fn repo_url(&self, path: &str) -> String {
-        format!(
-            "{}/repos/{}/{}{}",
-            self.base_url, self.owner, self.repo, path
-        )
+        self.repo_url_for(&self.owner, &self.repo, path)
     }
 
     fn scoped_repo_url(&self, project_key: Option<&str>, path: &str) -> String {
-        match project_key.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(proj) if proj.contains('/') => format!("{}/repos/{}{}", self.base_url, proj, path),
-            Some(repo_name) => format!(
-                "{}/repos/{}/{}{}",
-                self.base_url, self.owner, repo_name, path
-            ),
-            None => self.repo_url(path),
-        }
+        let (owner, repo) = self.resolve_repo_pair(project_key);
+        self.repo_url_for(&owner, &repo, path)
     }
 
     fn issues_web_url(&self, repo_path: Option<&str>, number: Option<u64>) -> String {
@@ -206,13 +262,9 @@ impl GitHubAdapter {
         }
     }
 
-    fn auth_header(&self) -> String {
-        format!("Bearer {}", self.token)
-    }
-
     fn with_github_headers<B>(&self, request: RequestBuilder<B>) -> RequestBuilder<B> {
-        request
-            .header("Authorization", &self.auth_header())
+        self.http
+            .authorized(request)
             .header("Accept", GITHUB_ACCEPT)
             .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
     }
@@ -224,20 +276,14 @@ impl GitHubAdapter {
         {
             return Err(rate_limit_error());
         }
-        http::check_response(response, error_message).map_err(|err| match err {
-            DomainError::Api { status, message } => DomainError::Api {
-                status,
-                message: http::without_secret(&message, &self.token),
-            },
-            other => other,
-        })
+        self.http.check_response(response)
     }
 
     fn call(&self, request: RequestBuilder<WithoutBody>) -> DomainResult<Response> {
         let response = self
             .with_github_headers(request)
             .call()
-            .map_err(|err| http::map_ureq_err_redacted(err, &self.token))?;
+            .map_err(|err| self.http.map_err(err))?;
         self.check_response(response)
     }
 
@@ -250,31 +296,31 @@ impl GitHubAdapter {
             .with_github_headers(request)
             .header("Content-Type", "application/json")
             .send_json(body)
-            .map_err(|err| http::map_ureq_err_redacted(err, &self.token))?;
+            .map_err(|err| self.http.map_err(err))?;
         self.check_response(response)
     }
 
     fn delete_json(&self, url: &str, body: &impl Serialize) -> DomainResult<Response> {
         let response = self
-            .with_github_headers(self.agent.delete(url))
+            .with_github_headers(self.http.agent().delete(url))
             .header("Content-Type", "application/json")
             .force_send_body()
             .send_json(body)
-            .map_err(|err| http::map_ureq_err_redacted(err, &self.token))?;
+            .map_err(|err| self.http.map_err(err))?;
         self.check_response(response)
     }
 
     fn get_json<T: DeserializeOwned>(&self, url: &str) -> DomainResult<T> {
-        read_json(self.call(self.agent.get(url))?)
+        self.http.read_json(self.call(self.http.agent().get(url))?)
     }
 
     fn get_json_with_etag<T: DeserializeOwned>(
         &self,
         url: &str,
     ) -> DomainResult<(T, Option<String>)> {
-        let response = self.call(self.agent.get(url))?;
+        let response = self.call(self.http.agent().get(url))?;
         let etag = extract_etag(&response);
-        Ok((read_json(response)?, etag))
+        Ok((self.http.read_json(response)?, etag))
     }
 
     fn get_all_pages<T: DeserializeOwned>(&self, url: &str) -> DomainResult<Vec<T>> {
@@ -292,31 +338,64 @@ impl GitHubAdapter {
 
     // ---- Low-level GitHub REST helpers ----
 
-    fn fetch_issue_raw(&self, number: u64) -> DomainResult<(GitHubIssue, Option<String>)> {
-        self.get_json_with_etag(&self.repo_url(&format!("/issues/{number}")))
-    }
-
-    fn create_issue_raw(
+    fn fetch_issue_raw_in(
         &self,
-        payload: &CreateGitHubIssue,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        key: &str,
     ) -> DomainResult<(GitHubIssue, Option<String>)> {
-        let response = self.send_json(self.agent.post(&self.repo_url("/issues")), payload)?;
-        let etag = extract_etag(&response);
-        Ok((read_json(response)?, etag))
+        self.get_json_with_etag(&self.repo_url_for(owner, repo, &format!("/issues/{number}")))
+            .map_err(|err| map_item_not_found(err, key))
     }
 
-    fn update_issue_raw(
+    fn fetch_issue_raw(
         &self,
         number: u64,
-        payload: &UpdateGitHubIssue,
+        key: &str,
     ) -> DomainResult<(GitHubIssue, Option<String>)> {
-        let response = self.send_json(
-            self.agent
-                .patch(&self.repo_url(&format!("/issues/{number}"))),
-            payload,
-        )?;
+        self.fetch_issue_raw_in(&self.owner, &self.repo, number, key)
+    }
+
+    fn create_issue_raw_in(
+        &self,
+        owner: &str,
+        repo: &str,
+        payload: &CreateGitHubIssue,
+    ) -> DomainResult<(GitHubIssue, Option<String>)> {
+        let project_key = format!("{owner}/{repo}");
+        let response = self
+            .send_json(
+                self.http
+                    .agent()
+                    .post(&self.repo_url_for(owner, repo, "/issues")),
+                payload,
+            )
+            .map_err(|err| map_project_not_found(err, &project_key))?;
         let etag = extract_etag(&response);
-        Ok((read_json(response)?, etag))
+        Ok((self.http.read_json(response)?, etag))
+    }
+
+    fn update_issue_raw_in(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        payload: &UpdateGitHubIssue,
+        key: &str,
+    ) -> DomainResult<(GitHubIssue, Option<String>)> {
+        let response = self
+            .send_json(
+                self.http.agent().patch(&self.repo_url_for(
+                    owner,
+                    repo,
+                    &format!("/issues/{number}"),
+                )),
+                payload,
+            )
+            .map_err(|err| map_item_not_found(err, key))?;
+        let etag = extract_etag(&response);
+        Ok((self.http.read_json(response)?, etag))
     }
 
     fn search_issues_raw(
@@ -345,45 +424,66 @@ impl GitHubAdapter {
         self.get_json(&url)
     }
 
-    fn add_sub_issue(&self, parent_number: u64, child_id: u64) -> DomainResult<()> {
+    fn add_sub_issue_in(
+        &self,
+        owner: &str,
+        repo: &str,
+        parent_number: u64,
+        child_id: u64,
+        parent_key: &str,
+    ) -> DomainResult<()> {
         let body = serde_json::json!({
             "sub_issue_id": child_id,
             "replace_parent": true,
         });
         self.send_json(
-            self.agent
-                .post(&self.repo_url(&format!("/issues/{parent_number}/sub_issues"))),
+            self.http.agent().post(&self.repo_url_for(
+                owner,
+                repo,
+                &format!("/issues/{parent_number}/sub_issues"),
+            )),
             &body,
-        )?;
+        )
+        .map_err(|err| map_item_not_found(err, parent_key))?;
         Ok(())
     }
 
-    fn remove_sub_issue(&self, parent_number: u64, child_id: u64) -> DomainResult<()> {
+    fn remove_sub_issue_in(
+        &self,
+        owner: &str,
+        repo: &str,
+        parent_number: u64,
+        child_id: u64,
+    ) -> DomainResult<()> {
         let body = serde_json::json!({
             "sub_issue_id": child_id,
         });
         self.delete_json(
-            &self.repo_url(&format!("/issues/{parent_number}/sub_issue")),
+            &self.repo_url_for(owner, repo, &format!("/issues/{parent_number}/sub_issue")),
             &body,
         )?;
         Ok(())
     }
 
-    fn resolve_milestone_number(&self, milestone: &str) -> DomainResult<u64> {
+    fn resolve_milestone_number_in(
+        &self,
+        owner: &str,
+        repo: &str,
+        milestone: &str,
+    ) -> DomainResult<u64> {
         let trimmed = milestone.trim();
         if let Ok(number) = trimmed.parse::<u64>() {
             return Ok(number);
         }
         let milestones: Vec<GitHubMilestone> =
-            self.get_all_pages(&self.repo_url("/milestones?state=all"))?;
+            self.get_all_pages(&self.repo_url_for(owner, repo, "/milestones?state=all"))?;
         milestones
             .into_iter()
             .find(|m| unicode_eq_ignore_case(&m.title, trimmed))
             .map(|m| m.number)
             .ok_or_else(|| {
                 DomainError::InvalidInput(format!(
-                    "Milestone '{milestone}' not found in '{}/{}'",
-                    self.owner, self.repo
+                    "Milestone '{milestone}' not found in '{owner}/{repo}'"
                 ))
             })
     }
@@ -395,6 +495,20 @@ impl GitHubAdapter {
             return slug;
         }
         key
+    }
+
+    fn wiki_attachment_to_domain(att: WikiAttachment) -> Attachment {
+        Attachment {
+            id: att.path,
+            name: att.name,
+            size: att.size,
+            mime_type: att.mime_type,
+            url: att.url,
+            created_at: None,
+            author: None,
+            comment_id: None,
+            markdown: Some(att.markdown),
+        }
     }
 
     fn wiki_page_to_document(&self, page: WikiPage, has_children: bool) -> Document {
@@ -451,27 +565,21 @@ impl GitHubAdapter {
         if page_req.limit == 0 {
             return Ok(Page::from_items(Vec::new()));
         }
-        let offset = parse_doc_cursor(page_req.cursor.as_deref())?;
-        let total = pages.len();
+        let offset = parse_offset_cursor(page_req.cursor.as_deref())?;
         let parent_slugs: HashSet<String> = pages.iter().filter_map(|p| p.parent.clone()).collect();
-
-        let items: Vec<Document> = pages
+        let page = Page::paginate_vec(pages, offset, page_req.limit);
+        let items = page
+            .items
             .into_iter()
-            .skip(offset)
-            .take(page_req.limit)
-            .map(|page| {
-                let has_children = parent_slugs.contains(&page.slug);
-                self.wiki_page_to_document(page, has_children)
+            .map(|p| {
+                let has_children = parent_slugs.contains(&p.slug);
+                self.wiki_page_to_document(p, has_children)
             })
             .collect();
-
-        let next_offset = offset.saturating_add(items.len());
-        let next_cursor = (next_offset < total).then(|| next_offset.to_string());
-
         Ok(Page {
             items,
-            next_cursor,
-            total: Some(total as u64),
+            next_cursor: page.next_cursor,
+            total: page.total,
         })
     }
 }
@@ -497,6 +605,10 @@ impl Backend for GitHubAdapter {
         Some(self)
     }
 
+    fn as_doc_attachments(&self) -> Option<&dyn DocAttachmentPort> {
+        Some(self)
+    }
+
     fn as_label_write(&self) -> Option<&dyn LabelWritePort> {
         Some(self)
     }
@@ -512,12 +624,9 @@ impl CorePort for GitHubAdapter {
         let Some(key) = item_key else {
             return Ok(self.issues_web_url(None, None));
         };
-        let number = parse_issue_number(key)?;
-        let repo_path = key
-            .rsplit_once('#')
-            .map(|(repo_path, _)| repo_path)
-            .filter(|repo_path| repo_path.contains('/'));
-        Ok(self.issues_web_url(repo_path, Some(number)))
+        let (repo_opt, number) = parse_issue_key(key)?;
+        let repo_path = repo_opt.map(|(owner, repo)| format!("{owner}/{repo}"));
+        Ok(self.issues_web_url(repo_path.as_deref(), Some(number)))
     }
 
     fn list_projects(&self) -> DomainResult<Vec<Project>> {
@@ -536,12 +645,7 @@ impl CorePort for GitHubAdapter {
         let url = format!("{}/repos/{owner}/{repo}", self.base_url);
         self.get_json::<GitHubRepo>(&url)
             .map(github_repo_to_project)
-            .map_err(|err| match err {
-                DomainError::Api { status: 404, .. } => {
-                    DomainError::ProjectNotFound(key_or_id.to_string())
-                }
-                other => other,
-            })
+            .map_err(|err| map_project_not_found(err, key_or_id))
     }
 
     fn resolve_project_key(&self, identifier: &str) -> DomainResult<String> {
@@ -570,8 +674,8 @@ impl CorePort for GitHubAdapter {
     }
 
     fn get_item(&self, key: &str) -> DomainResult<WorkItem> {
-        let number = parse_issue_number(key)?;
-        let (issue, etag) = self.fetch_issue_raw(number)?;
+        let number = self.resolve_configured_issue_number(key)?;
+        let (issue, etag) = self.fetch_issue_raw(number, key)?;
         if issue.is_pull_request() {
             return Err(DomainError::ItemNotFound(key.to_string()));
         }
@@ -588,80 +692,33 @@ impl CorePort for GitHubAdapter {
         let Some(q) = compiled.q else {
             return Ok(Page::with_total(Vec::new(), 0));
         };
-        if page_req.limit == 0 {
-            return Ok(Page::from_items(Vec::new()));
-        }
-
-        let (mut page, mut in_page_skip, per_page) =
-            parse_page_cursor(page_req.cursor.as_deref(), page_req.limit)?;
-
-        let mut collected = Vec::new();
-        let mut total: Option<u64> = None;
-        let mut next_cursor: Option<String> = None;
-
-        while collected.len() < page_req.limit {
+        paginate_numbered_pages(&page_req, 100, |page, per_page| {
             let result =
                 self.search_issues_raw(&q, compiled.sort, compiled.order, per_page, page)?;
-            if total.is_none() {
-                total = Some(result.total_count);
-            }
             let raw_len = result.items.len();
-            let last_raw_page = raw_len < per_page;
-
-            let filtered: Vec<GitHubIssue> = result
+            let total = Some(result.total_count);
+            let items: Vec<WorkItem> = result
                 .items
                 .into_iter()
                 .filter(|i| !i.is_pull_request())
+                .map(|gh_issue| {
+                    let (item_owner, item_repo) = gh_issue
+                        .extra
+                        .get("repository_url")
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_repo_from_api_url)
+                        .and_then(|path| path.split_once('/'))
+                        .unwrap_or((self.owner.as_str(), self.repo.as_str()));
+                    let item_owner = item_owner.to_string();
+                    let item_repo = item_repo.to_string();
+                    github_issue_to_work_item(gh_issue, &item_owner, &item_repo, None)
+                })
                 .collect();
-
-            if in_page_skip >= filtered.len() {
-                in_page_skip -= filtered.len();
-                page += 1;
-                if last_raw_page {
-                    break;
-                }
-                continue;
-            }
-
-            let need = page_req.limit - collected.len();
-            let available = filtered.len() - in_page_skip;
-            let take = available.min(need);
-
-            for gh_issue in filtered.into_iter().skip(in_page_skip).take(take) {
-                collected.push(github_issue_to_work_item(
-                    gh_issue,
-                    &self.owner,
-                    &self.repo,
-                    None,
-                ));
-            }
-
-            if take < available {
-                next_cursor = Some(format!("{page}:{}:{per_page}", in_page_skip + take));
-                break;
-            }
-
-            in_page_skip = 0;
-            page += 1;
-
-            if last_raw_page {
-                break;
-            }
-
-            if collected.len() >= page_req.limit {
-                let reached_total =
-                    total.is_some_and(|t| ((page - 1) as u64).saturating_mul(per_page as u64) >= t);
-                if !reached_total {
-                    next_cursor = Some(format!("{page}:0:{per_page}"));
-                }
-                break;
-            }
-        }
-
-        Ok(Page {
-            items: collected,
-            next_cursor,
-            total,
+            Ok(NumberedPage {
+                items,
+                raw_len,
+                total,
+            })
         })
     }
 
@@ -677,12 +734,15 @@ impl CorePort for GitHubAdapter {
     fn create_item(&self, cmd: &CreateWorkItem) -> DomainResult<WorkItem> {
         reject_unknown_attributes(cmd.attributes.keys().map(String::as_str))?;
 
+        let (target_owner, target_repo) = self.resolve_repo_pair(Some(&cmd.project_key));
         let milestone = match cmd.milestone.as_deref() {
-            Some(m) => Some(self.resolve_milestone_number(m)?),
+            Some(m) => Some(self.resolve_milestone_number_in(&target_owner, &target_repo, m)?),
             None => None,
         };
         let payload = create_issue_payload(cmd, milestone);
-        let (mut created, mut etag) = self.create_issue_raw(&payload)?;
+        let (mut created, mut etag) =
+            self.create_issue_raw_in(&target_owner, &target_repo, &payload)?;
+        let created_key = format!("{target_owner}/{target_repo}#{}", created.number);
 
         if let Some(ref initial) = cmd.initial_status {
             let (state, state_reason) = resolve_transition_target(initial)?;
@@ -692,7 +752,13 @@ impl CorePort for GitHubAdapter {
                     state_reason: state_reason.map(str::to_string),
                     ..Default::default()
                 };
-                let (updated, new_etag) = self.update_issue_raw(created.number, &update)?;
+                let (updated, new_etag) = self.update_issue_raw_in(
+                    &target_owner,
+                    &target_repo,
+                    created.number,
+                    &update,
+                    &created_key,
+                )?;
                 created = updated;
                 etag = new_etag;
             }
@@ -700,12 +766,19 @@ impl CorePort for GitHubAdapter {
 
         let mut linked_parent_key = None;
         if let Some(ref parent_key) = cmd.parent_key {
-            let parent_number = parse_issue_number(parent_key)?;
-            self.add_sub_issue(parent_number, created.id)?;
-            linked_parent_key = Some(format!("{}/{}#{parent_number}", self.owner, self.repo));
+            let parent_number =
+                self.resolve_issue_number_for_repo(parent_key, &target_owner, &target_repo)?;
+            self.add_sub_issue_in(
+                &target_owner,
+                &target_repo,
+                parent_number,
+                created.id,
+                parent_key,
+            )?;
+            linked_parent_key = Some(format!("{target_owner}/{target_repo}#{parent_number}"));
         }
 
-        let mut item = github_issue_to_work_item(created, &self.owner, &self.repo, etag);
+        let mut item = github_issue_to_work_item(created, &target_owner, &target_repo, etag);
         if item.parent_key.is_none() {
             item.parent_key = linked_parent_key;
         }
@@ -715,56 +788,28 @@ impl CorePort for GitHubAdapter {
     fn patch_item(&self, key: &str, patch: &WorkItemPatch) -> DomainResult<WorkItem> {
         reject_unknown_attributes(patch.attributes.keys().map(String::as_str))?;
 
-        let number = parse_issue_number(key)?;
+        let number = self.resolve_configured_issue_number(key)?;
+        // Always fetch first so pull requests are never mutated and expected_version is enforced.
+        let (existing_issue, existing_etag) = self.fetch_issue_raw(number, key)?;
+        if existing_issue.is_pull_request() {
+            return Err(DomainError::ItemNotFound(key.to_string()));
+        }
+        let actual_version = existing_etag
+            .as_deref()
+            .or(Some(existing_issue.updated_at.as_str()));
+        check_expected_version(patch.expected_version.as_deref(), actual_version, key)?;
 
-        let needs_existing = matches!(patch.body, Patch::Set(BodyPatch::Append(_)))
-            || matches!(patch.labels, LabelPatch::Modify { .. })
-            || matches!(patch.parent_key, Patch::Clear);
+        let body = patch
+            .body
+            .apply(existing_issue.body.as_deref())
+            .map(|opt| opt.unwrap_or_default());
 
-        let existing = if needs_existing {
-            let (issue, etag) = self.fetch_issue_raw(number)?;
-            if issue.is_pull_request() {
-                return Err(DomainError::ItemNotFound(key.to_string()));
-            }
-            Some((issue, etag))
-        } else {
-            None
-        };
-
-        let body = match &patch.body {
-            Patch::Unchanged => None,
-            Patch::Clear => Some(String::new()),
-            Patch::Set(BodyPatch::Replace(md)) => Some(md.clone()),
-            Patch::Set(BodyPatch::Append(extra)) => {
-                let current = existing
-                    .as_ref()
-                    .and_then(|(i, _)| i.body.as_deref())
-                    .unwrap_or("");
-                Some(format!("{current}{extra}"))
-            }
-        };
-
-        let labels = match &patch.labels {
-            LabelPatch::Unchanged => None,
-            LabelPatch::Replace(list) => Some(list.clone()),
-            LabelPatch::Modify { add, remove } => {
-                let mut current: Vec<String> = existing
-                    .as_ref()
-                    .map(|(i, _)| i.labels.iter().map(|l| l.name.clone()).collect())
-                    .unwrap_or_default();
-                current.retain(|existing_label| {
-                    !remove
-                        .iter()
-                        .any(|r| unicode_eq_ignore_case(existing_label, r))
-                });
-                for label in add {
-                    if !current.iter().any(|c| unicode_eq_ignore_case(c, label)) {
-                        current.push(label.clone());
-                    }
-                }
-                Some(current)
-            }
-        };
+        let existing_labels: Vec<String> = existing_issue
+            .labels
+            .iter()
+            .map(|l| l.name.clone())
+            .collect();
+        let labels = patch.labels.apply_to(&existing_labels);
 
         let assignees = match &patch.assignees {
             Patch::Unchanged => None,
@@ -775,7 +820,11 @@ impl CorePort for GitHubAdapter {
         let milestone = match &patch.milestone {
             Patch::Unchanged => None,
             Patch::Clear => Some(None),
-            Patch::Set(m) => Some(Some(self.resolve_milestone_number(m)?)),
+            Patch::Set(m) => Some(Some(self.resolve_milestone_number_in(
+                &self.owner,
+                &self.repo,
+                m,
+            )?)),
         };
 
         let update = UpdateGitHubIssue {
@@ -789,19 +838,23 @@ impl CorePort for GitHubAdapter {
         };
 
         let (updated_issue, etag) = if !update.is_empty() {
-            self.update_issue_raw(number, &update)?
-        } else if let Some(pair) = existing {
-            pair
+            self.update_issue_raw_in(&self.owner, &self.repo, number, &update, key)?
         } else {
-            self.fetch_issue_raw(number)?
+            (existing_issue, existing_etag)
         };
 
         let mut parent_override = None;
         match &patch.parent_key {
             Patch::Unchanged => {}
             Patch::Set(parent_key) => {
-                let parent_number = parse_issue_number(parent_key)?;
-                self.add_sub_issue(parent_number, updated_issue.id)?;
+                let parent_number = self.resolve_configured_issue_number(parent_key)?;
+                self.add_sub_issue_in(
+                    &self.owner,
+                    &self.repo,
+                    parent_number,
+                    updated_issue.id,
+                    parent_key,
+                )?;
                 parent_override = Some(Some(format!(
                     "{}/{}#{parent_number}",
                     self.owner, self.repo
@@ -810,9 +863,12 @@ impl CorePort for GitHubAdapter {
             Patch::Clear => {
                 if let Some(parent_url) = updated_issue.parent_issue_url.as_deref()
                     && let Some(parent_key) = convert::parse_issue_key_from_api_url(parent_url)
-                    && let Ok(parent_number) = parse_issue_number(&parent_key)
+                    && let Ok((repo_opt, parent_number)) = parse_issue_key(&parent_key)
                 {
-                    self.remove_sub_issue(parent_number, updated_issue.id)?;
+                    let (p_owner, p_repo) =
+                        repo_opt.unwrap_or_else(|| (self.owner.clone(), self.repo.clone()));
+                    self.remove_sub_issue_in(&p_owner, &p_repo, parent_number, updated_issue.id)
+                        .map_err(|err| map_item_not_found(err, &parent_key))?;
                 }
                 parent_override = Some(None);
             }
@@ -826,15 +882,32 @@ impl CorePort for GitHubAdapter {
     }
 
     fn transition_item(&self, key: &str, req: &TransitionRequest) -> DomainResult<WorkItem> {
-        let number = parse_issue_number(key)?;
+        if !req.transition_attributes.is_empty() {
+            return Err(DomainError::Unsupported(
+                "GitHub does not support transition attributes".to_string(),
+            ));
+        }
+
+        let number = self.resolve_configured_issue_number(key)?;
         let (state, state_reason) = resolve_transition_target(&req.target)?;
+
+        // Always fetch first so pull requests are never closed/reopened and expected_version is enforced.
+        let (existing, existing_etag) = self.fetch_issue_raw(number, key)?;
+        if existing.is_pull_request() {
+            return Err(DomainError::ItemNotFound(key.to_string()));
+        }
+        let actual_version = existing_etag
+            .as_deref()
+            .or(Some(existing.updated_at.as_str()));
+        check_expected_version(req.expected_version.as_deref(), actual_version, key)?;
 
         let update = UpdateGitHubIssue {
             state: Some(state.to_string()),
             state_reason: state_reason.map(str::to_string),
             ..Default::default()
         };
-        let (updated, etag) = self.update_issue_raw(number, &update)?;
+        let (updated, etag) =
+            self.update_issue_raw_in(&self.owner, &self.repo, number, &update, key)?;
 
         if let Some(comment_body) = req.comment.as_deref()
             && !comment_body.is_empty()
@@ -851,80 +924,39 @@ impl CorePort for GitHubAdapter {
     }
 
     fn list_comments(&self, key: &str, page_req: PageReq) -> DomainResult<Page<Comment>> {
-        if page_req.limit == 0 {
-            return Ok(Page::from_items(Vec::new()));
-        }
-        let number = parse_issue_number(key)?;
-        let (mut page, mut in_page_skip, per_page) =
-            parse_page_cursor(page_req.cursor.as_deref(), page_req.limit)?;
-
-        let mut collected = Vec::new();
-        let mut next_cursor: Option<String> = None;
-
-        while collected.len() < page_req.limit {
+        let number = self.resolve_configured_issue_number(key)?;
+        paginate_numbered_pages(&page_req, 100, |page, per_page| {
             let url = format!(
-                "{}?per_page={}&page={}",
+                "{}?per_page={per_page}&page={page}",
                 self.repo_url(&format!("/issues/{number}/comments")),
-                per_page,
-                page,
             );
-            let batch: Vec<GitHubComment> = self.get_json(&url)?;
+            let batch: Vec<GitHubComment> = self
+                .get_json(&url)
+                .map_err(|err| map_item_not_found(err, key))?;
             let raw_len = batch.len();
-            let last_raw_page = raw_len < per_page;
-
-            if in_page_skip >= batch.len() {
-                in_page_skip -= batch.len();
-                page += 1;
-                if last_raw_page {
-                    break;
-                }
-                continue;
-            }
-
-            let need = page_req.limit - collected.len();
-            let available = batch.len() - in_page_skip;
-            let take = available.min(need);
-
-            for comment in batch.into_iter().skip(in_page_skip).take(take) {
-                collected.push(github_comment_to_domain(comment));
-            }
-
-            if take < available {
-                next_cursor = Some(format!("{page}:{}:{per_page}", in_page_skip + take));
-                break;
-            }
-
-            in_page_skip = 0;
-            page += 1;
-
-            if last_raw_page {
-                break;
-            }
-
-            if collected.len() >= page_req.limit {
-                next_cursor = Some(format!("{page}:0:{per_page}"));
-                break;
-            }
-        }
-
-        Ok(Page {
-            items: collected,
-            next_cursor,
-            total: None,
+            let items = batch.into_iter().map(github_comment_to_domain).collect();
+            Ok(NumberedPage {
+                items,
+                raw_len,
+                total: None,
+            })
         })
     }
 
     fn add_comment(&self, key: &str, body: &str) -> DomainResult<Comment> {
-        let number = parse_issue_number(key)?;
+        let number = self.resolve_configured_issue_number(key)?;
         let payload = CreateGitHubComment {
             body: body.to_string(),
         };
-        let response = self.send_json(
-            self.agent
-                .post(&self.repo_url(&format!("/issues/{number}/comments"))),
-            &payload,
-        )?;
-        let comment: GitHubComment = read_json(response)?;
+        let response = self
+            .send_json(
+                self.http
+                    .agent()
+                    .post(&self.repo_url(&format!("/issues/{number}/comments"))),
+                &payload,
+            )
+            .map_err(|err| map_item_not_found(err, key))?;
+        let comment: GitHubComment = self.http.read_json(response)?;
         Ok(github_comment_to_domain(comment))
     }
 }
@@ -941,9 +973,10 @@ impl GraphPort for GitHubAdapter {
     }
 
     fn list_relations(&self, key: &str) -> DomainResult<Vec<Relation>> {
-        let number = parse_issue_number(key)?;
-        let sub_issues: Vec<GitHubSubIssue> =
-            self.get_all_pages(&self.repo_url(&format!("/issues/{number}/sub_issues")))?;
+        let number = self.resolve_configured_issue_number(key)?;
+        let sub_issues: Vec<GitHubSubIssue> = self
+            .get_all_pages(&self.repo_url(&format!("/issues/{number}/sub_issues")))
+            .map_err(|err| map_item_not_found(err, key))?;
         let default_repo = format!("{}/{}", self.owner, self.repo);
 
         Ok(sub_issues
@@ -973,31 +1006,54 @@ impl GraphPort for GitHubAdapter {
             RelationKind::ChildOf => (to, from),
             other => {
                 return Err(DomainError::Unsupported(format!(
-                    "GitHub only supports parent_of sub-issue relations, not '{other}'"
+                    "GitHub only supports parent_of/child_of sub-issue relations, not '{other}'"
                 )));
             }
         };
 
-        let parent_number = parse_issue_number(parent_key)?;
-        let child_number = parse_issue_number(child_key)?;
-        let (child_issue, _) = self.fetch_issue_raw(child_number)?;
-        self.add_sub_issue(parent_number, child_issue.id)
+        let parent_number = self.resolve_configured_issue_number(parent_key)?;
+        let child_number = self.resolve_configured_issue_number(child_key)?;
+        let (child_issue, _) = self.fetch_issue_raw(child_number, child_key)?;
+        self.add_sub_issue_in(
+            &self.owner,
+            &self.repo,
+            parent_number,
+            child_issue.id,
+            parent_key,
+        )
     }
 
     fn remove_relation(&self, from: &str, relation_id: &str) -> DomainResult<()> {
-        let parent_number = parse_issue_number(from)?;
-        let sub_issue_id = if relation_id.contains('#') {
-            let child_number = parse_issue_number(relation_id)?;
-            let (child_issue, _) = self.fetch_issue_raw(child_number)?;
-            child_issue.id
-        } else {
-            relation_id.trim().parse::<u64>().map_err(|_| {
-                DomainError::InvalidInput(format!(
-                    "Invalid GitHub sub-issue relation id '{relation_id}'; expected numeric sub_issue_id or issue key"
-                ))
-            })?
-        };
-        self.remove_sub_issue(parent_number, sub_issue_id)
+        let parent_number = self.resolve_configured_issue_number(from)?;
+        if relation_id.contains('#') {
+            let child_number = self.resolve_configured_issue_number(relation_id)?;
+            let (child_issue, _) = self.fetch_issue_raw(child_number, relation_id)?;
+            return self
+                .remove_sub_issue_in(&self.owner, &self.repo, parent_number, child_issue.id)
+                .map_err(|err| map_item_not_found(err, from));
+        }
+
+        let raw_num = relation_id.trim().parse::<u64>().map_err(|_| {
+            DomainError::InvalidInput(format!(
+                "Invalid GitHub sub-issue relation id '{relation_id}'; expected numeric sub_issue_id or issue key"
+            ))
+        })?;
+
+        match self.remove_sub_issue_in(&self.owner, &self.repo, parent_number, raw_num) {
+            Ok(()) => Ok(()),
+            Err(DomainError::Api {
+                status: 404 | 422, ..
+            }) => {
+                // Retry treating a bare numeric ID as an issue number resolved to its DB id.
+                let (child_issue, _) = self.fetch_issue_raw(raw_num, relation_id)?;
+                if child_issue.id == raw_num {
+                    return Err(DomainError::ItemNotFound(relation_id.to_string()));
+                }
+                self.remove_sub_issue_in(&self.owner, &self.repo, parent_number, child_issue.id)
+                    .map_err(|err| map_item_not_found(err, from))
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -1006,10 +1062,7 @@ impl KnowledgePort for GitHubAdapter {
         let slug = self.normalize_doc_slug(key);
         let wiki = self.wiki();
         let page = wiki.get_page(slug)?;
-        let has_children = wiki
-            .get_child_pages(slug)
-            .map(|children| !children.is_empty())
-            .unwrap_or(false);
+        let has_children = wiki.has_child_pages(slug).unwrap_or(false);
         Ok(self.wiki_page_to_document(page, has_children))
     }
 
@@ -1058,51 +1111,24 @@ impl KnowledgePort for GitHubAdapter {
         let wiki = self.wiki();
 
         let existing = if matches!(patch.body, Patch::Set(BodyPatch::Append(_)))
-            || matches!(patch.labels, LabelPatch::Modify { .. })
+            || !patch.labels.is_unchanged()
         {
             Some(wiki.get_page(slug)?)
         } else {
             None
         };
 
-        let content_owned = match &patch.body {
-            Patch::Unchanged => None,
-            Patch::Clear => Some(String::new()),
-            Patch::Set(BodyPatch::Replace(md)) => Some(md.clone()),
-            Patch::Set(BodyPatch::Append(extra)) => {
-                let current = existing.as_ref().map(|p| p.content.as_str()).unwrap_or("");
-                Some(format!("{current}{extra}"))
-            }
-        };
+        let content_owned = patch
+            .body
+            .apply(existing.as_ref().map(|p| p.content.as_str()))
+            .map(|opt| opt.unwrap_or_default());
 
-        let tags = match &patch.labels {
-            LabelPatch::Unchanged => None,
-            LabelPatch::Replace(list) => Some(list.clone()),
-            LabelPatch::Modify { add, remove } => {
-                let mut current = existing
-                    .as_ref()
-                    .map(|p| p.tags.clone())
-                    .unwrap_or_default();
-                current.retain(|existing_tag| {
-                    !remove
-                        .iter()
-                        .any(|r| unicode_eq_ignore_case(existing_tag, r))
-                });
-                for tag in add {
-                    if !current.iter().any(|c| unicode_eq_ignore_case(c, tag)) {
-                        current.push(tag.clone());
-                    }
-                }
-                Some(current)
-            }
-        };
+        let existing_tags: &[String] = existing.as_ref().map(|p| p.tags.as_slice()).unwrap_or(&[]);
+        let tags = patch.labels.apply_to(existing_tags);
 
         let page =
             wiki.update_page(slug, patch.title.as_deref(), content_owned.as_deref(), tags)?;
-        let has_children = wiki
-            .get_child_pages(slug)
-            .map(|children| !children.is_empty())
-            .unwrap_or(false);
+        let has_children = wiki.has_child_pages(slug).unwrap_or(false);
         Ok(self.wiki_page_to_document(page, has_children))
     }
 
@@ -1112,18 +1138,24 @@ impl KnowledgePort for GitHubAdapter {
 
     fn list_child_docs(&self, parent_key: &str) -> DomainResult<Vec<Document>> {
         let slug = self.normalize_doc_slug(parent_key);
-        let pages = self.wiki().get_child_pages(slug)?;
+        let wiki = self.wiki();
+        let pages = wiki.get_child_pages(slug)?;
         Ok(pages
             .into_iter()
-            .map(|p| self.wiki_page_to_document(p, false))
+            .map(|p| {
+                let has_children = wiki.has_child_pages(&p.slug).unwrap_or(false);
+                self.wiki_page_to_document(p, has_children)
+            })
             .collect())
     }
 
     fn move_doc(&self, key: &str, new_parent_key: Option<&str>) -> DomainResult<Document> {
         let slug = self.normalize_doc_slug(key);
         let parent_slug = new_parent_key.map(|p| self.normalize_doc_slug(p));
-        let page = self.wiki().move_page(slug, parent_slug)?;
-        Ok(self.wiki_page_to_document(page, false))
+        let wiki = self.wiki();
+        let page = wiki.move_page(slug, parent_slug)?;
+        let has_children = wiki.has_child_pages(&page.slug).unwrap_or(false);
+        Ok(self.wiki_page_to_document(page, has_children))
     }
 
     fn list_doc_comments(&self, _key: &str, _page: PageReq) -> DomainResult<Page<Comment>> {
@@ -1137,11 +1169,38 @@ impl KnowledgePort for GitHubAdapter {
     }
 }
 
+impl DocAttachmentPort for GitHubAdapter {
+    fn list_doc_attachments(&self, doc_key: &str) -> DomainResult<Vec<Attachment>> {
+        let slug = self.normalize_doc_slug(doc_key);
+        Ok(self
+            .wiki()
+            .list_attachments(slug)?
+            .into_iter()
+            .map(Self::wiki_attachment_to_domain)
+            .collect())
+    }
+
+    fn upload_doc_attachments(
+        &self,
+        doc_key: &str,
+        upload: &AttachmentUpload,
+    ) -> DomainResult<Vec<Attachment>> {
+        let slug = self.normalize_doc_slug(doc_key);
+        Ok(self
+            .wiki()
+            .add_attachments(slug, upload)?
+            .into_iter()
+            .map(Self::wiki_attachment_to_domain)
+            .collect())
+    }
+}
+
 impl HistoryPort for GitHubAdapter {
     fn list_history(&self, key: &str) -> DomainResult<Vec<HistoryEvent>> {
-        let number = parse_issue_number(key)?;
-        let raw: Vec<Value> =
-            self.get_all_pages(&self.repo_url(&format!("/issues/{number}/timeline")))?;
+        let number = self.resolve_configured_issue_number(key)?;
+        let raw: Vec<Value> = self
+            .get_all_pages(&self.repo_url(&format!("/issues/{number}/timeline")))
+            .map_err(|err| map_item_not_found(err, key))?;
         let events: Vec<GitHubTimelineEvent> = raw
             .into_iter()
             .map(GitHubTimelineEvent::from_value)
@@ -1163,8 +1222,9 @@ impl LabelWritePort for GitHubAdapter {
             color,
             description: cmd.description.clone(),
         };
-        let response = self.send_json(self.agent.post(&self.repo_url("/labels")), &payload)?;
-        let label: GitHubLabel = read_json(response)?;
+        let response =
+            self.send_json(self.http.agent().post(&self.repo_url("/labels")), &payload)?;
+        let label: GitHubLabel = self.http.read_json(response)?;
         Ok(github_label_to_ref(label))
     }
 
@@ -1180,14 +1240,14 @@ impl LabelWritePort for GitHubAdapter {
             description: cmd.description.clone(),
         };
         let url = self.repo_url(&format!("/labels/{}", urlencoding::encode(current_name)));
-        let response = self.send_json(self.agent.patch(&url), &payload)?;
-        let label: GitHubLabel = read_json(response)?;
+        let response = self.send_json(self.http.agent().patch(&url), &payload)?;
+        let label: GitHubLabel = self.http.read_json(response)?;
         Ok(github_label_to_ref(label))
     }
 
     fn delete_label(&self, name: &str) -> DomainResult<()> {
         let url = self.repo_url(&format!("/labels/{}", urlencoding::encode(name)));
-        self.call(self.agent.delete(&url))?;
+        self.call(self.http.agent().delete(&url))?;
         Ok(())
     }
 }
@@ -1210,58 +1270,31 @@ fn extract_etag(response: &Response) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Parse an issue number from `"42"`, `"#42"`, or `"owner/repo#42"`.
-fn parse_issue_number(id: &str) -> DomainResult<u64> {
-    if let Ok(n) = id.parse::<u64>() {
-        return Ok(n);
+/// Parse an issue key from `"42"`, `"#42"`, or `"owner/repo#42"`, returning
+/// `(Option<(owner, repo)>, number)`. Rejects malformed prefixes such as `"garbage#42"`.
+fn parse_issue_key(id: &str) -> DomainResult<(Option<(String, String)>, u64)> {
+    let trimmed = id.trim();
+    if let Ok(n) = trimmed.parse::<u64>() {
+        return Ok((None, n));
     }
-    if let Some((_, num_str)) = id.rsplit_once('#')
+    if let Some((prefix, num_str)) = trimmed.rsplit_once('#')
         && let Ok(n) = num_str.parse::<u64>()
     {
-        return Ok(n);
+        if prefix.is_empty() {
+            return Ok((None, n));
+        }
+        if let Some((owner, repo)) = prefix.split_once('/')
+            && !owner.is_empty()
+            && !repo.is_empty()
+            && !repo.contains('/')
+            && !prefix.chars().any(char::is_whitespace)
+        {
+            return Ok((Some((owner.to_string(), repo.to_string())), n));
+        }
     }
     Err(DomainError::InvalidInput(format!(
         "Invalid GitHub issue identifier: '{id}'. Expected a number or 'owner/repo#number' format."
     )))
-}
-
-/// Parse an opaque GitHub pagination cursor (`"<page>:<skip>:<per_page>"` or decimal offset).
-fn parse_page_cursor(cursor: Option<&str>, limit: usize) -> DomainResult<(usize, usize, usize)> {
-    let default_per_page = limit.clamp(1, 100);
-    let Some(raw) = cursor.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok((1, 0, default_per_page));
-    };
-
-    if let Ok(offset) = raw.parse::<usize>() {
-        let per_page = 100usize;
-        return Ok(((offset / per_page) + 1, offset % per_page, per_page));
-    }
-
-    let parts: Vec<&str> = raw.split(':').collect();
-    if parts.len() == 3
-        && let (Ok(page), Ok(skip), Ok(per_page)) = (
-            parts[0].parse::<usize>(),
-            parts[1].parse::<usize>(),
-            parts[2].parse::<usize>(),
-        )
-        && page >= 1
-        && (1..=100).contains(&per_page)
-    {
-        return Ok((page, skip, per_page));
-    }
-
-    Err(DomainError::InvalidInput(format!(
-        "Invalid pagination cursor '{raw}'"
-    )))
-}
-
-fn parse_doc_cursor(cursor: Option<&str>) -> DomainResult<usize> {
-    match cursor.map(str::trim).filter(|s| !s.is_empty()) {
-        None => Ok(0),
-        Some(raw) => raw
-            .parse::<usize>()
-            .map_err(|_| DomainError::InvalidInput(format!("Invalid pagination cursor '{raw}'"))),
-    }
 }
 
 fn reject_unknown_attributes<'a>(names: impl Iterator<Item = &'a str>) -> DomainResult<()> {

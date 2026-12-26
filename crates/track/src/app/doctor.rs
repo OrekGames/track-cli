@@ -125,86 +125,110 @@ impl<'a> DiagnosticService<'a> {
             }
         };
 
+        let auth_failed = projects.is_none();
+        let auth_skip_msg = "skipped because auth_connectivity failed";
+
         // 2. Project resolution
         let target_project = opts
             .project
             .as_deref()
             .or(self.ctx.default_project.as_deref());
-        let resolved_project: Option<String> = match target_project {
-            Some(proj) => match backend.resolve_project_key(proj) {
-                Ok(key) => {
-                    checks.push(
-                        CheckResult::ok("project_resolution")
-                            .with_message(format!("resolved '{proj}' -> '{key}'")),
-                    );
-                    Some(key)
-                }
-                Err(err) => {
-                    checks.push(CheckResult::from_error("project_resolution", &err));
-                    None
-                }
-            },
-            None => match projects.as_ref().and_then(|p| p.first()) {
-                Some(first) => {
-                    checks.push(
-                        CheckResult::ok("project_resolution")
-                            .with_message(format!("using first project '{}'", first.key)),
-                    );
-                    Some(first.key.clone())
-                }
-                None => {
-                    checks.push(CheckResult::skipped(
-                        "project_resolution",
-                        "no project configured or returned by list_projects",
-                    ));
-                    None
-                }
-            },
+        let resolved_project: Option<String> = if auth_failed {
+            checks.push(CheckResult::skipped("project_resolution", auth_skip_msg));
+            None
+        } else {
+            match target_project {
+                Some(proj) => match backend.resolve_project_key(proj) {
+                    Ok(key) => {
+                        checks.push(
+                            CheckResult::ok("project_resolution")
+                                .with_message(format!("resolved '{proj}' -> '{key}'")),
+                        );
+                        Some(key)
+                    }
+                    Err(err) => {
+                        checks.push(CheckResult::from_error("project_resolution", &err));
+                        None
+                    }
+                },
+                None => match projects.as_ref().and_then(|p| p.first()) {
+                    Some(first) => {
+                        checks.push(
+                            CheckResult::ok("project_resolution")
+                                .with_message(format!("using first project '{}'", first.key)),
+                        );
+                        Some(first.key.clone())
+                    }
+                    None => {
+                        checks.push(CheckResult::skipped(
+                            "project_resolution",
+                            "no project configured or returned by list_projects",
+                        ));
+                        None
+                    }
+                },
+            }
         };
 
         // 3. Item search
-        let search_query = QueryInput::Filter(Box::new(FilterSpec {
-            project: resolved_project.clone(),
-            ..Default::default()
-        }));
-        let sample_key: Option<String> = match backend.search_items(&search_query, PageReq::new(5))
-        {
-            Ok(page) => {
-                let first_key = page.items.first().map(|i| i.key.clone());
-                checks.push(CheckResult::ok("item_search").with_count(page.items.len()));
-                first_key
-            }
-            Err(err) => {
-                checks.push(CheckResult::from_error("item_search", &err));
-                None
+        let sample_key: Option<String> = if auth_failed {
+            checks.push(CheckResult::skipped("item_search", auth_skip_msg));
+            None
+        } else {
+            let search_project = resolved_project
+                .clone()
+                .or_else(|| self.ctx.default_project.clone());
+            let search_query = QueryInput::Filter(Box::new(FilterSpec {
+                project: search_project,
+                ..Default::default()
+            }));
+            match backend.search_items(&search_query, PageReq::new(5)) {
+                Ok(page) => {
+                    let first_key = page.items.first().map(|i| i.key.clone());
+                    checks.push(CheckResult::ok("item_search").with_count(page.items.len()));
+                    first_key
+                }
+                Err(err) => {
+                    checks.push(CheckResult::from_error("item_search", &err));
+                    None
+                }
             }
         };
 
         // 4. Single item read
-        match sample_key.as_deref() {
-            Some(key) => match backend.get_item(key) {
-                Ok(_) => checks
-                    .push(CheckResult::ok("item_read").with_message(format!("fetched '{key}'"))),
-                Err(err) => checks.push(CheckResult::from_error("item_read", &err)),
-            },
-            None => checks.push(CheckResult::skipped(
-                "item_read",
-                "no sample item available from search",
-            )),
+        if auth_failed {
+            checks.push(CheckResult::skipped("item_read", auth_skip_msg));
+        } else {
+            match sample_key.as_deref() {
+                Some(key) => match backend.get_item(key) {
+                    Ok(_) => checks.push(
+                        CheckResult::ok("item_read").with_message(format!("fetched '{key}'")),
+                    ),
+                    Err(err) => checks.push(CheckResult::from_error("item_read", &err)),
+                },
+                None => checks.push(CheckResult::skipped(
+                    "item_read",
+                    "no sample item available from search",
+                )),
+            }
         }
 
         // 5. Comments read
-        match sample_key.as_deref() {
-            Some(key) => match backend.list_comments(key, PageReq::new(10)) {
-                Ok(page) => {
-                    checks.push(CheckResult::ok("comments_read").with_count(page.items.len()))
-                }
-                Err(err) => checks.push(CheckResult::from_error("comments_read", &err)),
-            },
-            None => checks.push(CheckResult::skipped(
-                "comments_read",
-                "no sample item available",
-            )),
+        if auth_failed {
+            checks.push(CheckResult::skipped("comments_read", auth_skip_msg));
+        } else {
+            match sample_key.as_deref() {
+                Some(key) => match backend.list_comments(key, PageReq::new(10)) {
+                    Ok(page) => {
+                        checks.push(CheckResult::ok("comments_read").with_count(page.items.len()))
+                    }
+                    Err(err) => checks.push(CheckResult::from_error("comments_read", &err)),
+                },
+                None => checks.push(CheckResult::skipped(
+                    "comments_read",
+                    "no sample item available",
+                )),
+            }
         }
 
         // 6. Relations read (short-circuited via GraphPort capability!)
@@ -213,6 +237,9 @@ impl<'a> DiagnosticService<'a> {
                 "relations_read",
                 format!("backend '{}' does not expose GraphPort", caps.backend_kind),
             )),
+            Some(_) if auth_failed => {
+                checks.push(CheckResult::skipped("relations_read", auth_skip_msg));
+            }
             Some(graph) => match sample_key.as_deref() {
                 Some(key) => match graph.list_relations(key) {
                     Ok(rels) => {
@@ -228,26 +255,31 @@ impl<'a> DiagnosticService<'a> {
         }
 
         // 7. Project schema
-        let fetched_schema = match resolved_project.as_deref() {
-            Some(proj) => match backend.project_schema(proj) {
-                Ok(schema) => {
-                    checks.push(
-                        CheckResult::ok("field_schema")
-                            .with_count(schema.fields.len() + schema.states.len()),
-                    );
-                    Some(schema)
-                }
-                Err(err) => {
-                    checks.push(CheckResult::from_error("field_schema", &err));
+        let fetched_schema = if auth_failed {
+            checks.push(CheckResult::skipped("field_schema", auth_skip_msg));
+            None
+        } else {
+            match resolved_project.as_deref() {
+                Some(proj) => match backend.project_schema(proj) {
+                    Ok(schema) => {
+                        checks.push(
+                            CheckResult::ok("field_schema")
+                                .with_count(schema.fields.len() + schema.states.len()),
+                        );
+                        Some(schema)
+                    }
+                    Err(err) => {
+                        checks.push(CheckResult::from_error("field_schema", &err));
+                        None
+                    }
+                },
+                None => {
+                    checks.push(CheckResult::skipped(
+                        "field_schema",
+                        "no project resolved for schema probe",
+                    ));
                     None
                 }
-            },
-            None => {
-                checks.push(CheckResult::skipped(
-                    "field_schema",
-                    "no project resolved for schema probe",
-                ));
-                None
             }
         };
 
@@ -260,6 +292,9 @@ impl<'a> DiagnosticService<'a> {
                     caps.backend_kind
                 ),
             )),
+            Some(_) if auth_failed => {
+                checks.push(CheckResult::skipped("schema_admin", auth_skip_msg));
+            }
             Some(admin) => match admin.list_field_definitions() {
                 Ok(defs) => checks.push(CheckResult::ok("schema_admin").with_count(defs.len())),
                 Err(err) => checks.push(CheckResult::from_error("schema_admin", &err)),
@@ -275,6 +310,9 @@ impl<'a> DiagnosticService<'a> {
                     caps.backend_kind
                 ),
             )),
+            Some(_) if auth_failed => {
+                checks.push(CheckResult::skipped("knowledge_base", auth_skip_msg));
+            }
             Some(kb) => match kb.list_docs(resolved_project.as_deref(), PageReq::new(5)) {
                 Ok(page) => {
                     checks.push(CheckResult::ok("knowledge_base").with_count(page.items.len()))
@@ -285,26 +323,27 @@ impl<'a> DiagnosticService<'a> {
 
         // 10. Optional local write-validation check (never mutates remote tracker)
         if opts.write_check {
-            match fetched_schema {
-                Some(ref schema) if !schema.states.is_empty() => checks.push(
-                    CheckResult::ok("write_validation")
-                        .with_message(format!(
+            if auth_failed {
+                checks.push(CheckResult::skipped("write_validation", auth_skip_msg));
+            } else {
+                match fetched_schema {
+                    Some(ref schema) if !schema.states.is_empty() => checks.push(
+                        CheckResult::ok("write_validation").with_message(format!(
                             "schema for '{}' has {} states and {} custom fields ready for local pre-write validation",
                             schema.project_key,
                             schema.states.len(),
                             schema.fields.len()
                         )),
-                ),
-                Some(_) => checks.push(
-                    CheckResult::skipped(
+                    ),
+                    Some(_) => checks.push(CheckResult::skipped(
                         "write_validation",
                         "project schema returned no workflow states",
-                    ),
-                ),
-                None => checks.push(CheckResult::skipped(
-                    "write_validation",
-                    "skipped because field_schema did not succeed",
-                )),
+                    )),
+                    None => checks.push(CheckResult::skipped(
+                        "write_validation",
+                        "skipped because field_schema did not succeed",
+                    )),
+                }
             }
         }
 

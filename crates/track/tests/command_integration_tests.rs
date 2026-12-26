@@ -2311,7 +2311,7 @@ fn test_issue_complete_transitions_beta_item_by_stage() {
 
     assert_eq!(
         transition_calls(&scenario),
-        vec![("BETA-1".to_string(), "done".to_string())]
+        vec![("BETA-1".to_string(), "Done".to_string())]
     );
 }
 
@@ -2332,9 +2332,9 @@ fn test_issue_complete_batch_resolves_per_project_with_cached_schema() {
     assert_eq!(
         transition_calls(&scenario),
         vec![
-            ("ALPHA-1".to_string(), "done".to_string()),
-            ("BETA-1".to_string(), "done".to_string()),
-            ("ALPHA-2".to_string(), "done".to_string()),
+            ("ALPHA-1".to_string(), "Done".to_string()),
+            ("BETA-1".to_string(), "Done".to_string()),
+            ("ALPHA-2".to_string(), "Done".to_string()),
         ]
     );
 }

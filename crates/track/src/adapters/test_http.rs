@@ -1,16 +1,22 @@
 #![allow(dead_code)]
-//! A small synchronous HTTP/1.1 mock server for adapter unit tests.
+//! A small synchronous HTTP/1.1 mock server for unit and integration tests.
 //!
 //! [`MockHttp::start`] binds `127.0.0.1` on a free port before it returns, so
-//! a test can point an adapter at [`MockHttp::url`] at once. A server thread
-//! answers each request with the handler's [`Response`] and records the
-//! [`Request`] before it answers, so once the client call returns,
-//! [`MockHttp::requests`] holds every request it sent. After `max_requests`
-//! requests the server stops and closes its port, so further requests are
-//! refused once it has shut down, and [`MockHttp::join`] waits for that point.
-//! `join` only returns once all `max_requests` have arrived, so use
-//! [`MockHttp::requests`] instead with a server that may get fewer. Dropping
-//! the handle stops the server too, and re-raises a panic from the handler.
+//! a test can point a client or `track` subprocess at [`MockHttp::url`] at
+//! once. A server thread answers each request with the handler's [`Response`]
+//! and records the [`Request`] before it answers, so once the client call
+//! returns or `track` has exited, [`MockHttp::requests`] holds every request
+//! it sent. After `max_requests` requests the server stops and closes its
+//! port, so further requests are refused once it has shut down, and
+//! [`MockHttp::join`] waits for that point. `join` only returns once all
+//! `max_requests` have arrived, so use [`MockHttp::requests`] instead with a
+//! server that may get fewer. Dropping the handle stops the server too, and
+//! re-raises a panic from the handler.
+//!
+//! The constructors cover the common cases: [`MockHttp::json`] (one body for
+//! up to three requests), [`MockHttp::once`] (one response),
+//! [`MockHttp::sequence`] (one body per request, in order) and
+//! [`MockHttp::routes`] (a body by request target, 404 otherwise).
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -29,7 +35,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(3);
 const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long dropping a [`MockHttp`] waits for its thread to end, so that a
-/// handler panic can be re-raised.
+/// handler panic can be re-raised. Covers a request still being read and
+/// answered (two [`READ_TIMEOUT`]s); an idle server ends at once.
 const DROP_WAIT: Duration = Duration::from_secs(10);
 
 /// A request the server received.

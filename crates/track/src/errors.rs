@@ -167,6 +167,93 @@ pub fn coded(code: CliCode, err: anyhow::Error) -> anyhow::Error {
     CliError::new(code, format!("{err:#}")).into()
 }
 
+/// Wraps a failure whose structured JSON payload was already written to stdout,
+/// so `cli_main` preserves the exit status without duplicating an error report on stderr.
+#[derive(Debug)]
+pub struct AlreadyReported {
+    pub exit_code: u8,
+    pub source: anyhow::Error,
+}
+
+impl fmt::Display for AlreadyReported {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.source)
+    }
+}
+
+impl std::error::Error for AlreadyReported {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+/// Reconstruct a typed error carrying the matching exit code, retryability, and
+/// code string for a batch/inspect failure whose original `DomainError` was flattened.
+pub fn from_code_str(code: &str, message: String) -> anyhow::Error {
+    match code {
+        "item_not_found" => DomainError::ItemNotFound(message).into(),
+        "project_not_found" => DomainError::ProjectNotFound(message).into(),
+        "not_found" => DomainError::NotFound(message).into(),
+        "auth" => DomainError::Unauthorized.into(),
+        "permission" => DomainError::Api {
+            status: 403,
+            message,
+        }
+        .into(),
+        "rate_limited" => DomainError::Api {
+            status: 429,
+            message,
+        }
+        .into(),
+        "server" => DomainError::Api {
+            status: 500,
+            message,
+        }
+        .into(),
+        "network" => DomainError::Http(message).into(),
+        "invalid_input" => CliError::new(CliCode::InvalidInput, message).into(),
+        "invalid_value" => CliError::new(CliCode::InvalidValue, message).into(),
+        "invalid_state" => CliError::new(CliCode::InvalidState, message).into(),
+        "unknown_field" => CliError::new(CliCode::UnknownField, message).into(),
+        "read_only_field" => CliError::new(CliCode::ReadOnlyField, message).into(),
+        "unsupported" => CliError::new(CliCode::Unsupported, message).into(),
+        "unsupported_filter" => CliError::new(CliCode::UnsupportedFilter, message).into(),
+        "conflict" => CliError::new(CliCode::Conflict, message).into(),
+        "template_not_found" => CliError::new(CliCode::TemplateNotFound, message).into(),
+        "not_configured" => CliError::new(CliCode::NotConfigured, message).into(),
+        "token_refused" => CliError::new(CliCode::TokenRefused, message).into(),
+        _ => anyhow::anyhow!("{message}"),
+    }
+}
+
+/// Scrub `secret` from text-carrying `DomainError` variants while preserving the
+/// exact error variant and exit code.
+pub fn redact_domain_error(err: DomainError, secret: Option<&str>) -> DomainError {
+    let Some(secret) = secret.filter(|s| !s.is_empty()) else {
+        return err;
+    };
+    let scrub = |s: String| crate::adapters::http::without_secret(&s, secret);
+    match err {
+        DomainError::Unauthorized => DomainError::Unauthorized,
+        DomainError::ItemNotFound(s) => DomainError::ItemNotFound(scrub(s)),
+        DomainError::ProjectNotFound(s) => DomainError::ProjectNotFound(scrub(s)),
+        DomainError::NotFound(s) => DomainError::NotFound(scrub(s)),
+        DomainError::InvalidInput(s) => DomainError::InvalidInput(scrub(s)),
+        DomainError::Unsupported(s) => DomainError::Unsupported(scrub(s)),
+        DomainError::UnsupportedFilter(s) => DomainError::UnsupportedFilter(scrub(s)),
+        DomainError::Conflict(s) => DomainError::Conflict(scrub(s)),
+        DomainError::Validation(report) => DomainError::Validation(report),
+        DomainError::Api { status, message } => DomainError::Api {
+            status,
+            message: scrub(message),
+        },
+        DomainError::Http(s) => DomainError::Http(scrub(s)),
+        DomainError::Parse(s) => DomainError::Parse(scrub(s)),
+        DomainError::PaginationStalled(s) => DomainError::PaginationStalled(scrub(s)),
+        DomainError::Io(s) => DomainError::Io(scrub(s)),
+    }
+}
+
 /// Field updates that failed pre-write schema validation.
 #[derive(Debug)]
 pub struct FieldValidationError {
@@ -211,9 +298,27 @@ pub struct ErrorReport {
     pub exit_code: u8,
 }
 
+/// Wraps a [`DomainError`] with custom outer message and hint while preserving
+/// its error code, retryability, and exit status.
+#[derive(Debug)]
+pub struct DomainErrorWithHint {
+    pub message: String,
+    pub hint: String,
+    pub source: DomainError,
+}
+
+impl fmt::Display for DomainErrorWithHint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DomainErrorWithHint {}
+
 enum Cause<'a> {
     Cli(&'a CliError),
     Validation(&'a FieldValidationError),
+    DomainHint(&'a DomainErrorWithHint),
     Domain(&'a DomainError),
 }
 
@@ -223,6 +328,8 @@ fn classify(err: &anyhow::Error) -> Option<Cause<'_>> {
             Some(Cause::Cli(cli))
         } else if let Some(validation) = cause.downcast_ref::<FieldValidationError>() {
             Some(Cause::Validation(validation))
+        } else if let Some(wrapped) = cause.downcast_ref::<DomainErrorWithHint>() {
+            Some(Cause::DomainHint(wrapped))
         } else {
             cause.downcast_ref::<DomainError>().map(Cause::Domain)
         }
@@ -234,18 +341,24 @@ impl Cause<'_> {
         match self {
             Cause::Cli(cli) => cli.code.as_str(),
             Cause::Validation(validation) => validation.code().as_str(),
+            Cause::DomainHint(wrapped) => wrapped.source.code(),
             Cause::Domain(domain) => domain.code(),
         }
     }
 
     fn retryable(&self) -> bool {
-        matches!(self, Cause::Domain(domain) if domain.retryable())
+        match self {
+            Cause::DomainHint(wrapped) => wrapped.source.retryable(),
+            Cause::Domain(domain) => domain.retryable(),
+            Cause::Cli(_) | Cause::Validation(_) => false,
+        }
     }
 
     fn exit_code(&self) -> u8 {
         match self {
             Cause::Cli(cli) => cli.code.exit_code(),
             Cause::Validation(validation) => validation.code().exit_code(),
+            Cause::DomainHint(wrapped) => domain_exit_code(&wrapped.source),
             Cause::Domain(domain) => domain_exit_code(domain),
         }
     }
@@ -258,12 +371,14 @@ impl Cause<'_> {
                  --no-validate sends the fields as given."
                     .to_string(),
             ),
+            Cause::DomainHint(wrapped) => Some(wrapped.hint.clone()),
             Cause::Domain(domain) => domain_hint(domain, known_project_keys),
         }
     }
 }
 
 /// Classify `err` by the first typed error in its chain.
+#[cfg(test)]
 pub fn describe(err: &anyhow::Error) -> ErrorReport {
     describe_with_context(err, &[], false)
 }
@@ -288,7 +403,8 @@ pub fn describe_with_context(
     }
 }
 
-/// The stable error code alone, for per-item results in batch/inspect output.
+/// The stable error code alone, for unit test assertions.
+#[cfg(test)]
 pub fn code_of(err: &anyhow::Error) -> &'static str {
     classify(err).map_or(GENERIC_CODE, |cause| cause.code())
 }

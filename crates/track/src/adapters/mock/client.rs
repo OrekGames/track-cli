@@ -2,17 +2,17 @@
 
 use super::manifest::{Manifest, ManifestError};
 use crate::domain::{
-    ActorRef, AttachFieldToProject, Attachment, AttachmentUpload, BundleDefinition, BundleType,
-    BundleValueDefinition, Comment, CreateBundle, CreateBundleValue, CreateCustomField, CreateDoc,
-    CreateProject, CreateWorkItem, CustomFieldDefinition, DocPatch, Document, DomainError,
-    DomainResult, FieldSchemaDef, HistoryEvent, LabelRef, LinkTypeDef, Page, PageReq, Patch,
-    PlanOpOutcome, Project, ProjectSchema, QueryInput, Relation, RelationKind, ResolvedPlanOp,
-    TransitionRequest, TransitionTarget, UpsertLabel, WorkItem, WorkItemPatch,
-    unicode_eq_ignore_case,
+    ActorRef, AttachFieldToProject, Attachment, AttachmentUpload, BodyPatch, BundleDefinition,
+    BundleType, BundleValueDefinition, Comment, CreateBundle, CreateBundleValue, CreateCustomField,
+    CreateDoc, CreateProject, CreateWorkItem, CustomFieldDefinition, DocPatch, Document,
+    DomainError, DomainResult, FieldSchemaDef, HistoryEvent, LabelPatch, LabelRef, LinkTypeDef,
+    Page, PageReq, Patch, PlanOpOutcome, Project, ProjectSchema, QueryInput, Relation,
+    RelationKind, ResolvedPlanOp, StageCategory, TransitionRequest, TransitionTarget, UpsertLabel,
+    WorkItem, WorkItemPatch, unicode_eq_ignore_case,
 };
 use crate::ports::{
-    AttachmentPort, Backend, BatchPort, Capabilities, CorePort, DeletablePort, GraphPort,
-    HistoryPort, KnowledgePort, LabelWritePort, SchemaAdminPort,
+    AttachmentPort, Backend, BatchPort, Capabilities, CorePort, DeletablePort, DocAttachmentPort,
+    GraphPort, HistoryPort, KnowledgePort, LabelWritePort, SchemaAdminPort,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -112,7 +112,7 @@ pub struct MockBackend {
     scenario_dir: PathBuf,
     manifest: Manifest,
     capabilities: Capabilities,
-    call_counts: Mutex<BTreeMap<String, usize>>,
+    call_counts: Mutex<BTreeMap<usize, usize>>,
     log_writer: Mutex<Option<BufWriter<File>>>,
     log_enabled: bool,
 }
@@ -176,6 +176,25 @@ impl MockBackend {
         })
     }
 
+    fn resolve_stage_status_name(&self, item_key: &str, stage: StageCategory) -> Option<String> {
+        let project_key = item_key
+            .rsplit_once('-')
+            .map(|(p, _)| p)
+            .filter(|p| !p.is_empty())
+            .unwrap_or("*");
+        let schema_args = call_args([("project", project_key)]);
+        let (_, rule, filename) =
+            self.manifest
+                .find_response("project_schema", &schema_args, None, &BTreeMap::new())?;
+        if rule.status >= 400 {
+            return None;
+        }
+        let schema: ProjectSchema = self.load_json(&filename).ok()?;
+        schema
+            .default_status_for_stage(stage, None)
+            .map(|status| status.name.clone())
+    }
+
     fn match_and_load<R, F>(
         &self,
         method: &str,
@@ -187,18 +206,17 @@ impl MockBackend {
         F: FnOnce(&Self, &str) -> DomainResult<R>,
     {
         let start = Instant::now();
-        let request_key = Manifest::request_key(method, args);
 
         let matched = {
             let mut counts = self.call_counts.lock().unwrap_or_else(|e| e.into_inner());
             let found = self
                 .manifest
                 .find_response(method, args, body, &counts)
-                .map(|(rule, file)| (rule.status, rule.delay_ms, file));
-            if found.is_some() {
-                *counts.entry(request_key).or_insert(0) += 1;
+                .map(|(rule_idx, rule, file)| (rule_idx, rule.status, rule.delay_ms, file));
+            if let Some((rule_idx, _, _, _)) = &found {
+                *counts.entry(*rule_idx).or_insert(0) += 1;
             }
-            found
+            found.map(|(_, status, delay_ms, file)| (status, delay_ms, file))
         };
 
         let (status, delay_ms, filename) = matched?;
@@ -418,10 +436,33 @@ fn format_patch_value(patch: &Patch<String>) -> Option<String> {
     }
 }
 
-fn format_transition_target(target: &TransitionTarget) -> String {
-    match target {
-        TransitionTarget::StatusName(name) => name.clone(),
-        TransitionTarget::Stage { stage } => stage.as_str().to_string(),
+fn format_body_patch(patch: &Patch<BodyPatch>) -> Option<String> {
+    match patch {
+        Patch::Unchanged => None,
+        Patch::Clear => Some("null".to_string()),
+        Patch::Set(BodyPatch::Replace(md)) => Some(md.clone()),
+        Patch::Set(BodyPatch::Append(md)) => Some(format!("append:{md}")),
+    }
+}
+
+fn format_assignees_patch(patch: &Patch<Vec<String>>) -> Option<String> {
+    match patch {
+        Patch::Unchanged => None,
+        Patch::Clear => Some("null".to_string()),
+        Patch::Set(list) => Some(list.join(",")),
+    }
+}
+
+fn format_label_patch(patch: &LabelPatch) -> Option<String> {
+    match patch {
+        LabelPatch::Unchanged => None,
+        LabelPatch::Replace(list) => Some(list.join(",")),
+        LabelPatch::Modify { add, remove } => {
+            let mut parts = Vec::with_capacity(add.len() + remove.len());
+            parts.extend(add.iter().map(|l| format!("+{l}")));
+            parts.extend(remove.iter().map(|l| format!("-{l}")));
+            Some(parts.join(","))
+        }
     }
 }
 
@@ -469,6 +510,10 @@ impl Backend for MockBackend {
 
     fn as_attachments(&self) -> Option<&dyn AttachmentPort> {
         self.capabilities.item_attachments.then_some(self)
+    }
+
+    fn as_doc_attachments(&self) -> Option<&dyn DocAttachmentPort> {
+        self.capabilities.doc_attachments.then_some(self)
     }
 
     fn as_batch(&self) -> Option<&dyn BatchPort> {
@@ -576,6 +621,9 @@ impl CorePort for MockBackend {
 
     fn create_item(&self, cmd: &CreateWorkItem) -> DomainResult<WorkItem> {
         let mut args = call_args([("project", &cmd.project_key), ("title", &cmd.title)]);
+        if let Some(body) = &cmd.body {
+            args.insert("body".to_string(), body.clone());
+        }
         if let Some(kind) = &cmd.kind {
             args.insert("kind".to_string(), kind.clone());
         }
@@ -584,6 +632,12 @@ impl CorePort for MockBackend {
         }
         if let Some(priority) = &cmd.priority {
             args.insert("priority".to_string(), priority.clone());
+        }
+        if !cmd.assignees.is_empty() {
+            args.insert("assignees".to_string(), cmd.assignees.join(","));
+        }
+        if !cmd.labels.is_empty() {
+            args.insert("labels".to_string(), cmd.labels.join(","));
         }
         if let Some(parent_key) = &cmd.parent_key {
             args.insert("parent_key".to_string(), parent_key.clone());
@@ -605,6 +659,9 @@ impl CorePort for MockBackend {
         if let Some(title) = &patch.title {
             args.insert("title".to_string(), title.clone());
         }
+        if let Some(body) = format_body_patch(&patch.body) {
+            args.insert("body".to_string(), body);
+        }
         if let Some(kind) = format_patch_value(&patch.kind) {
             args.insert("kind".to_string(), kind);
         }
@@ -613,6 +670,12 @@ impl CorePort for MockBackend {
         }
         if let Some(priority) = format_patch_value(&patch.priority) {
             args.insert("priority".to_string(), priority);
+        }
+        if let Some(assignees) = format_assignees_patch(&patch.assignees) {
+            args.insert("assignees".to_string(), assignees);
+        }
+        if let Some(labels) = format_label_patch(&patch.labels) {
+            args.insert("labels".to_string(), labels);
         }
         if let Some(parent_key) = format_patch_value(&patch.parent_key) {
             args.insert("parent_key".to_string(), parent_key);
@@ -636,10 +699,20 @@ impl CorePort for MockBackend {
     }
 
     fn transition_item(&self, key: &str, req: &TransitionRequest) -> DomainResult<WorkItem> {
-        let mut args = call_args([
-            ("key", key),
-            ("target", &format_transition_target(&req.target)),
-        ]);
+        let mut args = call_args([("key", key)]);
+        match &req.target {
+            TransitionTarget::StatusName(name) => {
+                args.insert("target".to_string(), name.clone());
+            }
+            TransitionTarget::Stage { stage } => {
+                let stage_name = stage.as_str();
+                let resolved = self
+                    .resolve_stage_status_name(key, *stage)
+                    .unwrap_or_else(|| stage_name.to_string());
+                args.insert("target".to_string(), resolved);
+                args.insert("stage".to_string(), stage_name.to_string());
+            }
+        }
         if let Some(comment) = &req.comment {
             args.insert("comment".to_string(), comment.clone());
         }
@@ -797,7 +870,9 @@ impl AttachmentPort for MockBackend {
         ]);
         self.get_response("add_comment_with_attachments", args, Some(body))
     }
+}
 
+impl DocAttachmentPort for MockBackend {
     fn list_doc_attachments(&self, doc_key: &str) -> DomainResult<Vec<Attachment>> {
         self.get_response("list_doc_attachments", call_args([("key", doc_key)]), None)
     }
@@ -1067,6 +1142,7 @@ deletable_items = false
 knowledge_base = false
 history = false
 item_attachments = false
+doc_attachments = false
 label_write = false
 schema_ddl = false
 relation_kinds = []
@@ -1080,6 +1156,7 @@ atomic_batch = true
         assert!(backend.as_knowledge().is_none());
         assert!(backend.as_history().is_none());
         assert!(backend.as_attachments().is_none());
+        assert!(backend.as_doc_attachments().is_none());
         assert!(backend.as_label_write().is_none());
         assert!(backend.as_schema_admin().is_none());
         assert!(backend.as_graph().is_none());
@@ -1091,6 +1168,7 @@ atomic_batch = true
         assert!(full.as_knowledge().is_some());
         assert!(full.as_history().is_some());
         assert!(full.as_attachments().is_some());
+        assert!(full.as_doc_attachments().is_some());
         assert!(full.as_label_write().is_some());
         assert!(full.as_schema_admin().is_some());
         assert!(full.as_graph().is_some());
@@ -1429,5 +1507,172 @@ leader = "alice"
             "https://mock.local/items/DEMO-1"
         );
         assert_eq!(backend.web_url(None).unwrap(), "https://mock.local");
+    }
+
+    #[test]
+    fn create_and_patch_log_body_assignees_and_labels() {
+        let dir = scenario_dir(
+            r#"
+[[responses]]
+method = "create_item"
+file = "item.json"
+
+[[responses]]
+method = "patch_item"
+file = "item.json"
+"#,
+            &[("item.json", work_item_json("DEMO-1", "Task"))],
+        );
+        let backend = MockBackend::new(dir.path()).unwrap();
+
+        backend
+            .create_item(&CreateWorkItem {
+                project_key: "DEMO".into(),
+                title: "Task".into(),
+                body: Some("initial body".into()),
+                assignees: vec!["alice".into(), "bob".into()],
+                labels: vec!["bug".into(), "urgent".into()],
+                ..Default::default()
+            })
+            .unwrap();
+
+        backend
+            .patch_item(
+                "DEMO-1",
+                &WorkItemPatch {
+                    body: Patch::Set(BodyPatch::Append("\nextra".into())),
+                    assignees: Patch::Set(vec!["carol".into()]),
+                    labels: LabelPatch::Modify {
+                        add: vec!["v3".into()],
+                        remove: vec!["bug".into()],
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let log = read_call_log(dir.path()).unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].args["body"], "initial body");
+        assert_eq!(log[0].args["assignees"], "alice,bob");
+        assert_eq!(log[0].args["labels"], "bug,urgent");
+        assert_eq!(log[1].args["body"], "append:\nextra");
+        assert_eq!(log[1].args["assignees"], "carol");
+        assert_eq!(log[1].args["labels"], "+v3,-bug");
+    }
+
+    #[test]
+    fn transition_item_resolves_stage_from_project_schema() {
+        let dir = scenario_dir(
+            r#"
+[[responses]]
+method = "project_schema"
+file = "schema.json"
+[responses.args]
+project = "*"
+
+[[responses]]
+method = "transition_item"
+file = "item.json"
+"#,
+            &[
+                (
+                    "schema.json",
+                    r#"{
+                        "project_key": "DEMO",
+                        "is_project_independent": false,
+                        "exhaustive_fields": true,
+                        "status_field_name": "Stage",
+                        "states": [
+                            {"name": "Backlog", "stage": "todo", "ordinal": 0, "is_default_for_stage": true},
+                            {"name": "Building", "stage": "in_progress", "ordinal": 1, "is_default_for_stage": true},
+                            {"name": "Shipped", "stage": "done", "ordinal": 2, "is_default_for_stage": true}
+                        ]
+                    }"#
+                    .into(),
+                ),
+                ("item.json", work_item_json("DEMO-1", "Task")),
+            ],
+        );
+        let backend = MockBackend::new(dir.path()).unwrap();
+
+        backend
+            .transition_item(
+                "DEMO-1",
+                &TransitionRequest {
+                    target: TransitionTarget::Stage {
+                        stage: StageCategory::InProgress,
+                    },
+                    transition_attributes: BTreeMap::new(),
+                    comment: None,
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+
+        let log = read_call_log(dir.path()).unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].method, "transition_item");
+        assert_eq!(log[0].args["target"], "Building");
+        assert_eq!(log[0].args["stage"], "in_progress");
+    }
+
+    #[test]
+    fn sequence_rules_with_distinct_when_matchers_keep_separate_counters() {
+        let dir = scenario_dir(
+            r#"
+[[responses]]
+method = "search_items"
+sequence = ["a1.json", "a2.json"]
+[responses.when]
+body_contains = "alpha"
+
+[[responses]]
+method = "search_items"
+sequence = ["b1.json", "b2.json"]
+[responses.when]
+body_contains = "beta"
+"#,
+            &[
+                ("a1.json", format!("[{}]", work_item_json("DEMO-1", "A1"))),
+                ("a2.json", format!("[{}]", work_item_json("DEMO-2", "A2"))),
+                ("b1.json", format!("[{}]", work_item_json("DEMO-3", "B1"))),
+                ("b2.json", format!("[{}]", work_item_json("DEMO-4", "B2"))),
+            ],
+        );
+        let backend = MockBackend::new(dir.path()).unwrap();
+        let q_alpha = QueryInput::Native {
+            query: "alpha".into(),
+            project: Some("DEMO".into()),
+        };
+        let q_beta = QueryInput::Native {
+            query: "beta".into(),
+            project: Some("DEMO".into()),
+        };
+
+        assert_eq!(
+            backend
+                .search_items(&q_alpha, PageReq::new(10))
+                .unwrap()
+                .items[0]
+                .key,
+            "DEMO-1"
+        );
+        assert_eq!(
+            backend
+                .search_items(&q_beta, PageReq::new(10))
+                .unwrap()
+                .items[0]
+                .key,
+            "DEMO-3"
+        );
+        assert_eq!(
+            backend
+                .search_items(&q_alpha, PageReq::new(10))
+                .unwrap()
+                .items[0]
+                .key,
+            "DEMO-2"
+        );
     }
 }

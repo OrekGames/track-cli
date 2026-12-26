@@ -10,16 +10,17 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Number, Value, json};
+use ureq::RequestBuilder;
 use ureq::typestate::WithBody;
 use ureq::unversioned::multipart::Form;
-use ureq::{Agent, RequestBuilder};
 
-use crate::adapters::http::{self, RawPage, Response, fetch_pages_to_end, read_json};
+use crate::adapters::http::{self, AuthedHttp, RawPage, Response, fetch_pages_to_end};
 use crate::domain::activity::{Comment, HistoryEvent, canonical_field_name};
 use crate::domain::doc::{
     Attachment, AttachmentUpload, AttachmentUploadFile, CreateDoc, DocPatch, DocRef, Document,
+    ManagedAttachmentEntry, ManagedAttachments,
 };
-use crate::domain::error::{DomainError, DomainResult};
+use crate::domain::error::{DomainError, DomainResult, FieldProblem, ValidationReport};
 use crate::domain::graph::{LinkTypeDef, LinkTypeMap, Relation, RelationKind};
 use crate::domain::item::{
     ActorRef, AttributeValue, LabelRef, ProjectRef, StageCategory, UpsertLabel, WorkItem,
@@ -27,24 +28,25 @@ use crate::domain::item::{
 };
 use crate::domain::mutation::{
     BodyPatch, CreateWorkItem, LabelPatch, Patch, TransitionRequest, TransitionTarget,
-    WorkItemPatch,
+    WorkItemPatch, check_expected_version,
 };
-use crate::domain::query::{AssigneeFilter, FilterSpec, Page, PageReq, QueryInput, SortOrder};
+use crate::domain::query::{
+    AssigneeFilter, FilterSpec, NumberedPage, Page, PageReq, QueryInput, SortOrder,
+    paginate_numbered_pages, parse_offset_cursor,
+};
 use crate::domain::schema::{
     FieldSchemaDef, FieldValueType, Project, ProjectSchema, StatusSchemaDef,
 };
 use crate::domain::strings::{contains_ignore_case, unicode_eq_ignore_case};
 use crate::ports::{
-    AttachmentPort, Backend, Capabilities, CorePort, DeletablePort, FilterCaps, GraphPort,
-    HistoryPort, KnowledgePort, LabelWritePort,
+    AttachmentPort, Backend, Capabilities, CorePort, DeletablePort, DocAttachmentPort, FilterCaps,
+    GraphPort, HistoryPort, KnowledgePort, LabelWritePort,
 };
 
 use models::*;
 
 const MAX_PER_PAGE: usize = 100;
 const MAX_REDIRECTS: usize = 5;
-const ATTACHMENT_BLOCK_START: &str = "<!-- track:attachments:start -->";
-const ATTACHMENT_BLOCK_END: &str = "<!-- track:attachments:end -->";
 
 const LINK_TYPE_DEFAULTS: &[(&str, &str)] = &[
     ("relates", "relates_to"),
@@ -80,6 +82,9 @@ fn gitlab_capabilities() -> &'static Capabilities {
             RelationKind::Blocks,
             RelationKind::BlockedBy,
             RelationKind::ParentOf,
+            RelationKind::ChildOf,
+            RelationKind::Duplicates,
+            RelationKind::DuplicatedBy,
             RelationKind::RelatesTo,
         ]),
         unlink: true,
@@ -89,18 +94,32 @@ fn gitlab_capabilities() -> &'static Capabilities {
         history: true,
         item_attachments: true,
         comment_attachments: false,
+        doc_attachments: true,
         atomic_batch: false,
         label_write: true,
         schema_ddl: false,
-        optimistic_locking: false,
+        optimistic_locking: true,
     })
+}
+
+fn map_item_not_found(err: DomainError, key: &str) -> DomainError {
+    match err {
+        DomainError::Api { status: 404, .. } => DomainError::ItemNotFound(key.to_string()),
+        other => other,
+    }
+}
+
+fn map_project_not_found(err: DomainError, project: &str) -> DomainError {
+    match err {
+        DomainError::Api { status: 404, .. } => DomainError::ProjectNotFound(project.to_string()),
+        other => other,
+    }
 }
 
 /// GitLab REST v4 v3.0 adapter.
 pub struct GitLabAdapter {
-    agent: Agent,
+    http: AuthedHttp,
     base_url: String,
-    token: String,
     project_id: Option<String>,
     link_types: LinkTypeMap,
 }
@@ -112,10 +131,20 @@ impl GitLabAdapter {
         project_id: Option<&str>,
         use_system_certs: bool,
     ) -> Self {
+        let secrets = if token.is_empty() {
+            Vec::new()
+        } else {
+            vec![token.to_string()]
+        };
         Self {
-            agent: http::agent(use_system_certs),
+            http: AuthedHttp::new(
+                http::agent(use_system_certs),
+                "PRIVATE-TOKEN",
+                token,
+                secrets,
+                error_message,
+            ),
             base_url: base_url.trim_end_matches('/').to_string(),
-            token: token.to_string(),
             project_id: project_id.map(str::to_string),
             link_types: LinkTypeMap::new(LINK_TYPE_DEFAULTS, HashMap::new()),
         }
@@ -139,13 +168,21 @@ impl GitLabAdapter {
         })
     }
 
-    fn project_url(&self, path: &str) -> DomainResult<String> {
+    fn project_url_for(&self, project_key: Option<&str>, path: &str) -> DomainResult<String> {
+        let id = match project_key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => p,
+            None => self.configured_project_id()?,
+        };
         Ok(format!(
             "{}/projects/{}{}",
             self.base_url,
-            urlencoding::encode(self.configured_project_id()?),
+            urlencoding::encode(id),
             path
         ))
+    }
+
+    fn project_url(&self, path: &str) -> DomainResult<String> {
+        self.project_url_for(None, path)
     }
 
     fn instance_web_url(&self) -> &str {
@@ -181,11 +218,8 @@ impl GitLabAdapter {
 
     /// Prevent `PRIVATE-TOKEN` from being forwarded to cross-origin redirects.
     fn authorized<B>(&self, request: RequestBuilder<B>) -> RequestBuilder<B> {
-        request
-            .config()
-            .max_redirects(0)
-            .build()
-            .header("PRIVATE-TOKEN", &self.token)
+        self.http
+            .authorized(request.config().max_redirects(0).build())
             .header("Accept", "application/json")
     }
 
@@ -194,15 +228,17 @@ impl GitLabAdapter {
         if status.is_redirection()
             && let Some(location) = response.headers().get("location")
         {
+            let loc = self
+                .http
+                .redact(&String::from_utf8_lossy(location.as_bytes()));
             return Err(DomainError::Api {
                 status: status.as_u16(),
                 message: format!(
-                    "GitLab redirected this request to {}. Only GET requests follow redirects, and only to the configured server, so that the token is not sent to another host. Check the GitLab URL.",
-                    String::from_utf8_lossy(location.as_bytes())
+                    "GitLab redirected this request to {loc}. Only GET requests follow redirects, and only to the configured server, so that the token is not sent to another host. Check the GitLab URL."
                 ),
             });
         }
-        http::check_response(response, error_message)
+        self.http.check_response(response)
     }
 
     fn get(&self, url: &str) -> DomainResult<Response> {
@@ -210,9 +246,9 @@ impl GitLabAdapter {
         let mut redirects = 0;
         loop {
             let response = self
-                .authorized(self.agent.get(&current))
+                .authorized(self.http.agent().get(&current))
                 .call()
-                .map_err(|err| http::map_ureq_err_redacted(err, &self.token))?;
+                .map_err(|err| self.http.map_err(err))?;
             match same_origin_redirect(&current, &response) {
                 Some(target) if redirects < MAX_REDIRECTS => {
                     current = target;
@@ -224,13 +260,15 @@ impl GitLabAdapter {
     }
 
     fn get_json<T: DeserializeOwned>(&self, url: &str) -> DomainResult<T> {
-        read_json(self.get(url)?)
+        self.http.read_json(self.get(url)?)
     }
 
     fn get_all_pages<T: DeserializeOwned>(&self, path: &str) -> DomainResult<Vec<T>> {
         let mut page = 1usize;
         fetch_pages_to_end(&format!("GitLab GET {path}"), || {
-            let url = self.project_url(&format!("{path}?per_page={MAX_PER_PAGE}&page={page}"))?;
+            let sep = if path.contains('?') { '&' } else { '?' };
+            let url =
+                self.project_url(&format!("{path}{sep}per_page={MAX_PER_PAGE}&page={page}"))?;
             let batch: Vec<T> = self.get_json(&url)?;
             page += 1;
             let last = batch.len() < MAX_PER_PAGE;
@@ -247,23 +285,25 @@ impl GitLabAdapter {
             .authorized(request)
             .header("Content-Type", "application/json")
             .send_json(body)
-            .map_err(|err| http::map_ureq_err_redacted(err, &self.token))?;
+            .map_err(|err| self.http.map_err(err))?;
         self.check_response(response)
     }
 
     fn post_json<T: DeserializeOwned>(&self, url: &str, body: &impl Serialize) -> DomainResult<T> {
-        read_json(self.send_json(self.agent.post(url), body)?)
+        self.http
+            .read_json(self.send_json(self.http.agent().post(url), body)?)
     }
 
     fn put_json<T: DeserializeOwned>(&self, url: &str, body: &impl Serialize) -> DomainResult<T> {
-        read_json(self.send_json(self.agent.put(url), body)?)
+        self.http
+            .read_json(self.send_json(self.http.agent().put(url), body)?)
     }
 
     fn delete(&self, url: &str) -> DomainResult<()> {
         let response = self
-            .authorized(self.agent.delete(url))
+            .authorized(self.http.agent().delete(url))
             .call()
-            .map_err(|err| http::map_ureq_err_redacted(err, &self.token))?;
+            .map_err(|err| self.http.map_err(err))?;
         self.check_response(response)?;
         Ok(())
     }
@@ -275,10 +315,10 @@ impl GitLabAdapter {
     ) -> DomainResult<T> {
         let form = Form::new().part("file", http::file_part(file)?);
         let response = self
-            .authorized(self.agent.post(url))
+            .authorized(self.http.agent().post(url))
             .send(form)
-            .map_err(|err| http::map_ureq_err_redacted(err, &self.token))?;
-        read_json(self.check_response(response)?)
+            .map_err(|err| self.http.map_err(err))?;
+        self.http.read_json(self.check_response(response)?)
     }
 
     fn get_project_raw(&self, id: &str) -> DomainResult<GitLabProject> {
@@ -287,19 +327,26 @@ impl GitLabAdapter {
             self.base_url,
             urlencoding::encode(id)
         ))
+        .map_err(|err| map_project_not_found(err, id))
     }
 
     fn get_issue_raw(&self, iid: u64) -> DomainResult<GitLabIssue> {
+        let key = format!("#{iid}");
         self.get_json(&self.project_url(&format!("/issues/{iid}"))?)
+            .map_err(|err| map_item_not_found(err, &key))
     }
 
     fn fetch_project_issues(
         &self,
+        project_override: Option<&str>,
         query: &GitLabQueryParams,
         per_page: usize,
         page: usize,
     ) -> DomainResult<(Vec<GitLabIssue>, Option<u64>)> {
-        let mut url = self.project_url(&format!("/issues?per_page={per_page}&page={page}"))?;
+        let mut url = self.project_url_for(
+            project_override,
+            &format!("/issues?per_page={per_page}&page={page}"),
+        )?;
         let params: [(&str, Option<&str>); 7] = [
             (
                 "search",
@@ -331,23 +378,32 @@ impl GitLabAdapter {
             }
         }
 
-        let response = self.get(&url)?;
+        let response = self.get(&url).map_err(|err| {
+            let proj = project_override
+                .or(self.project_id.as_deref())
+                .unwrap_or("unknown");
+            map_project_not_found(err, proj)
+        })?;
         let total = response
             .headers()
             .get("x-total")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
-        let issues: Vec<GitLabIssue> = read_json(response)?;
+        let issues: Vec<GitLabIssue> = self.http.read_json(response)?;
         Ok((issues, total))
     }
 
     fn set_work_item_parent(
         &self,
         child_global_id: u64,
-        parent_global_id: u64,
+        parent_global_id: Option<u64>,
     ) -> DomainResult<()> {
+        let parent_literal = match parent_global_id {
+            Some(id) => format!(r#""gid://gitlab/Issue/{id}""#),
+            None => "null".to_string(),
+        };
         let query = format!(
-            r#"mutation {{ workItemUpdate(input: {{ id: "gid://gitlab/Issue/{child_global_id}", hierarchyWidget: {{ parentId: "gid://gitlab/Issue/{parent_global_id}" }} }}) {{ workItem {{ id }} errors }} }}"#
+            r#"mutation {{ workItemUpdate(input: {{ id: "gid://gitlab/Issue/{child_global_id}", hierarchyWidget: {{ parentId: {parent_literal} }} }}) {{ workItem {{ id }} errors }} }}"#
         );
         let result: Value = self.post_json(&self.graphql_url(), &json!({ "query": query }))?;
         if let Some(arr) = result.get("errors").and_then(Value::as_array)
@@ -360,7 +416,7 @@ impl GitLabAdapter {
                 .join("; ");
             return Err(DomainError::Api {
                 status: 0,
-                message: format!("GraphQL error: {msg}"),
+                message: self.http.redact(&format!("GraphQL error: {msg}")),
             });
         }
         if let Some(arr) = result
@@ -377,10 +433,94 @@ impl GitLabAdapter {
                 .join("; ");
             return Err(DomainError::Api {
                 status: 0,
-                message: format!("Failed to set parent: {msg}"),
+                message: self.http.redact(&format!("Failed to set parent: {msg}")),
             });
         }
         Ok(())
+    }
+
+    fn fetch_work_item_hierarchy(&self, global_id: u64) -> Vec<Relation> {
+        let query = format!(
+            r#"query {{ workItem(id: "gid://gitlab/Issue/{global_id}") {{ widgets {{ ... on WorkItemWidgetHierarchy {{ parent {{ id iid title }} children {{ nodes {{ id iid title }} }} }} }} }} }}"#
+        );
+        let Ok(result): DomainResult<Value> =
+            self.post_json(&self.graphql_url(), &json!({ "query": query }))
+        else {
+            return Vec::new();
+        };
+        let Some(widgets) = result
+            .get("data")
+            .and_then(|d| d.get("workItem"))
+            .and_then(|w| w.get("widgets"))
+            .and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+
+        let mut relations = Vec::new();
+        for widget in widgets {
+            if let Some(parent) = widget.get("parent").filter(|p| !p.is_null())
+                && let Some(rel) =
+                    graphql_hierarchy_node_to_relation(parent, RelationKind::ChildOf, "INWARD")
+            {
+                relations.push(rel);
+            }
+            if let Some(nodes) = widget
+                .get("children")
+                .and_then(|c| c.get("nodes"))
+                .and_then(Value::as_array)
+            {
+                for child in nodes {
+                    if let Some(rel) =
+                        graphql_hierarchy_node_to_relation(child, RelationKind::ParentOf, "OUTWARD")
+                    {
+                        relations.push(rel);
+                    }
+                }
+            }
+        }
+        relations
+    }
+
+    fn resolve_milestone_id(&self, milestone: &str) -> DomainResult<u64> {
+        let trimmed = milestone.trim();
+        if let Ok(id) = trimmed.parse::<u64>() {
+            return Ok(id);
+        }
+        let url = self.project_url(&format!(
+            "/milestones?title={}&per_page={MAX_PER_PAGE}",
+            urlencoding::encode(trimmed)
+        ))?;
+        let milestones: Vec<GitLabMilestone> = self.get_json(&url)?;
+        milestones
+            .into_iter()
+            .find(|m| unicode_eq_ignore_case(&m.title, trimmed))
+            .map(|m| m.id)
+            .ok_or_else(|| {
+                DomainError::InvalidInput(format!(
+                    "Milestone '{milestone}' not found in GitLab project '{}'",
+                    self.project_id_str()
+                ))
+            })
+    }
+
+    fn fetch_assignable_users(&self, project_key: &str) -> DomainResult<Vec<ActorRef>> {
+        let proj = (!project_key.trim().is_empty()).then_some(project_key);
+        let users_url = self.project_url_for(proj, &format!("/users?per_page={MAX_PER_PAGE}"))?;
+        let raw_users: Vec<GitLabUser> = match self.get_json(&users_url) {
+            Ok(users) => users,
+            Err(DomainError::Unauthorized) => return Err(DomainError::Unauthorized),
+            Err(_) => {
+                let members_url =
+                    self.project_url_for(proj, &format!("/members/all?per_page={MAX_PER_PAGE}"))?;
+                match self.get_json(&members_url) {
+                    Ok(members) => members,
+                    Err(DomainError::Unauthorized) => return Err(DomainError::Unauthorized),
+                    Err(_) => Vec::new(),
+                }
+            }
+        };
+        Ok(raw_users.iter().map(gitlab_user_to_actor).collect())
     }
 
     fn find_user_id(&self, username: &str) -> DomainResult<u64> {
@@ -436,12 +576,14 @@ impl GitLabAdapter {
     }
 
     fn add_note_raw(&self, iid: u64, body: &str) -> DomainResult<GitLabNote> {
+        let key = format!("#{iid}");
         self.post_json(
             &self.project_url(&format!("/issues/{iid}/notes"))?,
             &CreateGitLabNote {
                 body: body.to_string(),
             },
         )
+        .map_err(|err| map_item_not_found(err, &key))
     }
 
     fn list_wiki_pages_raw(&self, with_content: bool) -> DomainResult<Vec<GitLabWikiPage>> {
@@ -492,6 +634,10 @@ impl Backend for GitLabAdapter {
         Some(self)
     }
 
+    fn as_doc_attachments(&self) -> Option<&dyn DocAttachmentPort> {
+        Some(self)
+    }
+
     fn as_label_write(&self) -> Option<&dyn LabelWritePort> {
         Some(self)
     }
@@ -529,6 +675,11 @@ impl CorePort for GitLabAdapter {
     }
 
     fn project_schema(&self, project_key: &str) -> DomainResult<ProjectSchema> {
+        let assignable_users = if self.project_id.is_some() || !project_key.trim().is_empty() {
+            self.fetch_assignable_users(project_key)?
+        } else {
+            Vec::new()
+        };
         Ok(ProjectSchema {
             project_key: project_key.to_string(),
             is_project_independent: true,
@@ -537,6 +688,12 @@ impl CorePort for GitLabAdapter {
             states: vec![
                 StatusSchemaDef {
                     name: "Open".to_string(),
+                    aliases: vec![
+                        "open".to_string(),
+                        "reopen".to_string(),
+                        "reopened".to_string(),
+                        "in progress".to_string(),
+                    ],
                     stage: StageCategory::Todo,
                     ordinal: 0,
                     is_default_for_stage: true,
@@ -545,6 +702,14 @@ impl CorePort for GitLabAdapter {
                 },
                 StatusSchemaDef {
                     name: "Closed".to_string(),
+                    aliases: vec![
+                        "close".to_string(),
+                        "done".to_string(),
+                        "completed".to_string(),
+                        "resolved".to_string(),
+                        "canceled".to_string(),
+                        "cancelled".to_string(),
+                    ],
                     stage: StageCategory::Done,
                     ordinal: 1,
                     is_default_for_stage: true,
@@ -591,14 +756,12 @@ impl CorePort for GitLabAdapter {
                     aliases: Vec::new(),
                     value_type: FieldValueType::SingleEnum,
                     required_on_create: false,
-                    read_only_hint: Some(
-                        "Milestones are read-only in GitLab REST patch for now.".to_string(),
-                    ),
+                    read_only_hint: None,
                     allowed_values: Vec::new(),
                     values_exhaustive: false,
                 },
             ],
-            assignable_users: Vec::new(),
+            assignable_users,
             server_templates: Vec::new(),
         })
     }
@@ -616,84 +779,188 @@ impl CorePort for GitLabAdapter {
         ))
     }
 
-    fn search_items(&self, query: &QueryInput, page: PageReq) -> DomainResult<Page<WorkItem>> {
-        if page.limit == 0 {
-            return Ok(Page::from_items(Vec::new()));
-        }
-        let params = match query {
+    fn search_items(&self, query: &QueryInput, page_req: PageReq) -> DomainResult<Page<WorkItem>> {
+        let (project_override, params) = match query {
             QueryInput::Filter(spec) => match compile_filter_spec(spec)? {
-                Some(p) => p,
-                None => return Ok(Page::from_items(Vec::new())),
+                Some(p) => (
+                    spec.project
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    p,
+                ),
+                None => return Ok(Page::with_total(Vec::new(), 0)),
             },
-            QueryInput::Native { query, .. } => convert_native_query_to_params(query),
+            QueryInput::Native { query, project } => (
+                project.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                convert_native_query_to_params(query),
+            ),
         };
-        let per_page = page.limit.clamp(1, MAX_PER_PAGE);
-        let page_num: usize = page
-            .cursor
-            .as_deref()
-            .and_then(|c| c.parse::<usize>().ok())
-            .filter(|n| *n >= 1)
-            .unwrap_or(1);
-        let (issues, total) = self.fetch_project_issues(&params, per_page, page_num)?;
-        let count = issues.len();
-        let project_id = self.project_id_str();
-        let items = issues
-            .into_iter()
-            .map(|i| gitlab_issue_to_item(i, &project_id))
-            .collect();
-        let next_cursor = (count == per_page).then(|| (page_num + 1).to_string());
-        Ok(Page {
-            items,
-            next_cursor,
-            total,
+        let target_project = project_override
+            .map(str::to_string)
+            .unwrap_or_else(|| self.project_id_str());
+
+        paginate_numbered_pages(&page_req, MAX_PER_PAGE, |page_num, per_page| {
+            let (issues, total) =
+                self.fetch_project_issues(project_override, &params, per_page, page_num)?;
+            let raw_len = issues.len();
+            let items = issues
+                .into_iter()
+                .map(|i| gitlab_issue_to_item(i, &target_project))
+                .collect();
+            Ok(NumberedPage {
+                items,
+                raw_len,
+                total,
+            })
         })
     }
 
     fn count_items(&self, query: &QueryInput) -> DomainResult<Option<u64>> {
-        let params = match query {
+        let (project_override, params) = match query {
             QueryInput::Filter(spec) => match compile_filter_spec(spec)? {
-                Some(p) => p,
+                Some(p) => (
+                    spec.project
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    p,
+                ),
                 None => return Ok(Some(0)),
             },
-            QueryInput::Native { query, .. } => convert_native_query_to_params(query),
+            QueryInput::Native { query, project } => (
+                project.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                convert_native_query_to_params(query),
+            ),
         };
-        Ok(self.fetch_project_issues(&params, 1, 1)?.1)
+        Ok(self
+            .fetch_project_issues(project_override, &params, 1, 1)?
+            .1)
     }
 
     fn create_item(&self, cmd: &CreateWorkItem) -> DomainResult<WorkItem> {
+        if cmd.kind.is_some() {
+            return Err(DomainError::Unsupported(
+                "GitLab REST v4 issue creation does not support setting 'kind'".to_string(),
+            ));
+        }
+        if cmd.priority.is_some() {
+            return Err(DomainError::Unsupported(
+                "GitLab issues do not support setting 'priority'".to_string(),
+            ));
+        }
+        validate_no_commas_in_labels(&cmd.labels)?;
+        let initial_event = cmd
+            .initial_status
+            .as_ref()
+            .map(resolve_transition_event)
+            .transpose()?;
+
+        let mut weight = None;
+        let mut due_date = None;
+        let mut confidential = None;
+        let mut milestone_from_attr = None;
+        for (name, val) in &cmd.attributes {
+            apply_gitlab_create_attr(
+                name,
+                val,
+                &mut weight,
+                &mut due_date,
+                &mut confidential,
+                &mut milestone_from_attr,
+            )?;
+        }
+
+        let milestone_id = match cmd.milestone.as_deref().or(milestone_from_attr.as_deref()) {
+            Some(m) => Some(self.resolve_milestone_id(m)?),
+            None => None,
+        };
+
         let labels = (!cmd.labels.is_empty()).then(|| cmd.labels.join(","));
         let assignee_ids = if cmd.assignees.is_empty() {
             None
         } else {
             Some(self.resolve_assignee_ids(&cmd.assignees)?)
         };
-        let parent_global_id = cmd
+        let parent_info = cmd
             .parent_key
             .as_deref()
-            .map(|parent| self.get_issue_raw(parse_issue_iid(parent)?).map(|i| i.id))
+            .map(|parent| {
+                let iid = parse_issue_iid(parent)?;
+                let id = self.get_issue_raw(iid)?.id;
+                Ok::<_, DomainError>((id, format!("#{iid}")))
+            })
             .transpose()?;
+
+        let target_project =
+            (!cmd.project_key.trim().is_empty()).then_some(cmd.project_key.as_str());
+        let project_label = target_project
+            .map(str::to_string)
+            .unwrap_or_else(|| self.project_id_str());
 
         let body = CreateGitLabIssue {
             title: cmd.title.clone(),
             description: cmd.body.clone(),
             labels,
             assignee_ids,
-            milestone_id: None,
-            issue_type: parent_global_id.map(|_| "task".to_string()),
+            milestone_id,
+            issue_type: parent_info.as_ref().map(|_| "task".to_string()),
+            weight,
+            due_date,
+            confidential,
         };
-        let created: GitLabIssue = self.post_json(&self.project_url("/issues")?, &body)?;
-        if let Some(parent_id) = parent_global_id {
-            self.set_work_item_parent(created.id, parent_id)?;
+        let mut created: GitLabIssue = self
+            .post_json(&self.project_url_for(target_project, "/issues")?, &body)
+            .map_err(|err| map_project_not_found(err, &project_label))?;
+
+        if let Some((parent_id, _)) = parent_info {
+            self.set_work_item_parent(created.id, Some(parent_id))?;
         }
-        Ok(gitlab_issue_to_item(created, &self.project_id_str()))
+        if let Some("close") = initial_event {
+            let update = UpdateGitLabIssue {
+                state_event: Some("close".to_string()),
+                ..Default::default()
+            };
+            let key = format!("#{}", created.iid);
+            created = self
+                .put_json(
+                    &self.project_url_for(target_project, &format!("/issues/{}", created.iid))?,
+                    &update,
+                )
+                .map_err(|err| map_item_not_found(err, &key))?;
+        }
+
+        let mut item = gitlab_issue_to_item(created, &project_label);
+        if let Some((_, parent_key)) = parent_info {
+            item.parent_key = Some(parent_key);
+        }
+        Ok(item)
     }
 
     fn patch_item(&self, key: &str, patch: &WorkItemPatch) -> DomainResult<WorkItem> {
+        if !matches!(patch.kind, Patch::Unchanged) {
+            return Err(DomainError::Unsupported(
+                "GitLab REST v4 issue patch does not support setting 'kind'".to_string(),
+            ));
+        }
+        if !matches!(patch.priority, Patch::Unchanged) {
+            return Err(DomainError::Unsupported(
+                "GitLab issues do not support setting 'priority'".to_string(),
+            ));
+        }
+
         let iid = parse_issue_iid(key)?;
-        let need_existing = matches!(&patch.body, Patch::Set(BodyPatch::Append(_)))
-            || matches!(&patch.labels, LabelPatch::Modify { .. });
+        let need_existing = patch.expected_version.is_some()
+            || matches!(&patch.body, Patch::Set(BodyPatch::Append(_)))
+            || matches!(&patch.parent_key, Patch::Clear);
         let existing = if need_existing {
-            Some(self.get_issue_raw(iid)?)
+            let issue = self.get_issue_raw(iid)?;
+            check_expected_version(
+                patch.expected_version.as_deref(),
+                gitlab_issue_version(&issue).as_deref(),
+                key,
+            )?;
+            Some(issue)
         } else {
             None
         };
@@ -703,39 +970,28 @@ impl CorePort for GitLabAdapter {
             ..Default::default()
         };
 
-        match &patch.body {
-            Patch::Unchanged => {}
-            Patch::Clear => update.description = Some(Some(String::new())),
-            Patch::Set(BodyPatch::Replace(md)) => update.description = Some(Some(md.clone())),
-            Patch::Set(BodyPatch::Append(md)) => {
-                let prev = existing
-                    .as_ref()
-                    .and_then(|e| e.description.as_deref())
-                    .unwrap_or("");
-                let next = if prev.is_empty() {
-                    md.clone()
-                } else {
-                    format!("{prev}{md}")
-                };
-                update.description = Some(Some(next));
-            }
+        if let Some(next_body) = patch
+            .body
+            .apply(existing.as_ref().and_then(|e| e.description.as_deref()))
+        {
+            update.description = Some(Some(next_body.unwrap_or_default()));
         }
 
         match &patch.labels {
             LabelPatch::Unchanged => {}
-            LabelPatch::Replace(labels) => update.labels = Some(labels.join(",")),
+            LabelPatch::Replace(labels) => {
+                validate_no_commas_in_labels(labels)?;
+                update.labels = Some(labels.join(","));
+            }
             LabelPatch::Modify { add, remove } => {
-                let mut current = existing
-                    .as_ref()
-                    .map(|e| e.labels.clone())
-                    .unwrap_or_default();
-                current.retain(|l| !remove.iter().any(|r| unicode_eq_ignore_case(l, r)));
-                for name in add {
-                    if !current.iter().any(|l| unicode_eq_ignore_case(l, name)) {
-                        current.push(name.clone());
-                    }
+                validate_no_commas_in_labels(add)?;
+                validate_no_commas_in_labels(remove)?;
+                if !add.is_empty() {
+                    update.add_labels = Some(add.join(","));
                 }
-                update.labels = Some(current.join(","));
+                if !remove.is_empty() {
+                    update.remove_labels = Some(remove.join(","));
+                }
             }
         }
 
@@ -745,93 +1001,115 @@ impl CorePort for GitLabAdapter {
             Patch::Set(list) => update.assignee_ids = Some(self.resolve_assignee_ids(list)?),
         }
 
-        let parent_global_id = match &patch.parent_key {
+        match &patch.milestone {
+            Patch::Unchanged => {}
+            Patch::Clear => update.milestone_id = Some(0),
+            Patch::Set(m) => update.milestone_id = Some(self.resolve_milestone_id(m)?),
+        }
+
+        for (name, val) in &patch.attributes {
+            apply_gitlab_patch_attr(name, val.as_ref(), &mut update, |m| {
+                self.resolve_milestone_id(m)
+            })?;
+        }
+
+        let parent_op = match &patch.parent_key {
             Patch::Unchanged => None,
-            Patch::Clear => {
-                return Err(DomainError::Unsupported(
-                    "Clearing GitLab parent issue link is not supported via REST patch".to_string(),
-                ));
+            Patch::Clear => Some((None, None)),
+            Patch::Set(parent) => {
+                let p_iid = parse_issue_iid(parent)?;
+                let p_id = self.get_issue_raw(p_iid)?.id;
+                Some((Some(p_id), Some(format!("#{p_iid}"))))
             }
-            Patch::Set(parent) => Some(self.get_issue_raw(parse_issue_iid(parent)?)?.id),
         };
 
         let has_rest_fields = update.title.is_some()
             || update.description.is_some()
             || update.labels.is_some()
+            || update.add_labels.is_some()
+            || update.remove_labels.is_some()
             || update.state_event.is_some()
             || update.assignee_ids.is_some()
-            || update.milestone_id.is_some();
+            || update.milestone_id.is_some()
+            || update.weight.is_some()
+            || update.due_date.is_some()
+            || update.confidential.is_some();
 
         let updated = if has_rest_fields {
-            self.put_json(&self.project_url(&format!("/issues/{iid}"))?, &update)?
+            self.put_json(&self.project_url(&format!("/issues/{iid}"))?, &update)
+                .map_err(|err| map_item_not_found(err, key))?
         } else if let Some(ex) = existing {
             ex
         } else {
             self.get_issue_raw(iid)?
         };
 
-        if let Some(parent_id) = parent_global_id {
-            self.set_work_item_parent(updated.id, parent_id)?;
+        let mut parent_override = None;
+        if let Some((parent_id_opt, parent_key_opt)) = parent_op {
+            self.set_work_item_parent(updated.id, parent_id_opt)?;
+            parent_override = Some(parent_key_opt);
         }
 
-        Ok(gitlab_issue_to_item(updated, &self.project_id_str()))
+        let mut item = gitlab_issue_to_item(updated, &self.project_id_str());
+        if let Some(p_override) = parent_override {
+            item.parent_key = p_override;
+        }
+        Ok(item)
     }
 
     fn transition_item(&self, key: &str, req: &TransitionRequest) -> DomainResult<WorkItem> {
+        if !req.transition_attributes.is_empty() {
+            return Err(DomainError::Unsupported(
+                "GitLab does not support transition attributes".to_string(),
+            ));
+        }
+
         let iid = parse_issue_iid(key)?;
-        let state_event = match &req.target {
-            TransitionTarget::Stage { stage } => match stage {
-                StageCategory::Done | StageCategory::Canceled => "close",
-                StageCategory::Triage
-                | StageCategory::Todo
-                | StageCategory::InProgress
-                | StageCategory::Blocked
-                | StageCategory::Review => "reopen",
-            },
-            TransitionTarget::StatusName(name) => state_event_for(name).ok_or_else(|| {
-                DomainError::InvalidInput(format!(
-                    "Invalid GitLab state '{name}'. Valid states: Open, Closed"
-                ))
-            })?,
-        };
+        let state_event = resolve_transition_event(&req.target)?;
+
+        if req.expected_version.is_some() {
+            let existing = self.get_issue_raw(iid)?;
+            check_expected_version(
+                req.expected_version.as_deref(),
+                gitlab_issue_version(&existing).as_deref(),
+                key,
+            )?;
+        }
+
         let update = UpdateGitLabIssue {
             state_event: Some(state_event.to_string()),
             ..Default::default()
         };
-        let updated: GitLabIssue =
-            self.put_json(&self.project_url(&format!("/issues/{iid}"))?, &update)?;
-        if let Some(comment) = req.comment.as_deref() {
+        let updated: GitLabIssue = self
+            .put_json(&self.project_url(&format!("/issues/{iid}"))?, &update)
+            .map_err(|err| map_item_not_found(err, key))?;
+        if let Some(comment) = req.comment.as_deref()
+            && !comment.is_empty()
+        {
             self.add_note_raw(iid, comment)?;
         }
         Ok(gitlab_issue_to_item(updated, &self.project_id_str()))
     }
 
-    fn list_comments(&self, key: &str, page: PageReq) -> DomainResult<Page<Comment>> {
-        if page.limit == 0 {
-            return Ok(Page::from_items(Vec::new()));
-        }
+    fn list_comments(&self, key: &str, page_req: PageReq) -> DomainResult<Page<Comment>> {
         let iid = parse_issue_iid(key)?;
-        let per_page = page.limit.clamp(1, MAX_PER_PAGE);
-        let page_num: usize = page
-            .cursor
-            .as_deref()
-            .and_then(|c| c.parse::<usize>().ok())
-            .filter(|n| *n >= 1)
-            .unwrap_or(1);
-        let raw_notes: Vec<GitLabNote> = self.get_json(&self.project_url(&format!(
-            "/issues/{iid}/notes?per_page={per_page}&page={page_num}"
-        ))?)?;
-        let raw_len = raw_notes.len();
-        let items = raw_notes
-            .into_iter()
-            .filter(|n| !n.system)
-            .map(gitlab_note_to_comment)
-            .collect();
-        let next_cursor = (raw_len == per_page).then(|| (page_num + 1).to_string());
-        Ok(Page {
-            items,
-            next_cursor,
-            total: None,
+        paginate_numbered_pages(&page_req, MAX_PER_PAGE, |page_num, per_page| {
+            let raw_notes: Vec<GitLabNote> = self
+                .get_json(&self.project_url(&format!(
+                    "/issues/{iid}/notes?per_page={per_page}&page={page_num}"
+                ))?)
+                .map_err(|err| map_item_not_found(err, key))?;
+            let raw_len = raw_notes.len();
+            let items = raw_notes
+                .into_iter()
+                .filter(|n| !n.system)
+                .map(gitlab_note_to_comment)
+                .collect();
+            Ok(NumberedPage {
+                items,
+                raw_len,
+                total: None,
+            })
         })
     }
 
@@ -845,6 +1123,7 @@ impl DeletablePort for GitLabAdapter {
     fn delete_item(&self, key: &str) -> DomainResult<()> {
         let iid = parse_issue_iid(key)?;
         self.delete(&self.project_url(&format!("/issues/{iid}"))?)
+            .map_err(|err| map_item_not_found(err, key))
     }
 }
 
@@ -877,9 +1156,14 @@ impl GraphPort for GitLabAdapter {
 
     fn list_relations(&self, key: &str) -> DomainResult<Vec<Relation>> {
         let iid = parse_issue_iid(key)?;
-        let links: Vec<GitLabIssueLink> =
-            self.get_json(&self.project_url(&format!("/issues/{iid}/links"))?)?;
-        Ok(links.into_iter().map(gitlab_link_to_relation).collect())
+        let links: Vec<GitLabIssueLink> = self
+            .get_json(&self.project_url(&format!("/issues/{iid}/links"))?)
+            .map_err(|err| map_item_not_found(err, key))?;
+        let mut relations: Vec<Relation> = links.into_iter().map(gitlab_link_to_relation).collect();
+        if let Ok(issue) = self.get_issue_raw(iid) {
+            relations.extend(self.fetch_work_item_hierarchy(issue.id));
+        }
+        Ok(relations)
     }
 
     fn add_relation(&self, from: &str, kind: &RelationKind, to: &str) -> DomainResult<()> {
@@ -887,12 +1171,12 @@ impl GraphPort for GitLabAdapter {
             RelationKind::ParentOf => {
                 let parent_id = self.get_issue_raw(parse_issue_iid(from)?)?.id;
                 let child_id = self.get_issue_raw(parse_issue_iid(to)?)?.id;
-                return self.set_work_item_parent(child_id, parent_id);
+                return self.set_work_item_parent(child_id, Some(parent_id));
             }
             RelationKind::ChildOf => {
                 let child_id = self.get_issue_raw(parse_issue_iid(from)?)?.id;
                 let parent_id = self.get_issue_raw(parse_issue_iid(to)?)?.id;
-                return self.set_work_item_parent(child_id, parent_id);
+                return self.set_work_item_parent(child_id, Some(parent_id));
             }
             _ => {}
         }
@@ -905,7 +1189,8 @@ impl GraphPort for GitLabAdapter {
             link_type,
         };
         let url = self.project_url(&format!("/issues/{source_iid}/links"))?;
-        self.send_json(self.agent.post(&url), &body)?;
+        self.send_json(self.http.agent().post(&url), &body)
+            .map_err(|err| map_item_not_found(err, from))?;
         Ok(())
     }
 
@@ -917,18 +1202,22 @@ impl GraphPort for GitLabAdapter {
             ))
         })?;
         self.delete(&self.project_url(&format!("/issues/{iid}/links/{link_id}"))?)
+            .map_err(|err| map_item_not_found(err, from))
     }
 }
 
 impl HistoryPort for GitLabAdapter {
     fn list_history(&self, key: &str) -> DomainResult<Vec<HistoryEvent>> {
         let iid = parse_issue_iid(key)?;
-        let state: Vec<GitLabStateEvent> =
-            self.get_all_pages(&format!("/issues/{iid}/resource_state_events"))?;
-        let label: Vec<GitLabLabelEvent> =
-            self.get_all_pages(&format!("/issues/{iid}/resource_label_events"))?;
-        let milestone: Vec<GitLabMilestoneEvent> =
-            self.get_all_pages(&format!("/issues/{iid}/resource_milestone_events"))?;
+        let state: Vec<GitLabStateEvent> = self
+            .get_all_pages(&format!("/issues/{iid}/resource_state_events"))
+            .map_err(|err| map_item_not_found(err, key))?;
+        let label: Vec<GitLabLabelEvent> = self
+            .get_all_pages(&format!("/issues/{iid}/resource_label_events"))
+            .map_err(|err| map_item_not_found(err, key))?;
+        let milestone: Vec<GitLabMilestoneEvent> = self
+            .get_all_pages(&format!("/issues/{iid}/resource_milestone_events"))
+            .map_err(|err| map_item_not_found(err, key))?;
         Ok(gitlab_events_to_history(state, label, milestone))
     }
 }
@@ -947,7 +1236,7 @@ impl LabelWritePort for GitLabAdapter {
     fn update_label(&self, current_name: &str, cmd: &UpsertLabel) -> DomainResult<LabelRef> {
         let label_id = self.find_label_id(current_name)?;
         let body = UpdateGitLabLabel {
-            new_name: Some(cmd.name.clone()),
+            new_name: (cmd.name != current_name).then(|| cmd.name.clone()),
             color: cmd.color.clone(),
             description: cmd.description.clone(),
         };
@@ -1019,22 +1308,24 @@ impl AttachmentPort for GitLabAdapter {
             self.add_note_raw(iid, &lines.join("\n"))?,
         ))
     }
+}
 
+impl DocAttachmentPort for GitLabAdapter {
     fn list_doc_attachments(&self, doc_key: &str) -> DomainResult<Vec<Attachment>> {
         let page = self.get_wiki_page_raw(doc_key)?;
         Ok(
-            parse_managed_attachment_block(page.content.as_deref().unwrap_or_default())
+            ManagedAttachments::parse(page.content.as_deref().unwrap_or_default())
                 .into_iter()
-                .map(|(name, markdown, url)| Attachment {
-                    id: markdown.clone(),
-                    name,
+                .map(|entry| Attachment {
+                    id: entry.markdown.clone(),
+                    name: entry.name,
                     size: 0,
                     mime_type: None,
-                    url: Some(url),
+                    url: Some(entry.url),
                     created_at: None,
                     author: None,
                     comment_id: None,
-                    markdown: Some(markdown),
+                    markdown: Some(entry.markdown),
                 })
                 .collect(),
         )
@@ -1051,18 +1342,17 @@ impl AttachmentPort for GitLabAdapter {
             ));
         }
         let page = self.get_wiki_page_raw(doc_key)?;
-        let mut entries =
-            parse_managed_attachment_block(page.content.as_deref().unwrap_or_default());
+        let mut entries = ManagedAttachments::parse(page.content.as_deref().unwrap_or_default());
         let mut uploaded = Vec::new();
         for file in &upload.files {
             let res: GitLabWikiAttachment =
                 self.post_file(&self.project_url("/wikis/attachments")?, file)?;
-            entries.retain(|(_, _, url)| url != &res.link.url);
-            entries.push((
-                res.file_name.clone(),
-                res.link.markdown.clone(),
-                res.link.url.clone(),
-            ));
+            entries.retain(|e| e.url != res.link.url);
+            entries.push(ManagedAttachmentEntry {
+                name: res.file_name.clone(),
+                url: res.link.url.clone(),
+                markdown: res.link.markdown.clone(),
+            });
             uploaded.push(Attachment {
                 id: res.file_path,
                 name: res.file_name,
@@ -1076,13 +1366,13 @@ impl AttachmentPort for GitLabAdapter {
             });
         }
         let content =
-            replace_managed_attachment_block(page.content.as_deref().unwrap_or_default(), &entries);
+            ManagedAttachments::replace(page.content.as_deref().unwrap_or_default(), &entries);
         self.update_wiki_page_raw(
             doc_key,
             &UpdateGitLabWikiPage {
                 title: None,
                 content: Some(content),
-                format: Some("markdown".to_string()),
+                format: None,
             },
         )?;
         Ok(uploaded)
@@ -1106,26 +1396,18 @@ impl KnowledgePort for GitLabAdapter {
         if page.limit == 0 {
             return Ok(Page::from_items(Vec::new()));
         }
+        let offset = parse_offset_cursor(page.cursor.as_deref())?;
         let all = self.list_wiki_pages_raw(true)?;
-        let offset = page
-            .cursor
-            .as_deref()
-            .and_then(|c| c.parse::<usize>().ok())
-            .unwrap_or(0);
-        let total = all.len() as u64;
+        let paged = Page::paginate_vec(all, offset, page.limit);
         let project_id = self.project_id_str();
-        let items: Vec<Document> = all
-            .into_iter()
-            .skip(offset)
-            .take(page.limit)
-            .map(|p| gitlab_wiki_to_doc(p, &project_id))
-            .collect();
-        let next_offset = offset + items.len();
-        let next_cursor = ((next_offset as u64) < total).then(|| next_offset.to_string());
         Ok(Page {
-            items,
-            next_cursor,
-            total: Some(total),
+            items: paged
+                .items
+                .into_iter()
+                .map(|p| gitlab_wiki_to_doc(p, &project_id))
+                .collect(),
+            next_cursor: paged.next_cursor,
+            total: paged.total,
         })
     }
 
@@ -1133,6 +1415,7 @@ impl KnowledgePort for GitLabAdapter {
         if page.limit == 0 {
             return Ok(Page::from_items(Vec::new()));
         }
+        let offset = parse_offset_cursor(page.cursor.as_deref())?;
         let q = query.to_lowercase();
         let matched: Vec<GitLabWikiPage> = self
             .list_wiki_pages_raw(true)?
@@ -1142,25 +1425,16 @@ impl KnowledgePort for GitLabAdapter {
                     || contains_ignore_case(p.content.as_deref().unwrap_or_default(), &q)
             })
             .collect();
-        let offset = page
-            .cursor
-            .as_deref()
-            .and_then(|c| c.parse::<usize>().ok())
-            .unwrap_or(0);
-        let total = matched.len() as u64;
+        let paged = Page::paginate_vec(matched, offset, page.limit);
         let project_id = self.project_id_str();
-        let items: Vec<Document> = matched
-            .into_iter()
-            .skip(offset)
-            .take(page.limit)
-            .map(|p| gitlab_wiki_to_doc(p, &project_id))
-            .collect();
-        let next_offset = offset + items.len();
-        let next_cursor = ((next_offset as u64) < total).then(|| next_offset.to_string());
         Ok(Page {
-            items,
-            next_cursor,
-            total: Some(total),
+            items: paged
+                .items
+                .into_iter()
+                .map(|p| gitlab_wiki_to_doc(p, &project_id))
+                .collect(),
+            next_cursor: paged.next_cursor,
+            total: paged.total,
         })
     }
 
@@ -1170,34 +1444,36 @@ impl KnowledgePort for GitLabAdapter {
         } else {
             cmd.title.clone()
         };
+        let target_project =
+            (!cmd.project_key.trim().is_empty()).then_some(cmd.project_key.as_str());
+        let project_label = target_project
+            .map(str::to_string)
+            .unwrap_or_else(|| self.project_id_str());
         let body = CreateGitLabWikiPage {
             title,
             content: cmd.body.clone().unwrap_or_default(),
             format: Some("markdown".to_string()),
         };
-        let created: GitLabWikiPage = self.post_json(&self.project_url("/wikis")?, &body)?;
-        Ok(gitlab_wiki_to_doc(created, &self.project_id_str()))
+        let created: GitLabWikiPage = self
+            .post_json(&self.project_url_for(target_project, "/wikis")?, &body)
+            .map_err(|err| map_project_not_found(err, &project_label))?;
+        Ok(gitlab_wiki_to_doc(created, &project_label))
     }
 
     fn patch_doc(&self, key: &str, patch: &DocPatch) -> DomainResult<Document> {
-        let content = match &patch.body {
-            Patch::Unchanged => None,
-            Patch::Clear => Some(String::new()),
-            Patch::Set(BodyPatch::Replace(md)) => Some(md.clone()),
-            Patch::Set(BodyPatch::Append(md)) => {
-                let existing = self.get_wiki_page_raw(key)?;
-                let prev = existing.content.unwrap_or_default();
-                Some(if prev.is_empty() {
-                    md.clone()
-                } else {
-                    format!("{prev}{md}")
-                })
-            }
+        let existing = if matches!(patch.body, Patch::Set(BodyPatch::Append(_))) {
+            Some(self.get_wiki_page_raw(key)?)
+        } else {
+            None
         };
+        let content = patch
+            .body
+            .apply(existing.as_ref().and_then(|p| p.content.as_deref()))
+            .map(|opt| opt.unwrap_or_default());
         let update = UpdateGitLabWikiPage {
             title: patch.title.clone(),
             content,
-            format: Some("markdown".to_string()),
+            format: None,
         };
         Ok(gitlab_wiki_to_doc(
             self.update_wiki_page_raw(key, &update)?,
@@ -1282,6 +1558,8 @@ fn compile_filter_spec(spec: &FilterSpec) -> DomainResult<Option<GitLabQueryPara
             "GitLab REST v4 does not support OR-matching multiple labels_any".to_string(),
         ));
     }
+    validate_no_commas_in_labels(&spec.labels_all)?;
+    validate_no_commas_in_labels(&spec.labels_any)?;
 
     let mut params = GitLabQueryParams::default();
     let mut allow_open = true;
@@ -1290,22 +1568,33 @@ fn compile_filter_spec(spec: &FilterSpec) -> DomainResult<Option<GitLabQueryPara
         allow_open = spec.stages_in.iter().any(|s| !s.is_terminal());
         allow_closed = spec.stages_in.iter().any(|s| s.is_terminal());
     }
+    // GitLab only models Open (Todo) and Closed (Done): excluding Blocked/Review/InProgress
+    // must NOT collapse to state=closed, and excluding Canceled must NOT collapse to state=opened.
     for s in &spec.stages_not_in {
-        if s.is_terminal() {
-            allow_closed = false;
-        } else {
-            allow_open = false;
+        match s {
+            StageCategory::Todo => allow_open = false,
+            StageCategory::Done => allow_closed = false,
+            StageCategory::Triage
+            | StageCategory::InProgress
+            | StageCategory::Blocked
+            | StageCategory::Review
+            | StageCategory::Canceled => {}
         }
     }
     if !spec.statuses_in.is_empty() {
-        let wants_open = spec
-            .statuses_in
-            .iter()
-            .any(|s| matches!(s.to_ascii_lowercase().as_str(), "open" | "opened"));
-        let wants_closed = spec
-            .statuses_in
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case("closed"));
+        let mut wants_open = false;
+        let mut wants_closed = false;
+        for s in &spec.statuses_in {
+            match state_event_for(s) {
+                Some("reopen") => wants_open = true,
+                Some("close") => wants_closed = true,
+                _ => {
+                    return Err(DomainError::InvalidInput(format!(
+                        "Unknown GitLab issue status '{s}'; expected 'Open' or 'Closed'"
+                    )));
+                }
+            }
+        }
         allow_open = allow_open && wants_open;
         allow_closed = allow_closed && wants_closed;
     }
@@ -1350,6 +1639,180 @@ fn compile_filter_spec(spec: &FilterSpec) -> DomainResult<Option<GitLabQueryPara
     }
 
     Ok(Some(params))
+}
+
+fn validate_no_commas_in_labels(labels: &[String]) -> DomainResult<()> {
+    if let Some(bad) = labels.iter().find(|l| l.contains(',')) {
+        return Err(DomainError::InvalidInput(format!(
+            "GitLab REST v4 cannot express label '{bad}' containing a comma"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_gitlab_weight(name: &str, val: &AttributeValue) -> DomainResult<i64> {
+    match val {
+        AttributeValue::Number(n) => n.as_i64().ok_or_else(|| {
+            DomainError::InvalidInput(format!("Field '{name}' must be an integer, got '{n}'"))
+        }),
+        AttributeValue::Text(s) => s.trim().parse::<i64>().map_err(|_| {
+            DomainError::InvalidInput(format!("Field '{name}' must be an integer, got '{s}'"))
+        }),
+        other => Err(DomainError::InvalidInput(format!(
+            "Field '{name}' must be an integer, got {other:?}"
+        ))),
+    }
+}
+
+fn parse_gitlab_due_date(name: &str, val: &AttributeValue) -> DomainResult<String> {
+    match val {
+        AttributeValue::Date(d) => Ok(d.format("%Y-%m-%d").to_string()),
+        AttributeValue::Text(s) => {
+            let trimmed = s.trim();
+            let d = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").map_err(|_| {
+                DomainError::InvalidInput(format!(
+                    "Field '{name}' must be YYYY-MM-DD, got '{trimmed}'"
+                ))
+            })?;
+            Ok(d.format("%Y-%m-%d").to_string())
+        }
+        other => Err(DomainError::InvalidInput(format!(
+            "Field '{name}' must be a YYYY-MM-DD date, got {other:?}"
+        ))),
+    }
+}
+
+fn parse_gitlab_bool(name: &str, val: &AttributeValue) -> DomainResult<bool> {
+    match val {
+        AttributeValue::Bool(b) => Ok(*b),
+        AttributeValue::Text(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(true),
+            "false" | "0" | "no" => Ok(false),
+            _ => Err(DomainError::InvalidInput(format!(
+                "Field '{name}' must be a boolean, got '{s}'"
+            ))),
+        },
+        other => Err(DomainError::InvalidInput(format!(
+            "Field '{name}' must be a boolean, got {other:?}"
+        ))),
+    }
+}
+
+fn parse_gitlab_milestone_text(name: &str, val: &AttributeValue) -> DomainResult<String> {
+    match val {
+        AttributeValue::Text(s) | AttributeValue::Enum(s) => Ok(s.clone()),
+        AttributeValue::Number(n) => Ok(n.to_string()),
+        other => Err(DomainError::InvalidInput(format!(
+            "Field '{name}' must be a milestone title or ID, got {other:?}"
+        ))),
+    }
+}
+
+fn apply_gitlab_create_attr(
+    name: &str,
+    val: &AttributeValue,
+    weight: &mut Option<i64>,
+    due_date: &mut Option<String>,
+    confidential: &mut Option<bool>,
+    milestone: &mut Option<String>,
+) -> DomainResult<()> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "weight" => *weight = Some(parse_gitlab_weight(name, val)?),
+        "due date" | "due_date" => *due_date = Some(parse_gitlab_due_date(name, val)?),
+        "confidential" => *confidential = Some(parse_gitlab_bool(name, val)?),
+        "milestone" => *milestone = Some(parse_gitlab_milestone_text(name, val)?),
+        _ => {
+            return Err(DomainError::Validation(ValidationReport {
+                errors: vec![FieldProblem::unknown_field(
+                    name,
+                    vec![
+                        "Weight".to_string(),
+                        "Due Date".to_string(),
+                        "Confidential".to_string(),
+                        "Milestone".to_string(),
+                    ],
+                )],
+                warnings: Vec::new(),
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn apply_gitlab_patch_attr<F>(
+    name: &str,
+    val: Option<&AttributeValue>,
+    update: &mut UpdateGitLabIssue,
+    mut resolve_milestone: F,
+) -> DomainResult<()>
+where
+    F: FnMut(&str) -> DomainResult<u64>,
+{
+    match name.trim().to_ascii_lowercase().as_str() {
+        "weight" => {
+            update.weight = Some(match val {
+                None => None,
+                Some(v) => Some(parse_gitlab_weight(name, v)?),
+            });
+        }
+        "due date" | "due_date" => {
+            update.due_date = Some(match val {
+                None => None,
+                Some(v) => Some(parse_gitlab_due_date(name, v)?),
+            });
+        }
+        "confidential" => match val {
+            None => {
+                return Err(DomainError::InvalidInput(
+                    "Field 'Confidential' cannot be cleared; pass false".to_string(),
+                ));
+            }
+            Some(v) => update.confidential = Some(parse_gitlab_bool(name, v)?),
+        },
+        "milestone" => {
+            update.milestone_id = Some(match val {
+                None => 0,
+                Some(v) => resolve_milestone(&parse_gitlab_milestone_text(name, v)?)?,
+            });
+        }
+        _ => {
+            return Err(DomainError::Validation(ValidationReport {
+                errors: vec![FieldProblem::unknown_field(
+                    name,
+                    vec![
+                        "Weight".to_string(),
+                        "Due Date".to_string(),
+                        "Confidential".to_string(),
+                        "Milestone".to_string(),
+                    ],
+                )],
+                warnings: Vec::new(),
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_transition_event(target: &TransitionTarget) -> DomainResult<&'static str> {
+    match target {
+        TransitionTarget::Stage { stage } => Ok(match stage {
+            StageCategory::Done | StageCategory::Canceled => "close",
+            StageCategory::Triage
+            | StageCategory::Todo
+            | StageCategory::InProgress
+            | StageCategory::Blocked
+            | StageCategory::Review => "reopen",
+        }),
+        TransitionTarget::StatusName(name) => state_event_for(name).ok_or_else(|| {
+            DomainError::Validation(ValidationReport {
+                errors: vec![FieldProblem::invalid_state(
+                    name,
+                    vec!["Open".to_string(), "Closed".to_string()],
+                )],
+                warnings: Vec::new(),
+            })
+        }),
+    }
 }
 
 fn convert_native_query_to_params(query: &str) -> GitLabQueryParams {
@@ -1429,7 +1892,9 @@ fn parse_issue_iid(id: &str) -> DomainResult<u64> {
 
 fn state_event_for(value: &str) -> Option<&'static str> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "closed" | "resolved" | "done" | "completed" => Some("close"),
+        "closed" | "close" | "resolved" | "done" | "completed" | "canceled" | "cancelled" => {
+            Some("close")
+        }
         "open" | "opened" | "reopen" | "reopened" | "in progress" | "develop" => Some("reopen"),
         _ => None,
     }
@@ -1439,6 +1904,13 @@ fn parse_rfc3339(dt: &Option<String>) -> Option<DateTime<Utc>> {
     dt.as_ref()
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|d| d.with_timezone(&Utc))
+}
+
+fn gitlab_issue_version(issue: &GitLabIssue) -> Option<String> {
+    parse_rfc3339(&issue.updated_at)
+        .or_else(|| parse_rfc3339(&issue.created_at))
+        .map(|dt| dt.to_rfc3339())
+        .or_else(|| issue.updated_at.clone())
 }
 
 fn gitlab_user_to_actor(user: &GitLabUser) -> ActorRef {
@@ -1482,6 +1954,8 @@ fn gitlab_link_to_relation(link: GitLabIssueLink) -> Relation {
     let (kind, direction) = match link.link_type.as_str() {
         "blocks" => (RelationKind::Blocks, "OUTWARD"),
         "is_blocked_by" => (RelationKind::BlockedBy, "INWARD"),
+        "duplicates" => (RelationKind::Duplicates, "OUTWARD"),
+        "duplicated_by" | "duplicated-by" => (RelationKind::DuplicatedBy, "INWARD"),
         _ => (RelationKind::RelatesTo, "BOTH"),
     };
     Relation {
@@ -1493,6 +1967,36 @@ fn gitlab_link_to_relation(link: GitLabIssueLink) -> Relation {
         target_title: Some(link.title),
         native_type: Some(link.link_type),
     }
+}
+
+fn graphql_hierarchy_node_to_relation(
+    node: &Value,
+    kind: RelationKind,
+    direction: &str,
+) -> Option<Relation> {
+    let iid = node.get("iid").and_then(|v| {
+        v.as_str()
+            .map(str::to_string)
+            .or_else(|| v.as_u64().map(|n| n.to_string()))
+    })?;
+    let raw_id = node
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or(&iid)
+        .to_string();
+    let title = node
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some(Relation {
+        id: format!("hierarchy:{}:{}", kind.as_str(), iid),
+        kind,
+        direction: Some(direction.to_string()),
+        target_key: format!("#{iid}"),
+        target_id: Some(raw_id),
+        target_title: title,
+        native_type: Some("work_item_hierarchy".to_string()),
+    })
 }
 
 fn gitlab_issue_to_item(issue: GitLabIssue, project_id: &str) -> WorkItem {
@@ -1689,29 +2193,75 @@ fn error_message(json: &Value) -> Option<String> {
         .find_map(|key| json.get(key)?.as_str().map(str::to_string))
 }
 
+fn starts_with_http_scheme(s: &str) -> bool {
+    (s.len() >= 7 && s[..7].eq_ignore_ascii_case("http://"))
+        || (s.len() >= 8 && s[..8].eq_ignore_ascii_case("https://"))
+}
+
+fn normalize_url_path(path: &str) -> String {
+    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    let mut out = String::from("/");
+    out.push_str(&stack.join("/"));
+    if trailing_slash && out.len() > 1 {
+        out.push('/');
+    }
+    out
+}
+
+/// Split an absolute URL into `(origin_part, path, suffix_with_query_or_fragment)`.
+fn split_url_origin_path(url: &str) -> Option<(&str, &str)> {
+    let scheme_end = url.find("://")? + 3;
+    let rest = &url[scheme_end..];
+    let path_rel = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let origin_end = scheme_end + path_rel;
+    Some((&url[..origin_end], &url[origin_end..]))
+}
+
 /// Zero-dependency same-origin redirect resolver (keeps `PRIVATE-TOKEN` on the
-/// configured scheme/host/port).
+/// configured scheme/host/port, rejects `@` userinfo, resolves `?query` and
+/// `#fragment` safely, and normalizes `.`/`..` path segments).
 fn same_origin_redirect(current_url: &str, response: &Response) -> Option<String> {
     if !response.status().is_redirection() {
         return None;
     }
     let location = response.headers().get("location")?.to_str().ok()?.trim();
     let (scheme, host, port) = parse_origin(current_url)?;
-    let target = if location.starts_with("http://") || location.starts_with("https://") {
+    let raw_target = if starts_with_http_scheme(location) {
         location.to_string()
     } else if location.starts_with("//") {
         format!("{scheme}:{location}")
-    } else if location.starts_with('/') {
-        let port_part = port.map(|p| format!(":{p}")).unwrap_or_default();
-        format!("{scheme}://{host}{port_part}{location}")
     } else {
-        let base_dir = current_url.split_once('?').map_or(current_url, |(p, _)| p);
-        let parent = base_dir
-            .rfind('/')
-            .map_or(base_dir, |idx| &base_dir[..=idx]);
-        format!("{parent}{location}")
+        let (origin, cur_rest) = split_url_origin_path(current_url)?;
+        let cur_path_query = cur_rest.split_once('#').map_or(cur_rest, |(pq, _)| pq);
+        let cur_path = cur_path_query
+            .split_once('?')
+            .map_or(cur_path_query, |(p, _)| p);
+        if location.starts_with('/') {
+            format!("{origin}{location}")
+        } else if location.starts_with('?') {
+            let base_path = if cur_path.is_empty() { "/" } else { cur_path };
+            format!("{origin}{base_path}{location}")
+        } else if location.starts_with('#') {
+            format!("{origin}{cur_path_query}{location}")
+        } else if cur_path.is_empty() {
+            format!("{origin}/{location}")
+        } else {
+            let dir = cur_path.rfind('/').map_or("/", |idx| &cur_path[..=idx]);
+            format!("{origin}{dir}{location}")
+        }
     };
-    let (t_scheme, t_host, t_port) = parse_origin(&target)?;
+
+    let (t_scheme, t_host, t_port) = parse_origin(&raw_target)?;
     let default_port = |s: &str| match s {
         "https" => Some(443),
         "http" => Some(80),
@@ -1719,94 +2269,53 @@ fn same_origin_redirect(current_url: &str, response: &Response) -> Option<String
     };
     let eff_port = port.or_else(|| default_port(&scheme));
     let eff_t_port = t_port.or_else(|| default_port(&t_scheme));
-    (scheme == t_scheme && host == t_host && eff_port == eff_t_port).then_some(target)
+    if scheme != t_scheme || host != t_host || eff_port != eff_t_port {
+        return None;
+    }
+
+    let port_part = t_port.map(|p| format!(":{p}")).unwrap_or_default();
+    let (_, t_rest) = split_url_origin_path(&raw_target)?;
+    let (t_path_query, t_frag) = match t_rest.split_once('#') {
+        Some((pq, f)) => (pq, Some(f)),
+        None => (t_rest, None),
+    };
+    let (t_path, t_query) = match t_path_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (t_path_query, None),
+    };
+    let mut normalized = format!(
+        "{t_scheme}://{t_host}{port_part}{}",
+        normalize_url_path(t_path)
+    );
+    if let Some(q) = t_query {
+        normalized.push('?');
+        normalized.push_str(q);
+    }
+    if let Some(f) = t_frag {
+        normalized.push('#');
+        normalized.push_str(f);
+    }
+    Some(normalized)
 }
 
 fn parse_origin(url: &str) -> Option<(String, String, Option<u16>)> {
     let (scheme, rest) = url.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     let authority = rest.split(['/', '?', '#']).next()?;
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
         let (ipv6, tail) = after_open.split_once(']')?;
         let port = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
         (format!("[{}]", ipv6.to_ascii_lowercase()), port)
-    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
         let port = p.parse::<u16>().ok()?;
         (h.to_ascii_lowercase(), Some(port))
     } else {
-        (host_port.to_ascii_lowercase(), None)
+        (authority.to_ascii_lowercase(), None)
     };
     (!host.is_empty()).then_some((scheme, host, port))
-}
-
-fn parse_managed_attachment_block(content: &str) -> Vec<(String, String, String)> {
-    let mut out = Vec::new();
-    let mut in_block = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed == ATTACHMENT_BLOCK_START {
-            in_block = true;
-            continue;
-        }
-        if trimmed == ATTACHMENT_BLOCK_END {
-            break;
-        }
-        if !in_block {
-            continue;
-        }
-        let md = trimmed.strip_prefix("- ").unwrap_or(trimmed);
-        let rest = md.strip_prefix("![").or_else(|| md.strip_prefix('['));
-        if let Some((name, after)) = rest.and_then(|r| r.split_once("]("))
-            && let Some(url) = after.strip_suffix(')')
-        {
-            out.push((name.to_string(), md.to_string(), url.to_string()));
-        }
-    }
-    out
-}
-
-fn replace_managed_attachment_block(
-    content: &str,
-    attachments: &[(String, String, String)],
-) -> String {
-    let mut out = Vec::new();
-    let mut in_block = false;
-    let mut replaced = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed == ATTACHMENT_BLOCK_START {
-            if !replaced {
-                push_block(&mut out, attachments);
-                replaced = true;
-            }
-            in_block = true;
-            continue;
-        }
-        if trimmed == ATTACHMENT_BLOCK_END {
-            in_block = false;
-            continue;
-        }
-        if !in_block {
-            out.push(line.to_string());
-        }
-    }
-    if !replaced {
-        if !out.is_empty() && out.last().is_some_and(|l| !l.is_empty()) {
-            out.push(String::new());
-        }
-        push_block(&mut out, attachments);
-    }
-    out.join("\n")
-}
-
-fn push_block(out: &mut Vec<String>, attachments: &[(String, String, String)]) {
-    out.push(ATTACHMENT_BLOCK_START.to_string());
-    out.push("## Attachments".to_string());
-    for (_, markdown, _) in attachments {
-        out.push(format!("- {markdown}"));
-    }
-    out.push(ATTACHMENT_BLOCK_END.to_string());
 }
 
 #[cfg(test)]
@@ -1854,12 +2363,18 @@ mod tests {
         assert!(caps.deletable_items);
         assert!(caps.knowledge_base);
         assert!(caps.item_attachments);
+        assert!(caps.doc_attachments);
         assert!(caps.label_write);
+        assert!(caps.optimistic_locking);
         assert!(!caps.schema_ddl);
+        assert!(caps.relation_kinds.contains(&RelationKind::ChildOf));
+        assert!(caps.relation_kinds.contains(&RelationKind::Duplicates));
+        assert!(caps.relation_kinds.contains(&RelationKind::DuplicatedBy));
         assert!(adapter.as_schema_admin().is_none());
         assert!(adapter.as_batch().is_none());
         assert!(adapter.as_knowledge().is_some());
         assert!(adapter.as_attachments().is_some());
+        assert!(adapter.as_doc_attachments().is_some());
     }
 
     #[test]
@@ -1971,6 +2486,236 @@ mod tests {
             matches!(err, DomainError::Api { status: 302, ref message } if message.contains("evil.example.com"))
         );
         let _ = server.join();
+    }
+
+    #[test]
+    fn same_origin_redirect_handles_case_userinfo_query_fragment_origin_only_and_dot_segments() {
+        let redir = |loc: &str| {
+            ureq::http::Response::builder()
+                .status(302)
+                .header("Location", loc)
+                .body(ureq::Body::builder().data(""))
+                .unwrap()
+        };
+        assert_eq!(
+            same_origin_redirect(
+                "https://gitlab.example.com/api/v4/issues",
+                &redir("HTTPS://gitlab.example.com/api/v4/a/../b/./c")
+            )
+            .as_deref(),
+            Some("https://gitlab.example.com/api/v4/b/c")
+        );
+        assert_eq!(
+            same_origin_redirect(
+                "https://gitlab.example.com/api/v4/issues?page=1#top",
+                &redir("?page=2")
+            )
+            .as_deref(),
+            Some("https://gitlab.example.com/api/v4/issues?page=2")
+        );
+        assert_eq!(
+            same_origin_redirect("https://gitlab.example.com", &redir("api/v4/user")).as_deref(),
+            Some("https://gitlab.example.com/api/v4/user")
+        );
+        assert_eq!(
+            same_origin_redirect(
+                "https://gitlab.example.com/api/v4/issues#a/b",
+                &redir("next")
+            )
+            .as_deref(),
+            Some("https://gitlab.example.com/api/v4/next")
+        );
+        assert_eq!(
+            same_origin_redirect(
+                "https://gitlab.example.com/api/v4/issues",
+                &redir("https://user:pass@gitlab.example.com/api/v4/issues")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn per_page_pinned_cursor_windowing_and_malformed_cursor_error() {
+        let page1 = json!([
+            sample_issue_json(1, 1, "opened"),
+            sample_issue_json(2, 2, "opened"),
+            sample_issue_json(3, 3, "opened"),
+            sample_issue_json(4, 4, "opened")
+        ])
+        .to_string();
+        let server = MockHttp::responses([
+            MockResponse::ok(page1.clone()).with_header("X-Total", "5"),
+            MockResponse::ok(page1).with_header("X-Total", "5"),
+            MockResponse::ok(json!([sample_issue_json(5, 5, "opened")]).to_string())
+                .with_header("X-Total", "5"),
+        ]);
+        let adapter = GitLabAdapter::new(
+            &format!("{}/api/v4", server.url()),
+            "tok",
+            Some("grp/proj"),
+            false,
+        );
+        let q = QueryInput::Filter(Box::default());
+        let p1 = adapter.search_items(&q, PageReq::new(3)).unwrap();
+        assert_eq!(p1.items.len(), 3);
+        assert_eq!(p1.next_cursor.as_deref(), Some("1:3:3"));
+
+        // Follow cursor with a different limit: per_page stays pinned at 3.
+        let p2 = adapter
+            .search_items(&q, PageReq::new(1).with_cursor(p1.next_cursor))
+            .unwrap();
+        assert_eq!(p2.items.len(), 1);
+        assert_eq!(p2.items[0].key, "#4");
+        assert_eq!(p2.next_cursor.as_deref(), Some("2:0:3"));
+
+        let p3 = adapter
+            .search_items(&q, PageReq::new(2).with_cursor(p2.next_cursor))
+            .unwrap();
+        assert_eq!(p3.items.len(), 1);
+        assert_eq!(p3.items[0].key, "#5");
+        assert_eq!(p3.next_cursor, None);
+
+        assert!(matches!(
+            adapter.search_items(&q, PageReq::new(5).with_cursor(Some("bogus".into()))),
+            Err(DomainError::InvalidInput(_))
+        ));
+        let reqs = server.join();
+        assert_eq!(reqs[0].query_param("per_page"), Some("3"));
+        assert_eq!(reqs[0].query_param("page"), Some("1"));
+        assert_eq!(reqs[1].query_param("per_page"), Some("3"));
+        assert_eq!(reqs[1].query_param("page"), Some("1"));
+        assert_eq!(reqs[2].query_param("per_page"), Some("3"));
+        assert_eq!(reqs[2].query_param("page"), Some("2"));
+    }
+
+    #[test]
+    fn list_comments_refills_across_system_notes() {
+        let server = MockHttp::responses([
+            MockResponse::ok(
+                json!([
+                    { "id": 1, "body": "sys1", "system": true },
+                    { "id": 2, "body": "real1", "system": false }
+                ])
+                .to_string(),
+            ),
+            MockResponse::ok(json!([{ "id": 3, "body": "real2", "system": false }]).to_string()),
+        ]);
+        let adapter = GitLabAdapter::new(
+            &format!("{}/api/v4", server.url()),
+            "tok",
+            Some("grp/proj"),
+            false,
+        );
+        let page = adapter.list_comments("#7", PageReq::new(2)).unwrap();
+        let bodies: Vec<&str> = page.items.iter().map(|c| c.body.as_str()).collect();
+        assert_eq!(bodies, vec!["real1", "real2"]);
+        assert_eq!(page.next_cursor, None);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn create_and_patch_attributes_milestones_atomic_labels_and_redaction() {
+        let mut closed = sample_issue_json(100, 7, "closed");
+        closed["updated_at"] = json!("2026-05-03T12:00:00Z");
+        let server = MockHttp::responses([
+            MockResponse::ok(json!([{ "id": 9, "iid": 3, "title": "v3.0" }]).to_string()),
+            MockResponse::status(201, sample_issue_json(100, 7, "opened").to_string()),
+            MockResponse::ok(closed.to_string()),
+            MockResponse::ok(json!([{ "id": 11, "iid": 4, "title": "v3.1" }]).to_string()),
+            MockResponse::ok(sample_issue_json(100, 7, "opened").to_string()),
+            MockResponse::status(500, r#"{"message":"echoed supersecret"}"#),
+        ]);
+        let adapter = GitLabAdapter::new(
+            &format!("{}/api/v4", server.url()),
+            "supersecret",
+            Some("grp/proj"),
+            false,
+        );
+        let mut attrs = BTreeMap::new();
+        attrs.insert("Weight".into(), AttributeValue::Number(Number::from(5)));
+        attrs.insert("Due Date".into(), AttributeValue::Text("2026-06-15".into()));
+        attrs.insert("Confidential".into(), AttributeValue::Bool(true));
+        let created = adapter
+            .create_item(&CreateWorkItem {
+                project_key: "grp/proj".into(),
+                kind: None,
+                milestone: Some("v3.0".into()),
+                title: "With attrs".into(),
+                body: None,
+                initial_status: Some(TransitionTarget::Stage {
+                    stage: StageCategory::Canceled,
+                }),
+                priority: None,
+                assignees: vec![],
+                labels: vec!["bug".into()],
+                parent_key: None,
+                attributes: attrs,
+            })
+            .unwrap();
+        assert_eq!(created.status.stage, StageCategory::Done);
+
+        let mut p_attrs = BTreeMap::new();
+        p_attrs.insert("Weight".into(), None);
+        p_attrs.insert("Due Date".into(), None);
+        let _ = adapter
+            .patch_item(
+                "#7",
+                &WorkItemPatch {
+                    labels: LabelPatch::Modify {
+                        add: vec!["urgent".into()],
+                        remove: vec!["old".into()],
+                    },
+                    milestone: Patch::Set("v3.1".into()),
+                    attributes: p_attrs,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let err = adapter.get_item("#7").unwrap_err();
+        assert!(
+            matches!(err, DomainError::Api { status: 500, ref message } if message == "echoed <redacted>"),
+            "{err:?}"
+        );
+
+        let reqs = server.join();
+        assert_eq!(reqs[1].body_json()["weight"], 5);
+        assert_eq!(reqs[1].body_json()["due_date"], "2026-06-15");
+        assert_eq!(reqs[1].body_json()["confidential"], true);
+        assert_eq!(reqs[1].body_json()["milestone_id"], 9);
+        assert_eq!(reqs[2].body_json()["state_event"], "close");
+        assert_eq!(reqs[4].body_json()["add_labels"], "urgent");
+        assert_eq!(reqs[4].body_json()["remove_labels"], "old");
+        assert_eq!(reqs[4].body_json()["milestone_id"], 11);
+        assert_eq!(reqs[4].body_json()["weight"], Value::Null);
+        assert_eq!(reqs[4].body_json()["due_date"], Value::Null);
+    }
+
+    #[test]
+    fn stages_not_in_does_not_over_exclude_and_commas_in_labels_error() {
+        let params = compile_filter_spec(&FilterSpec {
+            stages_not_in: vec![StageCategory::Blocked],
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(params.state, None);
+
+        let params = compile_filter_spec(&FilterSpec {
+            stages_not_in: vec![StageCategory::Canceled],
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(params.state, None);
+
+        assert!(matches!(
+            compile_filter_spec(&FilterSpec {
+                labels_all: vec!["a,b".into()],
+                ..Default::default()
+            }),
+            Err(DomainError::InvalidInput(_))
+        ));
     }
 
     #[test]

@@ -40,12 +40,12 @@ Commands that need a project key or schema for validation/coercion read from `sn
 ## Context Command (`track context`)
 
 ```bash
-track context [--project PROJ] [--refresh] [--include-issues] [--issue-limit 25]
+track context [--project PROJ] [--refresh] [--include-issues] [--issue-limit 10]
 track -o json context
 track -o text context --include-issues
 ```
 
-JSON output includes `generated_at`, `cache_updated_at`, `cache_age_seconds`, `stale`, `backend`, `base_url`, `default_project`, `current_user`, `projects`, `schemas`, `query_templates`, `recent_items`, and optional `items` (fetched via portable `FilterSpec { stages_not_in: [done, canceled] }` when `--include-issues` is set).
+JSON output includes `generated_at`, `cache_updated_at`, `cache_age_seconds`, `stale`, `backend`, `base_url`, `default_project`, `current_user`, `projects`, `schemas`, `labels`, `link_types`, `query_templates`, `recent_items`, optional `docs`, and optional `items` (fetched via portable `FilterSpec { stages_not_in: [done, canceled] }` when `--include-issues` is set).
 
 ## Mock Mode & `track-agent` Evaluation
 

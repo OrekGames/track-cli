@@ -50,6 +50,8 @@ pub struct MockCapabilitiesConfig {
     pub item_attachments: bool,
     #[serde(default = "default_true")]
     pub comment_attachments: bool,
+    #[serde(default = "default_true")]
+    pub doc_attachments: bool,
     #[serde(default)]
     pub atomic_batch: bool,
     #[serde(default = "default_true")]
@@ -74,6 +76,7 @@ impl Default for MockCapabilitiesConfig {
             history: true,
             item_attachments: true,
             comment_attachments: true,
+            doc_attachments: true,
             atomic_batch: false,
             label_write: true,
             schema_ddl: true,
@@ -97,6 +100,7 @@ impl MockCapabilitiesConfig {
             history: self.history,
             item_attachments: self.item_attachments,
             comment_attachments: self.comment_attachments,
+            doc_attachments: self.doc_attachments,
             atomic_batch: self.atomic_batch,
             label_write: self.label_write,
             schema_ddl: self.schema_ddl,
@@ -296,18 +300,16 @@ impl Manifest {
 
     /// Find the first rule matching `(method, args, body)`.
     ///
-    /// For a `sequence` rule, `call_counts` (keyed by [`Self::request_key`]) selects
+    /// For a `sequence` rule, `call_counts` (keyed by rule index) selects
     /// the fixture index, repeating the last file once exhausted.
     pub fn find_response(
         &self,
         method: &str,
         args: &BTreeMap<String, String>,
         body: Option<&str>,
-        call_counts: &BTreeMap<String, usize>,
-    ) -> Option<(&MockRule, String)> {
-        let request_key = Self::request_key(method, args);
-
-        for rule in &self.responses {
+        call_counts: &BTreeMap<usize, usize>,
+    ) -> Option<(usize, &MockRule, String)> {
+        for (rule_idx, rule) in self.responses.iter().enumerate() {
             if rule.method != method {
                 continue;
             }
@@ -327,7 +329,7 @@ impl Manifest {
             }
 
             let file = if let Some(seq) = &rule.sequence {
-                let count = call_counts.get(&request_key).copied().unwrap_or(0);
+                let count = call_counts.get(&rule_idx).copied().unwrap_or(0);
                 let index = count.min(seq.len().saturating_sub(1));
                 seq.get(index).cloned()
             } else {
@@ -335,7 +337,7 @@ impl Manifest {
             };
 
             if let Some(file) = file {
-                return Some((rule, file));
+                return Some((rule_idx, rule, file));
             }
         }
 
@@ -443,29 +445,69 @@ key = "*"
         let mut counts = BTreeMap::new();
 
         let args1 = BTreeMap::from([("key".to_string(), "DEMO-1".to_string())]);
-        let (_, f) = manifest
+        let (idx1, _, f) = manifest
             .find_response("get_item", &args1, None, &counts)
             .unwrap();
+        assert_eq!(idx1, 0);
         assert_eq!(f, "demo1.json");
 
         let args2 = BTreeMap::from([("key".to_string(), "DEMO-2".to_string())]);
-        let req_key = Manifest::request_key("get_item", &args2);
-        let (_, f0) = manifest
+        let (idx2, _, f0) = manifest
             .find_response("get_item", &args2, None, &counts)
             .unwrap();
+        assert_eq!(idx2, 1);
         assert_eq!(f0, "first.json");
 
-        counts.insert(req_key.clone(), 1);
-        let (_, f1) = manifest
+        counts.insert(idx2, 1);
+        let (_, _, f1) = manifest
             .find_response("get_item", &args2, None, &counts)
             .unwrap();
         assert_eq!(f1, "second.json");
 
-        counts.insert(req_key, 5);
-        let (_, f5) = manifest
+        counts.insert(idx2, 5);
+        let (_, _, f5) = manifest
             .find_response("get_item", &args2, None, &counts)
             .unwrap();
         assert_eq!(f5, "second.json");
+    }
+
+    #[test]
+    fn sequence_counters_are_independent_per_rule_with_different_when_matchers() {
+        let raw = r#"
+[[responses]]
+method = "search_items"
+sequence = ["a1.json", "a2.json"]
+[responses.when]
+body_contains = "alpha"
+
+[[responses]]
+method = "search_items"
+sequence = ["b1.json", "b2.json"]
+[responses.when]
+body_contains = "beta"
+"#;
+        let manifest: Manifest = toml::from_str(raw).unwrap();
+        let mut counts = BTreeMap::new();
+        let args = BTreeMap::from([("query".to_string(), "*".to_string())]);
+
+        let (idx_a, _, fa1) = manifest
+            .find_response("search_items", &args, Some("alpha"), &counts)
+            .unwrap();
+        assert_eq!(idx_a, 0);
+        assert_eq!(fa1, "a1.json");
+        *counts.entry(idx_a).or_insert(0) += 1;
+
+        let (idx_b, _, fb1) = manifest
+            .find_response("search_items", &args, Some("beta"), &counts)
+            .unwrap();
+        assert_eq!(idx_b, 1);
+        assert_eq!(fb1, "b1.json");
+        *counts.entry(idx_b).or_insert(0) += 1;
+
+        let (_, _, fa2) = manifest
+            .find_response("search_items", &args, Some("alpha"), &counts)
+            .unwrap();
+        assert_eq!(fa2, "a2.json");
     }
 
     #[test]
@@ -487,7 +529,7 @@ body_contains = "timeout"
         let counts = BTreeMap::new();
         let args = BTreeMap::from([("key".to_string(), "PROJ-1".to_string())]);
 
-        let (_, f1) = manifest
+        let (_, _, f1) = manifest
             .find_response(
                 "patch_item",
                 &args,
@@ -497,7 +539,7 @@ body_contains = "timeout"
             .unwrap();
         assert_eq!(f1, "priority.json");
 
-        let (_, f2) = manifest
+        let (_, _, f2) = manifest
             .find_response(
                 "patch_item",
                 &args,

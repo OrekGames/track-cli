@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use crate::app::AppContext;
 use crate::cli::ProjectCommands;
 use crate::domain::{AttachFieldToProject, CreateProject};
-use crate::errors::CliError;
+use crate::errors::{CliCode, CliError};
 use crate::output::Presenter;
 
 pub fn handle_project(
@@ -40,14 +40,14 @@ pub fn handle_project(
             body_file,
             leader,
         } => {
-            let admin = ctx.backend.as_schema_admin().ok_or_else(|| {
-                CliError::unsupported("Project creation", &ctx.backend.capabilities().backend_kind)
-            })?;
+            let admin = ctx.require_schema_admin()?;
             if leader.as_deref().is_some_and(|l| l.trim().is_empty()) {
-                anyhow::bail!(
+                return Err(CliError::new(
+                    CliCode::InvalidInput,
                     "--leader must not be empty: pass a user ID, handle, or \"me\", \
-                     or omit --leader to make yourself the project leader"
-                );
+                     or omit --leader to make yourself the project leader",
+                )
+                .into());
             }
             let resolved_desc = super::resolve_body(description.as_deref(), body_file.as_deref())?;
             let project = admin
@@ -77,12 +77,7 @@ pub fn handle_project(
             required,
             empty_text,
         } => {
-            let admin = ctx.backend.as_schema_admin().ok_or_else(|| {
-                CliError::unsupported(
-                    "Attaching custom fields",
-                    &ctx.backend.capabilities().backend_kind,
-                )
-            })?;
+            let admin = ctx.require_schema_admin()?;
             let project_key = ctx.lookup().resolve_project_key(project)?;
             let attached = admin
                 .attach_field_to_project(

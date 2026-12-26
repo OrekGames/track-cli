@@ -103,51 +103,82 @@ pub fn handle_inspect(
         InspectSelector::Keys(keys)
     };
 
-    let stream_jsonl = args.jsonl || presenter.is_jsonl();
+    let stream_jsonl = args.jsonl;
 
     if stream_jsonl {
         let stdout = std::io::stdout();
         let mut writer = BufWriter::new(stdout.lock());
         let mut write_err: Option<anyhow::Error> = None;
+        let mut first_error: Option<InspectError> = None;
+        let mut saw_any = false;
+        let mut any_select_match = false;
 
-        let summary =
+        let stream_res =
             ctx.items()
                 .inspect_stream(selector, includes, get_max_results(), |outcome| {
+                    saw_any = true;
                     let line = match &outcome {
                         InspectOutcome::Success(item) => presenter.jsonl_line(&JsonlSuccess {
                             success: true,
                             item,
                         }),
-                        InspectOutcome::Failure(error) => presenter.jsonl_line(&JsonlFailure {
-                            success: false,
-                            error,
-                        }),
+                        InspectOutcome::Failure(error) => {
+                            if first_error.is_none() {
+                                first_error = Some(error.clone());
+                            }
+                            presenter.jsonl_line(&JsonlFailure {
+                                success: false,
+                                error,
+                            })
+                        }
                     };
-                    match line.and_then(|l| writeln!(writer, "{l}").map_err(Into::into)) {
+                    match line.and_then(|(l, matched)| {
+                        any_select_match |= matched;
+                        writeln!(writer, "{l}").map_err(Into::into)
+                    }) {
                         Ok(()) => Ok(()),
                         Err(e) => {
+                            let is_pipe = e.chain().any(|c| {
+                                c.downcast_ref::<std::io::Error>()
+                                    .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+                            });
                             write_err = Some(e);
+                            if is_pipe {
+                                return Err(crate::domain::DomainError::Io("broken pipe".into()));
+                            }
                             Ok(())
                         }
                     }
-                })?;
-        writer.flush()?;
+                });
         if let Some(e) = write_err {
+            let _ = writer.flush();
             return Err(e);
+        }
+        writer.flush()?;
+        let summary = stream_res?;
+
+        if saw_any
+            && !any_select_match
+            && presenter
+                .opts()
+                .selection
+                .as_ref()
+                .is_some_and(|s| s.must_match)
+            && let Some(err) = presenter.select_no_match_error()
+        {
+            return Err(err);
         }
 
         if let Some(cap) = summary.capped_at {
             eprintln!("{}", capped_hint(summary.total, cap, true));
         }
         if args.strict && summary.failed > 0 {
-            return Err(CliError::new(
-                CliCode::PartialFailure,
-                format!(
-                    "{} of {} items failed to inspect",
-                    summary.failed, summary.total
-                ),
-            )
-            .into());
+            return Err(strict_inspect_error(
+                summary.succeeded,
+                summary.failed,
+                summary.total,
+                first_error.as_ref(),
+            ));
         }
         return Ok(());
     }
@@ -189,17 +220,38 @@ pub fn handle_inspect(
     }
 
     if args.strict && report.failed > 0 {
-        return Err(CliError::new(
-            CliCode::PartialFailure,
-            format!(
-                "{} of {} items failed to inspect",
-                report.failed, report.total
-            ),
-        )
-        .into());
+        let first_error = report.outcomes.iter().find_map(|o| match o {
+            InspectOutcome::Failure(e) => Some(e),
+            InspectOutcome::Success(_) => None,
+        });
+        return Err(strict_inspect_error(
+            report.succeeded,
+            report.failed,
+            report.total,
+            first_error,
+        ));
     }
 
     Ok(())
+}
+
+fn strict_inspect_error(
+    succeeded: usize,
+    failed: usize,
+    total: usize,
+    first_error: Option<&InspectError>,
+) -> anyhow::Error {
+    if succeeded == 0
+        && let Some(err) = first_error
+        && let Some(code) = err.code
+    {
+        return crate::errors::from_code_str(code, err.error.clone());
+    }
+    CliError::new(
+        CliCode::PartialFailure,
+        format!("{failed} of {total} items failed to inspect"),
+    )
+    .into()
 }
 
 fn collect_keys(positional: &[String], file: Option<&Path>) -> Result<Vec<String>> {

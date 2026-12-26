@@ -31,7 +31,12 @@ pub(crate) fn storage_to_text(storage: &str) -> String {
         output = output.replace("\n\n\n", "\n\n");
     }
 
-    output.trim().to_string()
+    output
+        .trim()
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Returns `true` when Confluence storage XHTML contains rich macros or
@@ -39,7 +44,27 @@ pub(crate) fn storage_to_text(storage: &str) -> String {
 pub(crate) fn storage_is_lossy(storage: &str) -> bool {
     let lower = storage.to_ascii_lowercase();
     [
-        "<ac:", "<ri:", "<table", "<a ", "<img", "<time", "<ul", "<ol", "<h1", "<h2", "<h3",
+        "<ac:",
+        "<ri:",
+        "<table",
+        "<a ",
+        "<img",
+        "<time",
+        "<ul",
+        "<ol",
+        "<h1",
+        "<h2",
+        "<h3",
+        "<h4",
+        "<h5",
+        "<h6",
+        "<blockquote",
+        "<pre",
+        "<code",
+        "<strong",
+        "<em",
+        "<del",
+        "<hr",
     ]
     .iter()
     .any(|marker| lower.contains(marker))
@@ -64,7 +89,9 @@ fn text_for_tag(tag: &str) -> &'static str {
         .next()
         .unwrap_or_default();
     match name.to_ascii_lowercase().as_str() {
-        "br" | "/p" | "/div" | "/li" | "/h4" | "/h5" | "/h6" => "\n",
+        "br" | "/p" | "/div" | "/li" | "/h4" | "/h5" | "/h6" | "/tr" | "/blockquote" | "/pre"
+        | "hr" => "\n",
+        "/td" | "/th" => " | ",
         "/h1" | "/h2" | "/h3" => "\n\n",
         _ => "",
     }
@@ -75,6 +102,8 @@ fn decode_html_entities(text: &str) -> String {
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
         .replace("&amp;", "&")
 }
 
@@ -341,5 +370,37 @@ mod tests {
         let combined = append_markdown_to_storage(Some(existing), "Added note");
         assert!(combined.starts_with(existing));
         assert!(combined.ends_with("<p>Added note</p>"));
+    }
+
+    #[test]
+    fn storage_lossy_markers_tables_and_apostrophes() {
+        for sample in [
+            "<h4>Heading</h4>",
+            "<h5>Heading</h5>",
+            "<h6>Heading</h6>",
+            "<blockquote>Quote</blockquote>",
+            "<pre>block</pre>",
+            "<code>inline</code>",
+            "<strong>bold</strong>",
+            "<em>em</em>",
+            "<del>gone</del>",
+            "<hr/>",
+        ] {
+            assert!(
+                storage_is_lossy(sample),
+                "expected lossy for sample: {sample}"
+            );
+        }
+        assert!(!storage_is_lossy("<p>Plain text</p>"));
+        assert_eq!(
+            storage_to_text(
+                "<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>"
+            ),
+            "A | B |\n1 | 2 |"
+        );
+        assert_eq!(
+            storage_to_text("<p>It&#39;s Bob&apos;s &amp;#39;test&amp;#39;</p>"),
+            "It's Bob's &#39;test&#39;"
+        );
     }
 }

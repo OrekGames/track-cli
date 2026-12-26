@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use serde::Serialize;
 
 use crate::app::search::builtin_templates;
@@ -240,7 +240,11 @@ fn handle_validate(explicit_config: Option<&Path>, presenter: &Presenter<'_>) ->
     if report.valid {
         Ok(())
     } else {
-        Err(anyhow!("{}", report.errors.join("\n")))
+        Err(crate::errors::CliError::new(
+            crate::errors::CliCode::InvalidInput,
+            report.errors.join("\n"),
+        )
+        .into())
     }
 }
 

@@ -27,6 +27,21 @@ pub(super) struct YtIssue {
     pub updated: DateTime<Utc>,
     #[serde(default, with = "chrono::serde::ts_milliseconds_option")]
     pub resolved: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub parent: Option<YtIssueParent>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub(super) struct YtIssueParent {
+    #[serde(default)]
+    pub issues: Vec<YtParentIssue>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct YtParentIssue {
+    #[serde(default)]
+    pub id_readable: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -61,6 +76,48 @@ pub(super) struct YtProjectRef {
     pub short_name: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum YtFieldKind {
+    SingleEnum,
+    MultiEnum,
+    State,
+    SingleUser,
+    MultiUser,
+    SingleOwned,
+    MultiOwned,
+    SingleVersion,
+    MultiVersion,
+    SingleBuild,
+    MultiBuild,
+    Text,
+    Period,
+    Date,
+    Simple,
+}
+
+impl YtFieldKind {
+    pub(super) fn from_type_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "enum[1]" => Some(Self::SingleEnum),
+            "enum[*]" => Some(Self::MultiEnum),
+            "state[1]" => Some(Self::State),
+            "user[1]" => Some(Self::SingleUser),
+            "user[*]" => Some(Self::MultiUser),
+            "ownedfield[1]" => Some(Self::SingleOwned),
+            "ownedfield[*]" => Some(Self::MultiOwned),
+            "version[1]" => Some(Self::SingleVersion),
+            "version[*]" => Some(Self::MultiVersion),
+            "build[1]" => Some(Self::SingleBuild),
+            "build[*]" => Some(Self::MultiBuild),
+            "text[1]" | "text" => Some(Self::Text),
+            "period" => Some(Self::Period),
+            "date" | "date and time" => Some(Self::Date),
+            "integer" | "float" | "string" => Some(Self::Simple),
+            _ => None,
+        }
+    }
+}
+
 /// Hand-written `$type` dispatch for YouTrack issue custom fields.
 ///
 /// Known `$type`s propagate parse errors instead of silently degrading;
@@ -71,6 +128,10 @@ pub(super) enum YtCustomField {
         name: String,
         value: Option<YtEnumValue>,
     },
+    MultiEnum {
+        name: String,
+        value: Vec<YtEnumValue>,
+    },
     State {
         name: String,
         value: Option<YtStateValue>,
@@ -79,13 +140,37 @@ pub(super) enum YtCustomField {
         name: String,
         value: Option<YtUserValue>,
     },
+    MultiUser {
+        name: String,
+        value: Vec<YtUserValue>,
+    },
+    SingleOwned {
+        name: String,
+        value: Option<YtEnumValue>,
+    },
+    MultiOwned {
+        name: String,
+        value: Vec<YtEnumValue>,
+    },
+    SingleVersion {
+        name: String,
+        value: Option<YtEnumValue>,
+    },
+    MultiVersion {
+        name: String,
+        value: Vec<YtEnumValue>,
+    },
+    SingleBuild {
+        name: String,
+        value: Option<YtEnumValue>,
+    },
+    MultiBuild {
+        name: String,
+        value: Vec<YtEnumValue>,
+    },
     Text {
         name: String,
         value: Option<YtTextValue>,
-    },
-    MultiEnum {
-        name: String,
-        value: Vec<YtEnumValue>,
     },
     Period {
         name: String,
@@ -105,124 +190,128 @@ pub(super) enum YtCustomField {
     },
 }
 
-#[derive(Deserialize)]
-struct SingleEnumData {
-    name: String,
-    #[serde(default)]
-    value: Option<YtEnumValue>,
+impl YtCustomField {
+    pub(super) fn name(&self) -> &str {
+        match self {
+            Self::SingleEnum { name, .. }
+            | Self::MultiEnum { name, .. }
+            | Self::State { name, .. }
+            | Self::SingleUser { name, .. }
+            | Self::MultiUser { name, .. }
+            | Self::SingleOwned { name, .. }
+            | Self::MultiOwned { name, .. }
+            | Self::SingleVersion { name, .. }
+            | Self::MultiVersion { name, .. }
+            | Self::SingleBuild { name, .. }
+            | Self::MultiBuild { name, .. }
+            | Self::Text { name, .. }
+            | Self::Period { name, .. }
+            | Self::Simple { name, .. }
+            | Self::Date { name, .. }
+            | Self::Unknown { name, .. } => name,
+        }
+    }
+
+    pub(super) fn field_kind(&self) -> Option<YtFieldKind> {
+        Some(match self {
+            Self::SingleEnum { .. } => YtFieldKind::SingleEnum,
+            Self::MultiEnum { .. } => YtFieldKind::MultiEnum,
+            Self::State { .. } => YtFieldKind::State,
+            Self::SingleUser { .. } => YtFieldKind::SingleUser,
+            Self::MultiUser { .. } => YtFieldKind::MultiUser,
+            Self::SingleOwned { .. } => YtFieldKind::SingleOwned,
+            Self::MultiOwned { .. } => YtFieldKind::MultiOwned,
+            Self::SingleVersion { .. } => YtFieldKind::SingleVersion,
+            Self::MultiVersion { .. } => YtFieldKind::MultiVersion,
+            Self::SingleBuild { .. } => YtFieldKind::SingleBuild,
+            Self::MultiBuild { .. } => YtFieldKind::MultiBuild,
+            Self::Text { .. } => YtFieldKind::Text,
+            Self::Period { .. } => YtFieldKind::Period,
+            Self::Simple { .. } => YtFieldKind::Simple,
+            Self::Date { .. } => YtFieldKind::Date,
+            Self::Unknown { .. } => return None,
+        })
+    }
 }
 
-#[derive(Deserialize)]
-struct StateData {
-    name: String,
-    #[serde(default)]
-    value: Option<YtStateValue>,
-}
+fn decode_val<T: serde::de::DeserializeOwned + Default, E: serde::de::Error>(
+    raw: Value,
+) -> Result<(String, T), E> {
+    #[derive(Deserialize)]
+    struct FieldData<V> {
+        name: String,
+        #[serde(default)]
+        value: V,
+    }
 
-#[derive(Deserialize)]
-struct UserData {
-    name: String,
-    #[serde(default)]
-    value: Option<YtUserValue>,
-}
-
-#[derive(Deserialize)]
-struct TextData {
-    name: String,
-    #[serde(default)]
-    value: Option<YtTextValue>,
-}
-
-#[derive(Deserialize)]
-struct MultiEnumData {
-    name: String,
-    #[serde(default)]
-    value: Vec<YtEnumValue>,
-}
-
-#[derive(Deserialize)]
-struct PeriodData {
-    name: String,
-    #[serde(default)]
-    value: Option<YtPeriodValue>,
-}
-
-#[derive(Deserialize)]
-struct SimpleData {
-    name: String,
-    #[serde(default)]
-    value: Option<Value>,
-}
-
-#[derive(Deserialize)]
-struct DateData {
-    name: String,
-    #[serde(default)]
-    value: Option<i64>,
+    let d: FieldData<T> = serde_json::from_value(raw).map_err(E::custom)?;
+    Ok((d.name, d.value))
 }
 
 impl<'de> Deserialize<'de> for YtCustomField {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        use serde::de::Error as _;
-
         let raw = Value::deserialize(d)?;
         let ty = raw.get("$type").and_then(Value::as_str);
         match ty {
             Some("SingleEnumIssueCustomField") => {
-                let d: SingleEnumData = serde_json::from_value(raw).map_err(D::Error::custom)?;
-                Ok(Self::SingleEnum {
-                    name: d.name,
-                    value: d.value,
-                })
-            }
-            Some("StateIssueCustomField") => {
-                let d: StateData = serde_json::from_value(raw).map_err(D::Error::custom)?;
-                Ok(Self::State {
-                    name: d.name,
-                    value: d.value,
-                })
-            }
-            Some("SingleUserIssueCustomField") => {
-                let d: UserData = serde_json::from_value(raw).map_err(D::Error::custom)?;
-                Ok(Self::SingleUser {
-                    name: d.name,
-                    value: d.value,
-                })
-            }
-            Some("TextIssueCustomField") => {
-                let d: TextData = serde_json::from_value(raw).map_err(D::Error::custom)?;
-                Ok(Self::Text {
-                    name: d.name,
-                    value: d.value,
-                })
+                let (name, value) = decode_val(raw)?;
+                Ok(Self::SingleEnum { name, value })
             }
             Some("MultiEnumIssueCustomField") => {
-                let d: MultiEnumData = serde_json::from_value(raw).map_err(D::Error::custom)?;
-                Ok(Self::MultiEnum {
-                    name: d.name,
-                    value: d.value,
-                })
+                let (name, value) = decode_val(raw)?;
+                Ok(Self::MultiEnum { name, value })
+            }
+            Some("StateIssueCustomField") => {
+                let (name, value) = decode_val(raw)?;
+                Ok(Self::State { name, value })
+            }
+            Some("SingleUserIssueCustomField") => {
+                let (name, value) = decode_val(raw)?;
+                Ok(Self::SingleUser { name, value })
+            }
+            Some("MultiUserIssueCustomField") => {
+                let (name, value) = decode_val(raw)?;
+                Ok(Self::MultiUser { name, value })
+            }
+            Some("SingleOwnedIssueCustomField") => {
+                let (name, value) = decode_val(raw)?;
+                Ok(Self::SingleOwned { name, value })
+            }
+            Some("MultiOwnedIssueCustomField") => {
+                let (name, value) = decode_val(raw)?;
+                Ok(Self::MultiOwned { name, value })
+            }
+            Some("SingleVersionIssueCustomField") => {
+                let (name, value) = decode_val(raw)?;
+                Ok(Self::SingleVersion { name, value })
+            }
+            Some("MultiVersionIssueCustomField") => {
+                let (name, value) = decode_val(raw)?;
+                Ok(Self::MultiVersion { name, value })
+            }
+            Some("SingleBuildIssueCustomField") => {
+                let (name, value) = decode_val(raw)?;
+                Ok(Self::SingleBuild { name, value })
+            }
+            Some("MultiBuildIssueCustomField") => {
+                let (name, value) = decode_val(raw)?;
+                Ok(Self::MultiBuild { name, value })
+            }
+            Some("TextIssueCustomField") => {
+                let (name, value) = decode_val(raw)?;
+                Ok(Self::Text { name, value })
             }
             Some("PeriodIssueCustomField") => {
-                let d: PeriodData = serde_json::from_value(raw).map_err(D::Error::custom)?;
-                Ok(Self::Period {
-                    name: d.name,
-                    value: d.value,
-                })
+                let (name, value) = decode_val(raw)?;
+                Ok(Self::Period { name, value })
             }
             Some("SimpleIssueCustomField") => {
-                let d: SimpleData = serde_json::from_value(raw).map_err(D::Error::custom)?;
-                Ok(Self::Simple {
-                    name: d.name,
-                    value: d.value,
-                })
+                let (name, value) = decode_val(raw)?;
+                Ok(Self::Simple { name, value })
             }
             Some("DateIssueCustomField") => {
-                let d: DateData = serde_json::from_value(raw).map_err(D::Error::custom)?;
-                Ok(Self::Date {
-                    name: d.name,
-                    value: d.value,
-                })
+                let (name, value) = decode_val(raw)?;
+                Ok(Self::Date { name, value })
             }
             _ => {
                 let name = raw
@@ -288,10 +377,50 @@ pub(super) enum YtCustomFieldUpdate {
         name: String,
         value: Vec<YtNameInput>,
     },
+    #[serde(rename = "StateIssueCustomField")]
+    State {
+        name: String,
+        value: Option<YtNameInput>,
+    },
     #[serde(rename = "SingleUserIssueCustomField")]
     SingleUser {
         name: String,
         value: Option<YtLoginInput>,
+    },
+    #[serde(rename = "MultiUserIssueCustomField")]
+    MultiUser {
+        name: String,
+        value: Vec<YtLoginInput>,
+    },
+    #[serde(rename = "SingleOwnedIssueCustomField")]
+    SingleOwned {
+        name: String,
+        value: Option<YtNameInput>,
+    },
+    #[serde(rename = "MultiOwnedIssueCustomField")]
+    MultiOwned {
+        name: String,
+        value: Vec<YtNameInput>,
+    },
+    #[serde(rename = "SingleVersionIssueCustomField")]
+    SingleVersion {
+        name: String,
+        value: Option<YtNameInput>,
+    },
+    #[serde(rename = "MultiVersionIssueCustomField")]
+    MultiVersion {
+        name: String,
+        value: Vec<YtNameInput>,
+    },
+    #[serde(rename = "SingleBuildIssueCustomField")]
+    SingleBuild {
+        name: String,
+        value: Option<YtNameInput>,
+    },
+    #[serde(rename = "MultiBuildIssueCustomField")]
+    MultiBuild {
+        name: String,
+        value: Vec<YtNameInput>,
     },
     #[serde(rename = "TextIssueCustomField")]
     Text {
@@ -307,6 +436,44 @@ pub(super) enum YtCustomFieldUpdate {
     Date { name: String, value: Option<i64> },
     #[serde(rename = "SimpleIssueCustomField")]
     Simple { name: String, value: Option<Value> },
+}
+
+impl YtCustomFieldUpdate {
+    pub(super) fn clear(name: &str, kind: Option<YtFieldKind>) -> Self {
+        let name = name.to_string();
+        match kind.unwrap_or(YtFieldKind::SingleEnum) {
+            YtFieldKind::SingleEnum => Self::SingleEnum { name, value: None },
+            YtFieldKind::MultiEnum => Self::MultiEnum {
+                name,
+                value: Vec::new(),
+            },
+            YtFieldKind::State => Self::State { name, value: None },
+            YtFieldKind::SingleUser => Self::SingleUser { name, value: None },
+            YtFieldKind::MultiUser => Self::MultiUser {
+                name,
+                value: Vec::new(),
+            },
+            YtFieldKind::SingleOwned => Self::SingleOwned { name, value: None },
+            YtFieldKind::MultiOwned => Self::MultiOwned {
+                name,
+                value: Vec::new(),
+            },
+            YtFieldKind::SingleVersion => Self::SingleVersion { name, value: None },
+            YtFieldKind::MultiVersion => Self::MultiVersion {
+                name,
+                value: Vec::new(),
+            },
+            YtFieldKind::SingleBuild => Self::SingleBuild { name, value: None },
+            YtFieldKind::MultiBuild => Self::MultiBuild {
+                name,
+                value: Vec::new(),
+            },
+            YtFieldKind::Text => Self::Text { name, value: None },
+            YtFieldKind::Period => Self::Period { name, value: None },
+            YtFieldKind::Date => Self::Date { name, value: None },
+            YtFieldKind::Simple => Self::Simple { name, value: None },
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -640,6 +807,30 @@ pub(super) struct YtArticleRef {
     pub summary: Option<String>,
 }
 
+#[derive(Debug, Serialize, Clone)]
+#[serde(untagged)]
+pub(super) enum YtArticleIdRef {
+    Id {
+        id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    IdReadable {
+        id_readable: String,
+    },
+}
+
+impl YtArticleIdRef {
+    pub(super) fn new(key_or_id: String, is_internal_id: bool) -> Self {
+        if is_internal_id {
+            Self::Id { id: key_or_id }
+        } else {
+            Self::IdReadable {
+                id_readable: key_or_id,
+            }
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct YtCreateArticle {
@@ -648,7 +839,7 @@ pub(super) struct YtCreateArticle {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_article: Option<YtIdRef>,
+    pub parent_article: Option<YtArticleIdRef>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<YtTagIdentifier>,
 }
@@ -723,7 +914,7 @@ pub(super) struct YtCustomFieldResponse {
     pub name: String,
     pub field_type: YtFieldType,
     #[serde(default)]
-    pub instances: i32,
+    pub instances: Vec<YtIdOnly>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -4,10 +4,12 @@
 use super::lookup::SchemaLookup;
 use super::search::{PagingMode, SearchService};
 use super::{AppContext, ValidationMode};
-use crate::adapters::http::{fetch_cursor_pages, get_max_results};
 use crate::domain::*;
+use crate::ports::*;
+use chrono::{Duration, Utc};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Whether a mutation service executes live writes or stops after pre-validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +26,8 @@ pub struct WorkItemView {
     pub relations: Option<Vec<Relation>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comments: Option<Capped<Comment>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<IncludeWarning>,
 }
 
 /// Which expensive context sections to attach during `inspect`.
@@ -137,60 +141,15 @@ pub enum InspectSelector {
 }
 
 /// Untyped create draft before schema-guided attribute coercion.
-#[derive(Debug, Clone, Default)]
-pub struct WorkItemDraft {
-    pub project_key: String,
-    pub kind: Option<String>,
-    pub milestone: Option<String>,
-    pub title: String,
-    pub body: Option<String>,
-    pub initial_status: Option<TransitionTarget>,
-    pub priority: Option<String>,
-    pub assignees: Vec<String>,
-    pub labels: Vec<String>,
-    pub parent_key: Option<String>,
-    pub attributes: BTreeMap<String, AttributeInput>,
-}
+pub type WorkItemDraft = CreateWorkItem<AttributeInput>;
 
 /// Untyped field-only patch draft before schema-guided attribute coercion.
-#[derive(Debug, Clone, Default)]
-pub struct WorkItemPatchDraft {
-    pub title: Option<String>,
-    pub body: Patch<BodyPatch>,
-    pub kind: Patch<String>,
-    pub milestone: Patch<String>,
-    pub priority: Patch<String>,
-    pub assignees: Patch<Vec<String>>,
-    pub labels: LabelPatch,
-    pub parent_key: Patch<String>,
-    pub attributes: BTreeMap<String, Option<AttributeInput>>,
-    pub expected_version: Option<String>,
-}
-
-impl WorkItemPatchDraft {
-    pub fn is_empty(&self) -> bool {
-        self.title.is_none()
-            && self.body.is_unchanged()
-            && self.kind.is_unchanged()
-            && self.milestone.is_unchanged()
-            && self.priority.is_unchanged()
-            && self.assignees.is_unchanged()
-            && self.labels.is_unchanged()
-            && self.parent_key.is_unchanged()
-            && self.attributes.is_empty()
-    }
-}
+pub type WorkItemPatchDraft = WorkItemPatch<AttributeInput>;
 
 /// Untyped workflow transition draft.
-#[derive(Debug, Clone)]
-pub struct TransitionDraft {
-    pub target: TransitionTarget,
-    pub transition_attributes: BTreeMap<String, AttributeInput>,
-    pub comment: Option<String>,
-    pub expected_version: Option<String>,
-}
+pub type TransitionDraft = TransitionRequest<AttributeInput>;
 
-/// Outcome of a single create/update/transition operation.
+/// Outcome of a single create/update/transition/delete operation.
 #[derive(Debug, Clone, Serialize)]
 pub struct MutationReceipt<T> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -255,34 +214,71 @@ impl<'a> WorkItemService<'a> {
                 item,
                 relations: None,
                 comments: None,
+                warnings: Vec::new(),
             });
         }
 
-        let relations = self
-            .ctx
-            .backend
-            .as_graph()
-            .and_then(|g| g.list_relations(&item.key).ok());
+        let mut warnings = Vec::new();
+        let relations = match self.ctx.backend.as_graph() {
+            None => None,
+            Some(g) => match g.list_relations(&item.key) {
+                Ok(rels) => Some(rels),
+                Err(err) => {
+                    warnings.push(IncludeWarning {
+                        include: "relations",
+                        message: err.to_string(),
+                    });
+                    None
+                }
+            },
+        };
 
         let comments_cap = if max_comments == 0 {
-            get_max_results()
+            self.ctx.max_results
         } else {
             max_comments
         };
-        let comments = fetch_cursor_pages(comments_cap, |cursor, need| {
+        let comments = match fetch_cursor_pages(comments_cap, |cursor, need| {
             let page = self.ctx.backend.list_comments(
                 &item.key,
                 PageReq::new(need.min(100)).with_cursor(cursor.map(str::to_string)),
             )?;
             Ok((page.items, page.next_cursor))
-        })
-        .ok();
+        }) {
+            Ok(capped) => Some(capped),
+            Err(err) => {
+                warnings.push(IncludeWarning {
+                    include: "comments",
+                    message: err.to_string(),
+                });
+                None
+            }
+        };
 
         Ok(WorkItemView {
             item,
             relations,
             comments,
+            warnings,
         })
+    }
+
+    /// Fetch and optionally filter changelog history for a single work item.
+    pub fn history(
+        &self,
+        key: &str,
+        field: Option<&str>,
+        since: Option<Duration>,
+    ) -> DomainResult<Vec<HistoryEvent>> {
+        let mut events = self.ctx.require_history()?.list_history(key)?;
+        if let Some(field_filter) = field.map(str::trim).filter(|s| !s.is_empty()) {
+            events.retain(|e| unicode_eq_ignore_case(&e.field, field_filter));
+        }
+        if let Some(window) = since {
+            let cutoff = Utc::now() - window;
+            events.retain(|e| e.at >= cutoff);
+        }
+        Ok(events)
     }
 
     /// Inspect multiple work items (by keys or query), buffering all outcomes.
@@ -320,7 +316,7 @@ impl<'a> WorkItemService<'a> {
         F: FnMut(InspectOutcome) -> DomainResult<()>,
     {
         let comments_cap = if max_results == 0 {
-            get_max_results()
+            self.ctx.max_results
         } else {
             max_results
         };
@@ -328,6 +324,7 @@ impl<'a> WorkItemService<'a> {
         let mut failed = 0usize;
         let mut query_total: Option<u64> = None;
         let mut capped_at: Option<usize> = None;
+        let mut recent_batch: Vec<RecentItemEntry> = Vec::new();
 
         let mut emit = |outcome: InspectOutcome| -> DomainResult<()> {
             match &outcome {
@@ -337,44 +334,54 @@ impl<'a> WorkItemService<'a> {
             on_outcome(outcome)
         };
 
-        match selector {
-            InspectSelector::Query { query, paging } => {
-                let page = SearchService::new(self.ctx).search(&query, paging)?;
-                query_total = page.total;
-                capped_at = page.capped_at;
-                for item in page.items {
-                    let enriched = self.enrich_item(item, includes, comments_cap);
-                    emit(InspectOutcome::Success(Box::new(enriched)))?;
+        let result: DomainResult<()> = (|| {
+            match selector {
+                InspectSelector::Query { query, paging } => {
+                    let page = SearchService::new(self.ctx).search(&query, paging)?;
+                    query_total = page.total;
+                    capped_at = page.capped_at;
+                    for item in page.items {
+                        let enriched = self.enrich_item(item, includes, comments_cap);
+                        emit(InspectOutcome::Success(Box::new(enriched)))?;
+                    }
                 }
-            }
-            InspectSelector::Keys(keys) => {
-                if keys.is_empty() {
-                    return Err(DomainError::InvalidInput(
-                        "No work item keys provided for inspect".to_string(),
-                    ));
-                }
-                for key in keys {
-                    let outcome = match self.ctx.backend.get_item(&key) {
-                        Ok(item) => {
-                            if self.ctx.use_cache {
-                                let _ = self.ctx.cache.record_recent_item(&item);
+                InspectSelector::Keys(keys) => {
+                    if keys.is_empty() {
+                        return Err(DomainError::InvalidInput(
+                            "No work item keys provided for inspect".to_string(),
+                        ));
+                    }
+                    for key in keys {
+                        let outcome = match self.ctx.backend.get_item(&key) {
+                            Ok(item) => {
+                                if self.ctx.use_cache {
+                                    recent_batch
+                                        .push(RecentItemEntry::from_item(&item, Utc::now()));
+                                }
+                                InspectOutcome::Success(Box::new(self.enrich_item(
+                                    item,
+                                    includes,
+                                    comments_cap,
+                                )))
                             }
-                            InspectOutcome::Success(Box::new(self.enrich_item(
-                                item,
-                                includes,
-                                comments_cap,
-                            )))
-                        }
-                        Err(err) => InspectOutcome::Failure(InspectError {
-                            key,
-                            error: err.to_string(),
-                            code: Some(err.code()),
-                        }),
-                    };
-                    emit(outcome)?;
+                            Err(err) => InspectOutcome::Failure(InspectError {
+                                key,
+                                error: err.to_string(),
+                                code: Some(err.code()),
+                            }),
+                        };
+                        emit(outcome)?;
+                    }
                 }
             }
+            Ok(())
+        })();
+
+        if self.ctx.use_cache && !recent_batch.is_empty() {
+            flush_recent_items(self.ctx.cache, &self.ctx.scope, recent_batch);
         }
+
+        result?;
 
         Ok(InspectStreamSummary {
             total: succeeded + failed,
@@ -454,14 +461,21 @@ impl<'a> WorkItemService<'a> {
                             relations = Some(all_rels);
                         }
                     }
-                    Err(err) => warnings.push(IncludeWarning {
-                        include: if includes.relations {
-                            "relations"
-                        } else {
-                            "subtasks"
-                        },
-                        message: err.to_string(),
-                    }),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if includes.relations {
+                            warnings.push(IncludeWarning {
+                                include: "relations",
+                                message: msg.clone(),
+                            });
+                        }
+                        if includes.subtasks {
+                            warnings.push(IncludeWarning {
+                                include: "subtasks",
+                                message: msg,
+                            });
+                        }
+                    }
                 },
             }
         }
@@ -492,30 +506,34 @@ impl<'a> WorkItemService<'a> {
         }
     }
 
-    /// Create a work item after schema-guided coercion, validation (with live
-    /// schema retry), and post-write verification.
-    pub fn create(
+    /// Resolve project key, coerce attributes once, and validate a create draft
+    /// against the project schema (retrying live once if cached schema rejects).
+    pub(crate) fn prepare_create(
         &self,
         draft: &WorkItemDraft,
-        mode: ExecMode,
-    ) -> DomainResult<MutationReceipt<WorkItem>> {
+    ) -> DomainResult<(CreateWorkItem, Option<Arc<ProjectSchema>>, Vec<String>)> {
         let lookup = self.ctx.lookup();
         let project_key = lookup.resolve_project_key(&draft.project_key)?;
         let validation_mode = self.ctx.validation_mode;
 
         let mut warnings: Vec<String> = Vec::new();
-        let coerced_attrs = if validation_mode == ValidationMode::Off && draft.attributes.is_empty()
+        let (schema_opt, coerced_attrs) = if validation_mode == ValidationMode::Off
+            && draft.attributes.is_empty()
         {
-            BTreeMap::new()
+            (None, BTreeMap::new())
         } else {
-            let (schema, report) = lookup.validate_with_live_retry(&project_key, |s| {
-                let mut combined = SchemaLookup::coerce_and_validate_attributes(
+            let (schema, coerced, report) = lookup.validate_with_live_retry(&project_key, |s| {
+                let (coerced, mut combined) = SchemaLookup::coerce_and_validate_attributes(
                     s,
                     draft.kind.as_deref(),
                     &draft.attributes,
                     validation_mode,
-                )
-                .1;
+                );
+                if let Some(ref kind) = draft.kind {
+                    let kr = SchemaLookup::validate_kind(s, kind, validation_mode);
+                    combined.errors.extend(kr.errors);
+                    combined.warnings.extend(kr.warnings);
+                }
                 if let Some(ref priority) = draft.priority {
                     let pr = SchemaLookup::validate_priority(s, priority, validation_mode);
                     combined.errors.extend(pr.errors);
@@ -532,29 +550,19 @@ impl<'a> WorkItemService<'a> {
                     combined.errors.extend(sr.errors);
                     combined.warnings.extend(sr.warnings);
                 }
-                combined
+                let req =
+                    SchemaLookup::validate_required_on_create(s, draft, &coerced, validation_mode);
+                combined.errors.extend(req.errors);
+                combined.warnings.extend(req.warnings);
+                (coerced, combined)
             })?;
 
             warnings.extend(report.warnings.iter().map(ToString::to_string));
             if !report.is_ok() {
                 return Err(DomainError::Validation(report));
             }
-            SchemaLookup::coerce_and_validate_attributes(
-                &schema,
-                draft.kind.as_deref(),
-                &draft.attributes,
-                ValidationMode::Off,
-            )
-            .0
+            (Some(schema), coerced)
         };
-
-        if mode == ExecMode::DryRun {
-            return Ok(MutationReceipt {
-                item: None,
-                dry_run: true,
-                warnings,
-            });
-        }
 
         let cmd = CreateWorkItem {
             project_key,
@@ -570,19 +578,154 @@ impl<'a> WorkItemService<'a> {
             attributes: coerced_attrs,
         };
 
-        let created = self.ctx.backend.create_item(&cmd)?;
+        Ok((cmd, schema_opt, warnings))
+    }
+
+    pub(crate) fn execute_prepared_create(
+        &self,
+        cmd: &CreateWorkItem,
+        schema: Option<&ProjectSchema>,
+        mut warnings: Vec<String>,
+    ) -> DomainResult<MutationReceipt<WorkItem>> {
+        let created = self.ctx.backend.create_item(cmd)?;
         if self.ctx.use_cache {
             let _ = self.ctx.cache.record_recent_item(&created);
         }
 
-        // Post-write verification warnings for requested priority/initial_status mismatches.
-        verify_post_write_create(&cmd, &created, &mut warnings);
+        verify_post_write_create(cmd, &created, schema, &mut warnings);
 
         Ok(MutationReceipt {
             item: Some(created),
             dry_run: false,
             warnings,
         })
+    }
+
+    /// Create a work item after schema-guided coercion, validation (with live
+    /// schema retry), and post-write verification.
+    pub fn create(
+        &self,
+        draft: &WorkItemDraft,
+        mode: ExecMode,
+    ) -> DomainResult<MutationReceipt<WorkItem>> {
+        let (cmd, schema, warnings) = self.prepare_create(draft)?;
+        if mode == ExecMode::DryRun {
+            return Ok(MutationReceipt {
+                item: None,
+                dry_run: true,
+                warnings,
+            });
+        }
+        self.execute_prepared_create(&cmd, schema.as_deref(), warnings)
+    }
+
+    /// Validate and coerce patch and/or transition drafts once against the
+    /// resolved project schema (including project-independent fallback).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn prepare_update(
+        &self,
+        key: &str,
+        patch_draft: Option<&WorkItemPatchDraft>,
+        transition_draft: Option<&TransitionDraft>,
+        project_hint: Option<&str>,
+    ) -> DomainResult<(
+        Option<Arc<ProjectSchema>>,
+        BTreeMap<String, Option<AttributeValue>>,
+        BTreeMap<String, AttributeValue>,
+        Vec<String>,
+    )> {
+        let lookup = self.ctx.lookup();
+        let validation_mode = self.ctx.validation_mode;
+        let mut warnings = Vec::new();
+
+        let needs_schema = validation_mode != ValidationMode::Off
+            || patch_draft.is_some_and(|p| !p.attributes.is_empty())
+            || transition_draft.is_some_and(|t| !t.transition_attributes.is_empty());
+
+        let project_key = if needs_schema {
+            lookup.resolve_target_schema_key(key, project_hint, self.ctx.default_project.as_deref())
+        } else {
+            None
+        };
+
+        if let Some(ref pkey) = project_key {
+            let (schema, (coerced_patch, coerced_trans), report) = lookup
+                .validate_with_live_retry(pkey, |s| {
+                    let mut combined = ValidationReport::default();
+                    let kind_hint = patch_draft.and_then(|p| p.kind.as_set().map(String::as_str));
+                    let mut patch_attrs = BTreeMap::new();
+                    let mut trans_attrs = BTreeMap::new();
+
+                    if let Some(pd) = patch_draft {
+                        let (coerced, attr_rep) =
+                            SchemaLookup::coerce_and_validate_patch_attributes(
+                                s,
+                                kind_hint,
+                                &pd.attributes,
+                                validation_mode,
+                            );
+                        patch_attrs = coerced;
+                        combined.errors.extend(attr_rep.errors);
+                        combined.warnings.extend(attr_rep.warnings);
+
+                        if let Patch::Set(ref kind) = pd.kind {
+                            let kr = SchemaLookup::validate_kind(s, kind, validation_mode);
+                            combined.errors.extend(kr.errors);
+                            combined.warnings.extend(kr.warnings);
+                        }
+
+                        if let Patch::Set(ref prio) = pd.priority {
+                            let pr = SchemaLookup::validate_priority(s, prio, validation_mode);
+                            combined.errors.extend(pr.errors);
+                            combined.warnings.extend(pr.warnings);
+                        }
+                    }
+
+                    if let Some(td) = transition_draft {
+                        let tr = SchemaLookup::validate_transition(
+                            s,
+                            kind_hint,
+                            &td.target,
+                            None,
+                            validation_mode,
+                        );
+                        combined.errors.extend(tr.errors);
+                        combined.warnings.extend(tr.warnings);
+
+                        let (coerced, ta) = SchemaLookup::coerce_and_validate_attributes(
+                            s,
+                            kind_hint,
+                            &td.transition_attributes,
+                            validation_mode,
+                        );
+                        trans_attrs = coerced;
+                        combined.errors.extend(ta.errors);
+                        combined.warnings.extend(ta.warnings);
+                    }
+
+                    ((patch_attrs, trans_attrs), combined)
+                })?;
+
+            warnings.extend(report.warnings.iter().map(ToString::to_string));
+            if !report.is_ok() {
+                return Err(DomainError::Validation(report));
+            }
+            Ok((Some(schema), coerced_patch, coerced_trans, warnings))
+        } else {
+            let mut coerced_patch_attrs = BTreeMap::new();
+            let mut coerced_trans_attrs = BTreeMap::new();
+            if let Some(pd) = patch_draft {
+                for (k, v_opt) in &pd.attributes {
+                    coerced_patch_attrs.insert(k.clone(), v_opt.as_ref().map(AttributeValue::from));
+                }
+            }
+            if let Some(td) = transition_draft {
+                for (k, v) in &td.transition_attributes {
+                    coerced_trans_attrs.insert(k.clone(), AttributeValue::from(v));
+                }
+            }
+            Ok((None, coerced_patch_attrs, coerced_trans_attrs, warnings))
+        }
     }
 
     /// Update fields and/or transition workflow status for one or more items.
@@ -645,105 +788,22 @@ impl<'a> WorkItemService<'a> {
         transition_draft: Option<&TransitionDraft>,
         mode: ExecMode,
     ) -> DomainResult<MutationReceipt<WorkItem>> {
-        let lookup = self.ctx.lookup();
-        let validation_mode = self.ctx.validation_mode;
-        let mut warnings = Vec::new();
+        self.update_one_with_hint(key, patch_draft, transition_draft, mode, None)
+    }
 
-        let project_key =
-            SchemaLookup::derive_project_key(key).or_else(|| self.ctx.default_project.clone());
-
+    /// Same as [`Self::update_one`], accepting an optional `project_hint` so
+    /// dry-run plan references can validate against the target project schema.
+    pub fn update_one_with_hint(
+        &self,
+        key: &str,
+        patch_draft: Option<&WorkItemPatchDraft>,
+        transition_draft: Option<&TransitionDraft>,
+        mode: ExecMode,
+        project_hint: Option<&str>,
+    ) -> DomainResult<MutationReceipt<WorkItem>> {
         let has_patch = patch_draft.is_some_and(|p| !p.is_empty());
-        let needs_schema = validation_mode != ValidationMode::Off
-            || patch_draft.is_some_and(|p| !p.attributes.is_empty())
-            || transition_draft.is_some_and(|t| !t.transition_attributes.is_empty());
-
-        let mut coerced_patch_attrs: BTreeMap<String, Option<AttributeValue>> = BTreeMap::new();
-        let mut coerced_trans_attrs: BTreeMap<String, AttributeValue> = BTreeMap::new();
-
-        if needs_schema && let Some(ref pkey) = project_key {
-            let (schema, report) = lookup.validate_with_live_retry(pkey, |s| {
-                let mut combined = ValidationReport::default();
-                let kind_hint = patch_draft.and_then(|p| p.kind.as_set().map(String::as_str));
-
-                if let Some(pd) = patch_draft {
-                    let attr_rep = SchemaLookup::coerce_and_validate_patch_attributes(
-                        s,
-                        kind_hint,
-                        &pd.attributes,
-                        validation_mode,
-                    )
-                    .1;
-                    combined.errors.extend(attr_rep.errors);
-                    combined.warnings.extend(attr_rep.warnings);
-
-                    if let Patch::Set(ref prio) = pd.priority {
-                        let pr = SchemaLookup::validate_priority(s, prio, validation_mode);
-                        combined.errors.extend(pr.errors);
-                        combined.warnings.extend(pr.warnings);
-                    }
-                }
-
-                if let Some(td) = transition_draft {
-                    let tr = SchemaLookup::validate_transition(
-                        s,
-                        kind_hint,
-                        &td.target,
-                        None,
-                        validation_mode,
-                    );
-                    combined.errors.extend(tr.errors);
-                    combined.warnings.extend(tr.warnings);
-
-                    let ta = SchemaLookup::coerce_and_validate_attributes(
-                        s,
-                        kind_hint,
-                        &td.transition_attributes,
-                        validation_mode,
-                    )
-                    .1;
-                    combined.errors.extend(ta.errors);
-                    combined.warnings.extend(ta.warnings);
-                }
-
-                combined
-            })?;
-
-            warnings.extend(report.warnings.iter().map(ToString::to_string));
-            if !report.is_ok() {
-                return Err(DomainError::Validation(report));
-            }
-
-            let kind_hint = patch_draft.and_then(|p| p.kind.as_set().map(String::as_str));
-            if let Some(pd) = patch_draft {
-                coerced_patch_attrs = SchemaLookup::coerce_and_validate_patch_attributes(
-                    &schema,
-                    kind_hint,
-                    &pd.attributes,
-                    ValidationMode::Off,
-                )
-                .0;
-            }
-            if let Some(td) = transition_draft {
-                coerced_trans_attrs = SchemaLookup::coerce_and_validate_attributes(
-                    &schema,
-                    kind_hint,
-                    &td.transition_attributes,
-                    ValidationMode::Off,
-                )
-                .0;
-            }
-        } else {
-            if let Some(pd) = patch_draft {
-                for (k, v_opt) in &pd.attributes {
-                    coerced_patch_attrs.insert(k.clone(), v_opt.as_ref().map(untyped_to_attr));
-                }
-            }
-            if let Some(td) = transition_draft {
-                for (k, v) in &td.transition_attributes {
-                    coerced_trans_attrs.insert(k.clone(), untyped_to_attr(v));
-                }
-            }
-        }
+        let (schema_opt, coerced_patch_attrs, coerced_trans_attrs, mut warnings) =
+            self.prepare_update(key, patch_draft, transition_draft, project_hint)?;
 
         if mode == ExecMode::DryRun {
             return Ok(MutationReceipt {
@@ -757,6 +817,7 @@ impl<'a> WorkItemService<'a> {
         // BEFORE field patch so a rejected transition never leaves a partial
         // field write behind!
         let mut latest_item: Option<WorkItem> = None;
+        let mut transitioned_status: Option<String> = None;
 
         if let Some(td) = transition_draft {
             let req = TransitionRequest {
@@ -765,8 +826,16 @@ impl<'a> WorkItemService<'a> {
                 comment: td.comment.clone(),
                 expected_version: td.expected_version.clone(),
             };
-            latest_item = Some(self.ctx.backend.transition_item(key, &req)?);
+            let transitioned = self.ctx.backend.transition_item(key, &req)?;
+            transitioned_status = Some(transitioned.status.name.clone());
+            latest_item = Some(transitioned);
         }
+
+        let requested_attrs = if has_patch {
+            Some(coerced_patch_attrs.clone())
+        } else {
+            None
+        };
 
         if has_patch && let Some(pd) = patch_draft {
             let patch = WorkItemPatch {
@@ -779,15 +848,35 @@ impl<'a> WorkItemService<'a> {
                 labels: pd.labels.clone(),
                 parent_key: pd.parent_key.clone(),
                 attributes: coerced_patch_attrs,
-                // If we already transitioned the item above, its version advanced;
-                // avoid self-conflict on the subsequent field patch.
-                expected_version: if transition_draft.is_some() {
-                    latest_item.as_ref().and_then(|i| i.version.clone())
+                // Forward the post-transition version only when the caller
+                // explicitly requested optimistic locking.
+                expected_version: if pd.expected_version.is_some() {
+                    if transition_draft.is_some() {
+                        latest_item
+                            .as_ref()
+                            .and_then(|i| i.version.clone())
+                            .or_else(|| pd.expected_version.clone())
+                    } else {
+                        pd.expected_version.clone()
+                    }
                 } else {
-                    pd.expected_version.clone()
+                    None
                 },
             };
-            latest_item = Some(self.ctx.backend.patch_item(key, &patch)?);
+            match self.ctx.backend.patch_item(key, &patch) {
+                Ok(updated) => latest_item = Some(updated),
+                Err(err) => {
+                    if let Some(ref transitioned) = latest_item
+                        && self.ctx.use_cache
+                    {
+                        let _ = self.ctx.cache.record_recent_item(transitioned);
+                    }
+                    if let Some(ref status_name) = transitioned_status {
+                        return Err(annotate_partial_transition_error(err, key, status_name));
+                    }
+                    return Err(err);
+                }
+            }
         }
 
         let item = match latest_item {
@@ -798,7 +887,14 @@ impl<'a> WorkItemService<'a> {
             let _ = self.ctx.cache.record_recent_item(&item);
         }
 
-        verify_post_write_update(patch_draft, transition_draft, &item, &mut warnings);
+        verify_post_write_update(
+            patch_draft,
+            requested_attrs.as_ref(),
+            transition_draft,
+            &item,
+            schema_opt.as_deref(),
+            &mut warnings,
+        );
 
         Ok(MutationReceipt {
             item: Some(item),
@@ -809,26 +905,284 @@ impl<'a> WorkItemService<'a> {
 
     /// Delete a work item if the backend implements [`DeletablePort`].
     pub fn delete(&self, key: &str) -> DomainResult<()> {
-        let deletable = self.ctx.backend.as_deletable().ok_or_else(|| {
-            DomainError::Unsupported(format!(
-                "Backend '{}' does not support deleting work items",
-                self.ctx.backend.capabilities().backend_kind
-            ))
-        })?;
-        deletable.delete_item(key)
+        self.ctx.require_deletable()?.delete_item(key)
+    }
+
+    /// Delete one or more work items, returning per-key outcomes suitable for
+    /// partial-failure exit handling.
+    pub fn delete_batch(
+        &self,
+        keys: &[String],
+        mode: ExecMode,
+    ) -> BatchSummary<MutationReceipt<()>> {
+        let mut outcomes = Vec::with_capacity(keys.len());
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+
+        let deletable = match self.ctx.require_deletable() {
+            Ok(port) => port,
+            Err(err) => {
+                let code = err.code();
+                let message = err.to_string();
+                for key in keys {
+                    failed += 1;
+                    outcomes.push(BatchItemOutcome {
+                        key: key.clone(),
+                        result: Err(BatchItemError {
+                            code,
+                            message: message.clone(),
+                        }),
+                    });
+                }
+                return BatchSummary {
+                    outcomes,
+                    succeeded,
+                    failed,
+                };
+            }
+        };
+
+        for key in keys {
+            if mode == ExecMode::DryRun {
+                succeeded += 1;
+                outcomes.push(BatchItemOutcome {
+                    key: key.clone(),
+                    result: Ok(MutationReceipt {
+                        item: None,
+                        dry_run: true,
+                        warnings: Vec::new(),
+                    }),
+                });
+                continue;
+            }
+            match deletable.delete_item(key) {
+                Ok(()) => {
+                    succeeded += 1;
+                    outcomes.push(BatchItemOutcome {
+                        key: key.clone(),
+                        result: Ok(MutationReceipt {
+                            item: Some(()),
+                            dry_run: false,
+                            warnings: Vec::new(),
+                        }),
+                    });
+                }
+                Err(err) => {
+                    failed += 1;
+                    outcomes.push(BatchItemOutcome {
+                        key: key.clone(),
+                        result: Err(BatchItemError {
+                            code: err.code(),
+                            message: err.to_string(),
+                        }),
+                    });
+                }
+            }
+        }
+
+        BatchSummary {
+            outcomes,
+            succeeded,
+            failed,
+        }
     }
 }
 
-fn untyped_to_attr(input: &AttributeInput) -> AttributeValue {
-    match input {
-        AttributeInput::Text(s) => AttributeValue::Text(s.clone()),
-        AttributeInput::Number(n) => AttributeValue::Number(n.clone()),
-        AttributeInput::Bool(b) => AttributeValue::Bool(*b),
-        AttributeInput::List(vs) => AttributeValue::MultiEnum(vs.clone()),
+fn flush_recent_items(cache: &dyn MetadataCachePort, scope: &str, entries: Vec<RecentItemEntry>) {
+    let mut runtime = match cache.load_runtime() {
+        Ok(Some(rt)) => rt,
+        _ => CacheRuntime {
+            version: CACHE_VERSION,
+            scope: scope.to_string(),
+            ..Default::default()
+        },
+    };
+    let mut merged: Vec<RecentItemEntry> = Vec::with_capacity(MAX_RECENT_ITEMS);
+    for entry in entries.into_iter().rev() {
+        if merged.len() >= MAX_RECENT_ITEMS {
+            break;
+        }
+        if !merged
+            .iter()
+            .any(|existing| unicode_eq_ignore_case(&existing.key, &entry.key))
+        {
+            merged.push(entry);
+        }
+    }
+    for existing in runtime.recent_items {
+        if merged.len() >= MAX_RECENT_ITEMS {
+            break;
+        }
+        if !merged
+            .iter()
+            .any(|e| unicode_eq_ignore_case(&e.key, &existing.key))
+        {
+            merged.push(existing);
+        }
+    }
+    runtime.version = CACHE_VERSION;
+    runtime.scope = scope.to_string();
+    runtime.recent_items = merged;
+    let _ = cache.save_runtime(&runtime);
+}
+
+fn annotate_partial_transition_error(
+    err: DomainError,
+    key: &str,
+    status_name: &str,
+) -> DomainError {
+    let prefix = format!(
+        "item '{key}' already transitioned to '{status_name}' before the field patch failed: "
+    );
+    match err {
+        DomainError::ItemNotFound(m) => DomainError::ItemNotFound(format!("{prefix}{m}")),
+        DomainError::ProjectNotFound(m) => DomainError::ProjectNotFound(format!("{prefix}{m}")),
+        DomainError::NotFound(m) => DomainError::NotFound(format!("{prefix}{m}")),
+        DomainError::InvalidInput(m) => DomainError::InvalidInput(format!("{prefix}{m}")),
+        DomainError::Unsupported(m) => DomainError::Unsupported(format!("{prefix}{m}")),
+        DomainError::UnsupportedFilter(m) => DomainError::UnsupportedFilter(format!("{prefix}{m}")),
+        DomainError::Conflict(m) => DomainError::Conflict(format!("{prefix}{m}")),
+        DomainError::Api { status, message } => DomainError::Api {
+            status,
+            message: format!("{prefix}{message}"),
+        },
+        DomainError::Http(m) => DomainError::Http(format!("{prefix}{m}")),
+        DomainError::Parse(m) => DomainError::Parse(format!("{prefix}{m}")),
+        DomainError::PaginationStalled(m) => DomainError::PaginationStalled(format!("{prefix}{m}")),
+        DomainError::Io(m) => DomainError::Io(format!("{prefix}{m}")),
+        other => DomainError::Conflict(format!("{prefix}{other}")),
     }
 }
 
-fn verify_post_write_create(cmd: &CreateWorkItem, created: &WorkItem, warnings: &mut Vec<String>) {
+fn stage_matches(
+    requested: StageCategory,
+    actual: StageCategory,
+    schema: Option<&ProjectSchema>,
+    kind: Option<&str>,
+) -> bool {
+    if actual == requested {
+        return true;
+    }
+    let Some(s) = schema else {
+        return false;
+    };
+    let schema_lacks_stage = !s
+        .states_for_kind(kind)
+        .iter()
+        .any(|st| st.stage == requested);
+    if (schema_lacks_stage || s.is_project_independent)
+        && let Some(fallback) = s.default_status_for_stage(requested, kind)
+    {
+        return fallback.stage == actual;
+    }
+    false
+}
+
+fn find_attr_ci<'a>(
+    attrs: &'a BTreeMap<String, AttributeValue>,
+    name: &str,
+) -> Option<&'a AttributeValue> {
+    attrs.get(name).or_else(|| {
+        attrs
+            .iter()
+            .find(|(k, _)| unicode_eq_ignore_case(k, name))
+            .map(|(_, v)| v)
+    })
+}
+
+fn attribute_values_match(requested: &AttributeValue, actual: &AttributeValue) -> bool {
+    match (requested, actual) {
+        (AttributeValue::Enum(a), AttributeValue::Enum(b))
+        | (AttributeValue::Enum(a), AttributeValue::Text(b))
+        | (AttributeValue::Text(a), AttributeValue::Enum(b)) => unicode_eq_ignore_case(a, b),
+        (AttributeValue::MultiEnum(a), AttributeValue::MultiEnum(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|x| b.iter().any(|y| unicode_eq_ignore_case(x, y)))
+        }
+        (AttributeValue::User(a), AttributeValue::User(b)) => {
+            unicode_eq_ignore_case(&a.handle, &b.handle)
+                || (a.id.is_some() && a.id == b.id)
+                || a.name
+                    .as_deref()
+                    .is_some_and(|n| unicode_eq_ignore_case(n, &b.handle))
+                || b.name
+                    .as_deref()
+                    .is_some_and(|n| unicode_eq_ignore_case(n, &a.handle))
+        }
+        (AttributeValue::Number(a), AttributeValue::Number(b)) => {
+            a == b || (a.as_f64().is_some() && a.as_f64() == b.as_f64())
+        }
+        (AttributeValue::Period(a), AttributeValue::Period(b)) => {
+            unicode_eq_ignore_case(a.trim(), b.trim())
+        }
+        _ => requested == actual,
+    }
+}
+
+fn verify_attributes(
+    key: &str,
+    requested: &BTreeMap<String, Option<AttributeValue>>,
+    actual: &BTreeMap<String, AttributeValue>,
+    warnings: &mut Vec<String>,
+) {
+    for (name, expected_opt) in requested {
+        match (expected_opt, find_attr_ci(actual, name)) {
+            (Some(expected), Some(got)) if !attribute_values_match(expected, got) => {
+                warnings.push(format!(
+                    "Requested attribute '{name}' did not match stored value on '{key}'"
+                ));
+            }
+            (Some(_), None) => {
+                warnings.push(format!(
+                    "Requested attribute '{name}' was not present on '{key}'"
+                ));
+            }
+            (None, Some(_)) => {
+                warnings.push(format!(
+                    "Requested clearing attribute '{name}' on '{key}', but a value is still present"
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn verify_target(
+    key: &str,
+    target: &TransitionTarget,
+    actual_status: &WorkflowStatus,
+    schema: Option<&ProjectSchema>,
+    kind: Option<&str>,
+    context_label: &str,
+    warnings: &mut Vec<String>,
+) {
+    match target {
+        TransitionTarget::StatusName(requested) => {
+            if !unicode_eq_ignore_case(&actual_status.name, requested) {
+                warnings.push(format!(
+                    "Requested {context_label} '{requested}' did not take effect on '{key}' (actual status: '{}')",
+                    actual_status.name
+                ));
+            }
+        }
+        TransitionTarget::Stage { stage } => {
+            if !stage_matches(*stage, actual_status.stage, schema, kind) {
+                warnings.push(format!(
+                    "Requested {context_label} stage '{stage}' did not take effect on '{key}' (actual status: '{}' [{}])",
+                    actual_status.name, actual_status.stage
+                ));
+            }
+        }
+    }
+}
+
+fn verify_post_write_create(
+    cmd: &CreateWorkItem,
+    created: &WorkItem,
+    schema: Option<&ProjectSchema>,
+    warnings: &mut Vec<String>,
+) {
     if created.title != cmd.title {
         warnings.push(format!(
             "Requested title '{}' was stored as '{}' on '{}'",
@@ -846,20 +1200,33 @@ fn verify_post_write_create(cmd: &CreateWorkItem, created: &WorkItem, warnings: 
             created.key
         ));
     }
-    if let Some(TransitionTarget::StatusName(ref requested_status)) = cmd.initial_status
-        && !unicode_eq_ignore_case(&created.status.name, requested_status)
-    {
-        warnings.push(format!(
-            "Requested initial status '{requested_status}' resolved to '{}' on '{}'",
-            created.status.name, created.key
-        ));
+    if let Some(ref target) = cmd.initial_status {
+        verify_target(
+            &created.key,
+            target,
+            &created.status,
+            schema,
+            cmd.kind.as_deref().or(created.kind.as_deref()),
+            "initial status",
+            warnings,
+        );
+    }
+    if !cmd.attributes.is_empty() {
+        let req_map: BTreeMap<String, Option<AttributeValue>> = cmd
+            .attributes
+            .iter()
+            .map(|(k, v)| (k.clone(), Some(v.clone())))
+            .collect();
+        verify_attributes(&created.key, &req_map, &created.attributes, warnings);
     }
 }
 
 fn verify_post_write_update(
     patch_draft: Option<&WorkItemPatchDraft>,
+    requested_attrs: Option<&BTreeMap<String, Option<AttributeValue>>>,
     transition_draft: Option<&TransitionDraft>,
     updated: &WorkItem,
+    schema: Option<&ProjectSchema>,
     warnings: &mut Vec<String>,
 ) {
     if let Some(pd) = patch_draft {
@@ -871,43 +1238,284 @@ fn verify_post_write_update(
                 updated.title, updated.key
             ));
         }
-        if let Patch::Set(ref requested_prio) = pd.priority
-            && !updated
-                .priority
-                .as_ref()
-                .is_some_and(|p| unicode_eq_ignore_case(&p.name, requested_prio))
-        {
-            warnings.push(format!(
-                "Requested priority '{requested_prio}' was not reflected on updated item '{}'",
-                updated.key
-            ));
+        match &pd.priority {
+            Patch::Set(requested_prio)
+                if !updated
+                    .priority
+                    .as_ref()
+                    .is_some_and(|p| unicode_eq_ignore_case(&p.name, requested_prio)) =>
+            {
+                warnings.push(format!(
+                    "Requested priority '{requested_prio}' was not reflected on updated item '{}'",
+                    updated.key
+                ));
+            }
+            Patch::Clear if updated.priority.is_some() => {
+                warnings.push(format!(
+                    "Requested clearing priority on '{}', but priority '{}' is still present",
+                    updated.key,
+                    updated
+                        .priority
+                        .as_ref()
+                        .map(|p| p.name.as_str())
+                        .unwrap_or_default()
+                ));
+            }
+            _ => {}
         }
+    }
+    if let Some(attrs) = requested_attrs {
+        verify_attributes(&updated.key, attrs, &updated.attributes, warnings);
     }
 
     if let Some(td) = transition_draft {
-        match &td.target {
-            TransitionTarget::StatusName(requested) => {
-                if !unicode_eq_ignore_case(&updated.status.name, requested) {
-                    warnings.push(format!(
-                        "Requested status '{requested}' did not take effect on '{}' (actual status: '{}')",
-                        updated.key, updated.status.name
-                    ));
-                }
-            }
-            TransitionTarget::Stage { stage } => {
-                let stage_ok = if stage.is_terminal() {
-                    updated.status.stage == *stage
-                } else {
-                    updated.status.stage == *stage || !updated.status.stage.is_terminal()
-                };
-                if !stage_ok {
-                    warnings.push(format!(
-                        "Requested stage '{stage}' did not take effect on '{}' (actual status: '{}' [{}])",
-                        updated.key, updated.status.name, updated.status.stage
-                    ));
-                }
-            }
+        let kind_hint = patch_draft
+            .and_then(|p| p.kind.as_set().map(String::as_str))
+            .or(updated.kind.as_deref());
+        verify_target(
+            &updated.key,
+            &td.target,
+            &updated.status,
+            schema,
+            kind_hint,
+            "status",
+            warnings,
+        );
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::adapters::cache_fs::InMemoryMetadataCache;
+    use std::sync::Mutex;
+
+    struct PatchCaptureBackend {
+        caps: Capabilities,
+        item: WorkItem,
+        captured_expected_versions: Mutex<Vec<Option<String>>>,
+        fail_patch: bool,
+    }
+
+    impl Backend for PatchCaptureBackend {
+        fn capabilities(&self) -> &Capabilities {
+            &self.caps
         }
+    }
+
+    impl CorePort for PatchCaptureBackend {
+        fn identity(&self) -> DomainResult<Option<ActorRef>> {
+            Ok(None)
+        }
+        fn web_url(&self, _: Option<&str>) -> DomainResult<String> {
+            Ok("https://stub.local".into())
+        }
+        fn list_projects(&self) -> DomainResult<Vec<Project>> {
+            Ok(vec![])
+        }
+        fn get_project(&self, _: &str) -> DomainResult<Project> {
+            Err(DomainError::NotFound("project".into()))
+        }
+        fn resolve_project_key(&self, id: &str) -> DomainResult<String> {
+            Ok(id.to_string())
+        }
+        fn project_schema(&self, _: &str) -> DomainResult<ProjectSchema> {
+            Err(DomainError::Unsupported("stub".into()))
+        }
+        fn list_labels(&self, _: Option<&str>) -> DomainResult<Vec<LabelRef>> {
+            Ok(vec![])
+        }
+        fn get_item(&self, _: &str) -> DomainResult<WorkItem> {
+            Ok(self.item.clone())
+        }
+        fn search_items(&self, _: &QueryInput, _: PageReq) -> DomainResult<Page<WorkItem>> {
+            Ok(Page::from_items(vec![]))
+        }
+        fn count_items(&self, _: &QueryInput) -> DomainResult<Option<u64>> {
+            Ok(None)
+        }
+        fn create_item(&self, _: &CreateWorkItem) -> DomainResult<WorkItem> {
+            Ok(self.item.clone())
+        }
+        fn patch_item(&self, _: &str, patch: &WorkItemPatch) -> DomainResult<WorkItem> {
+            self.captured_expected_versions
+                .lock()
+                .unwrap()
+                .push(patch.expected_version.clone());
+            if self.fail_patch {
+                return Err(DomainError::InvalidInput("bad field".into()));
+            }
+            Ok(self.item.clone())
+        }
+        fn transition_item(&self, _: &str, _: &TransitionRequest) -> DomainResult<WorkItem> {
+            Ok(self.item.clone())
+        }
+        fn list_comments(&self, _: &str, _: PageReq) -> DomainResult<Page<Comment>> {
+            Ok(Page::from_items(vec![]))
+        }
+        fn add_comment(&self, _: &str, _: &str) -> DomainResult<Comment> {
+            Err(DomainError::Unsupported("stub".into()))
+        }
+    }
+
+    fn sample_item(stage: StageCategory, status_name: &str, version: &str) -> WorkItem {
+        WorkItem {
+            id: "1".into(),
+            key: "PROJ-1".into(),
+            project: ProjectRef {
+                id: "p1".into(),
+                key: "PROJ".into(),
+                name: Some("Core".into()),
+            },
+            kind: Some("Task".into()),
+            milestone: None,
+            title: "Hello".into(),
+            body: None,
+            body_lossy: false,
+            status: WorkflowStatus {
+                name: status_name.into(),
+                stage,
+            },
+            priority: Some(Priority {
+                name: "High".into(),
+                level: PriorityLevel::High,
+            }),
+            assignees: vec![],
+            labels: vec![],
+            parent_key: None,
+            attributes: BTreeMap::new(),
+            url: None,
+            version: Some(version.into()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            resolved_at: None,
+        }
+    }
+
+    #[test]
+    fn expected_version_is_not_injected_unless_requested_and_partial_error_is_annotated() {
+        let backend = PatchCaptureBackend {
+            caps: Capabilities::default(),
+            item: sample_item(StageCategory::Done, "Done", "v2"),
+            captured_expected_versions: Mutex::new(Vec::new()),
+            fail_patch: false,
+        };
+        let cache = InMemoryMetadataCache::new("stub", "scope");
+        let ctx = AppContext::new(&backend, &cache, "stub", "https://stub.local", "scope")
+            .with_validation_mode(ValidationMode::Off);
+
+        let patch = WorkItemPatchDraft {
+            title: Some("Hello".into()),
+            ..Default::default()
+        };
+        let trans = TransitionDraft {
+            target: TransitionTarget::Stage {
+                stage: StageCategory::Done,
+            },
+            transition_attributes: BTreeMap::new(),
+            comment: None,
+            expected_version: None,
+        };
+        ctx.items()
+            .update_one("PROJ-1", Some(&patch), Some(&trans), ExecMode::Execute)
+            .unwrap();
+        assert_eq!(
+            *backend.captured_expected_versions.lock().unwrap(),
+            vec![None]
+        );
+
+        let failing_backend = PatchCaptureBackend {
+            caps: Capabilities::default(),
+            item: sample_item(StageCategory::Done, "Done", "v2"),
+            captured_expected_versions: Mutex::new(Vec::new()),
+            fail_patch: true,
+        };
+        let ctx_fail = AppContext::new(
+            &failing_backend,
+            &cache,
+            "stub",
+            "https://stub.local",
+            "scope",
+        )
+        .with_validation_mode(ValidationMode::Off);
+        let err = ctx_fail
+            .items()
+            .update_one("PROJ-1", Some(&patch), Some(&trans), ExecMode::Execute)
+            .unwrap_err();
+        assert!(err.to_string().contains("already transitioned to 'Done'"));
+        assert!(
+            cache
+                .load_runtime()
+                .unwrap()
+                .unwrap()
+                .recent_items
+                .iter()
+                .any(|r| r.key == "PROJ-1")
+        );
+    }
+
+    #[test]
+    fn verify_post_write_update_flags_wrong_non_terminal_stage_clear_priority_and_attrs() {
+        let updated = sample_item(StageCategory::Todo, "Open", "v1");
+        let schema = ProjectSchema {
+            project_key: "PROJ".into(),
+            is_project_independent: false,
+            exhaustive_fields: true,
+            status_field_name: "Status".into(),
+            states: vec![
+                StatusSchemaDef {
+                    name: "Open".into(),
+                    aliases: vec![],
+                    stage: StageCategory::Todo,
+                    ordinal: 0,
+                    is_default_for_stage: true,
+                    allowed_from: None,
+                    required_attributes: vec![],
+                },
+                StatusSchemaDef {
+                    name: "In Progress".into(),
+                    aliases: vec![],
+                    stage: StageCategory::InProgress,
+                    ordinal: 1,
+                    is_default_for_stage: true,
+                    allowed_from: None,
+                    required_attributes: vec![],
+                },
+            ],
+            priorities: vec![],
+            kinds: vec![],
+            fields: vec![],
+            assignable_users: vec![],
+            server_templates: vec![],
+        };
+        let patch = WorkItemPatchDraft {
+            priority: Patch::Clear,
+            ..Default::default()
+        };
+        let req_attrs = BTreeMap::from([(
+            "Severity".to_string(),
+            Some(AttributeValue::Enum("Critical".into())),
+        )]);
+        let trans = TransitionDraft {
+            target: TransitionTarget::Stage {
+                stage: StageCategory::InProgress,
+            },
+            transition_attributes: BTreeMap::new(),
+            comment: None,
+            expected_version: None,
+        };
+        let mut warnings = Vec::new();
+        verify_post_write_update(
+            Some(&patch),
+            Some(&req_attrs),
+            Some(&trans),
+            &updated,
+            Some(&schema),
+            &mut warnings,
+        );
+        assert!(warnings.iter().any(|w| w.contains("in_progress")));
+        assert!(warnings.iter().any(|w| w.contains("clearing priority")));
+        assert!(warnings.iter().any(|w| w.contains("Severity")));
     }
 }
 

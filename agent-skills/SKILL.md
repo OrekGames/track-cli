@@ -51,7 +51,7 @@ Canonical flags have aliases (`--summary`/`-s`, `--description`/`-d`, `--state`,
 5. When `body_lossy` is `true` (e.g. Jira ADF), prefer `--append-body` or `{"append": "..."}` in `apply` to avoid losing rich markup.
 6. Partially applied writes still exit 0 with `⚠ Warning:` on stderr. Read stderr after every write.
 7. Check `status.stage` (`triage|todo|in_progress|blocked|review|done|canceled`) for closedness (`done`/`canceled`), not `resolved_at` (which can be `null` on finished items).
-8. GitHub and GitLab use numeric keys (`42`), set labels with `--label`, and only allow status/assignee via field flags.
+8. GitHub and GitLab use numeric keys (`42`); use `--status`/`--stage`, `--assignee`, `--label`, and `--milestone` (not `--field`). On GitHub, `not_planned` / `canceled` closes with `state_reason: not_planned`; on GitLab, `canceled` closes the issue.
 9. Do not run `track config trust` or pass `--token`; credentials belong to the user.
 10. If output looks canned, check that `TRACK_MOCK_DIR` is unset. Offline scenario evaluation lives on `track-agent` (`evaluate`, `status`, `clear`).
 

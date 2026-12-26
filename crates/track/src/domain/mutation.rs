@@ -1,6 +1,8 @@
 //! Mutation payloads for creating, patching, and transitioning work items.
 
+use super::error::{DomainError, DomainResult};
 use super::item::{AttributeValue, StageCategory};
+use super::strings::unicode_eq_ignore_case;
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
@@ -34,6 +36,27 @@ impl<T> Patch<T> {
         match self {
             Self::Set(v) => Some(v),
             Self::Unchanged | Self::Clear => None,
+        }
+    }
+}
+
+impl Patch<BodyPatch> {
+    /// Resolve this body patch against `existing`.
+    ///
+    /// Returns `None` if `Unchanged`, `Some(None)` if `Clear`, and
+    /// `Some(Some(new_body))` if `Set`.
+    pub fn apply(&self, existing: Option<&str>) -> Option<Option<String>> {
+        match self {
+            Self::Unchanged => None,
+            Self::Clear => Some(None),
+            Self::Set(BodyPatch::Replace(md)) => Some(Some(md.clone())),
+            Self::Set(BodyPatch::Append(md)) => {
+                let next = match existing {
+                    Some(prev) if !prev.is_empty() => format!("{prev}{md}"),
+                    _ => md.clone(),
+                };
+                Some(Some(next))
+            }
         }
     }
 }
@@ -163,6 +186,41 @@ impl LabelPatch {
     pub const fn is_unchanged(&self) -> bool {
         matches!(self, Self::Unchanged)
     }
+
+    /// Resolve this label patch against `existing`, deduplicating and removing
+    /// case-insensitively while preserving order.
+    ///
+    /// Returns `None` when `Unchanged`, or `Some(next_labels)` otherwise.
+    pub fn apply_to(&self, existing: &[String]) -> Option<Vec<String>> {
+        match self {
+            Self::Unchanged => None,
+            Self::Replace(labels) => {
+                let mut out: Vec<String> = Vec::with_capacity(labels.len());
+                for label in labels {
+                    if !out.iter().any(|l| unicode_eq_ignore_case(l, label)) {
+                        out.push(label.clone());
+                    }
+                }
+                Some(out)
+            }
+            Self::Modify { add, remove } => {
+                let mut out: Vec<String> = Vec::with_capacity(existing.len() + add.len());
+                for label in existing {
+                    if !remove.iter().any(|r| unicode_eq_ignore_case(label, r))
+                        && !out.iter().any(|l| unicode_eq_ignore_case(l, label))
+                    {
+                        out.push(label.clone());
+                    }
+                }
+                for name in add {
+                    if !out.iter().any(|l| unicode_eq_ignore_case(l, name)) {
+                        out.push(name.clone());
+                    }
+                }
+                Some(out)
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -272,6 +330,51 @@ impl AttributeInput {
     }
 }
 
+impl From<&AttributeInput> for AttributeValue {
+    fn from(input: &AttributeInput) -> Self {
+        match input {
+            AttributeInput::Text(s) => Self::Text(s.clone()),
+            AttributeInput::Number(n) => Self::Number(n.clone()),
+            AttributeInput::Bool(b) => Self::Bool(*b),
+            AttributeInput::List(vs) => Self::MultiEnum(vs.clone()),
+        }
+    }
+}
+
+impl From<AttributeValue> for AttributeInput {
+    fn from(value: AttributeValue) -> Self {
+        match value {
+            AttributeValue::Text(s) | AttributeValue::Period(s) | AttributeValue::Enum(s) => {
+                Self::Text(s)
+            }
+            AttributeValue::Number(n) => Self::Number(n),
+            AttributeValue::Bool(b) => Self::Bool(b),
+            AttributeValue::Date(d) => Self::Text(d.to_string()),
+            AttributeValue::MultiEnum(vs) => Self::List(vs),
+            AttributeValue::User(u) => Self::Text(u.handle),
+            AttributeValue::Json(v) => match v {
+                serde_json::Value::String(s) => Self::Text(s),
+                serde_json::Value::Number(n) => Self::Number(n),
+                serde_json::Value::Bool(b) => Self::Bool(b),
+                serde_json::Value::Array(items)
+                    if items.iter().all(serde_json::Value::is_string) =>
+                {
+                    Self::List(
+                        items
+                            .into_iter()
+                            .filter_map(|v| match v {
+                                serde_json::Value::String(s) => Some(s),
+                                _ => None,
+                            })
+                            .collect(),
+                    )
+                }
+                other => Self::Text(other.to_string()),
+            },
+        }
+    }
+}
+
 /// Target for a workflow status transition: either an explicit backend status
 /// name (`"Done"`) or a canonical stage (`{"stage": "in_progress"}`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -327,7 +430,8 @@ impl<'de> Deserialize<'de> for TransitionTarget {
 
 /// Command payload for creating a new work item via [`crate::ports::CorePort::create_item`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreateWorkItem {
+#[serde(deny_unknown_fields)]
+pub struct CreateWorkItem<A = AttributeValue> {
     pub project_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
@@ -346,16 +450,59 @@ pub struct CreateWorkItem {
     pub labels: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_key: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub attributes: BTreeMap<String, AttributeValue>,
+    #[serde(default = "BTreeMap::new", skip_serializing_if = "BTreeMap::is_empty")]
+    pub attributes: BTreeMap<String, A>,
+}
+
+impl<A> Default for CreateWorkItem<A> {
+    fn default() -> Self {
+        Self {
+            project_key: String::new(),
+            kind: None,
+            milestone: None,
+            title: String::new(),
+            body: None,
+            initial_status: None,
+            priority: None,
+            assignees: Vec::new(),
+            labels: Vec::new(),
+            parent_key: None,
+            attributes: BTreeMap::new(),
+        }
+    }
+}
+
+impl CreateWorkItem {
+    /// Convert typed [`AttributeValue`] entries to untyped [`AttributeInput`]
+    /// so `--json` payloads can pass through schema validation.
+    pub fn into_untyped(self) -> CreateWorkItem<AttributeInput> {
+        CreateWorkItem {
+            project_key: self.project_key,
+            kind: self.kind,
+            milestone: self.milestone,
+            title: self.title,
+            body: self.body,
+            initial_status: self.initial_status,
+            priority: self.priority,
+            assignees: self.assignees,
+            labels: self.labels,
+            parent_key: self.parent_key,
+            attributes: self
+                .attributes
+                .into_iter()
+                .map(|(k, v)| (k, AttributeInput::from(v)))
+                .collect(),
+        }
+    }
 }
 
 /// Field-only patch for updating an existing work item.
 ///
 /// Workflow status changes intentionally live in [`TransitionRequest`] rather
 /// than here so transition pre-checks and transition screens stay atomic.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkItemPatch {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkItemPatch<A = AttributeValue> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Patch::is_unchanged")]
@@ -373,13 +520,30 @@ pub struct WorkItemPatch {
     #[serde(default, skip_serializing_if = "Patch::is_unchanged")]
     pub parent_key: Patch<String>,
     /// `Some(v)` sets the attribute; `None` (`null` in JSON) clears it; absent key leaves it unchanged.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub attributes: BTreeMap<String, Option<AttributeValue>>,
+    #[serde(default = "BTreeMap::new", skip_serializing_if = "BTreeMap::is_empty")]
+    pub attributes: BTreeMap<String, Option<A>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_version: Option<String>,
 }
 
-impl WorkItemPatch {
+impl<A> Default for WorkItemPatch<A> {
+    fn default() -> Self {
+        Self {
+            title: None,
+            body: Patch::Unchanged,
+            kind: Patch::Unchanged,
+            milestone: Patch::Unchanged,
+            priority: Patch::Unchanged,
+            assignees: Patch::Unchanged,
+            labels: LabelPatch::Unchanged,
+            parent_key: Patch::Unchanged,
+            attributes: BTreeMap::new(),
+            expected_version: None,
+        }
+    }
+}
+
+impl<A> WorkItemPatch<A> {
     pub fn is_empty(&self) -> bool {
         self.title.is_none()
             && self.body.is_unchanged()
@@ -393,17 +557,76 @@ impl WorkItemPatch {
     }
 }
 
+impl WorkItemPatch {
+    /// Convert typed [`AttributeValue`] entries to untyped [`AttributeInput`]
+    /// so `--json` payloads can pass through schema validation.
+    pub fn into_untyped(self) -> WorkItemPatch<AttributeInput> {
+        WorkItemPatch {
+            title: self.title,
+            body: self.body,
+            kind: self.kind,
+            milestone: self.milestone,
+            priority: self.priority,
+            assignees: self.assignees,
+            labels: self.labels,
+            parent_key: self.parent_key,
+            attributes: self
+                .attributes
+                .into_iter()
+                .map(|(k, v)| (k, v.map(AttributeInput::from)))
+                .collect(),
+            expected_version: self.expected_version,
+        }
+    }
+}
+
 /// Request payload for transitioning a work item's workflow status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TransitionRequest {
+#[serde(deny_unknown_fields)]
+pub struct TransitionRequest<A = AttributeValue> {
     pub target: TransitionTarget,
     /// Optional fields required on a transition screen (e.g. Jira `Resolution`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub transition_attributes: BTreeMap<String, AttributeValue>,
+    #[serde(default = "BTreeMap::new", skip_serializing_if = "BTreeMap::is_empty")]
+    pub transition_attributes: BTreeMap<String, A>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_version: Option<String>,
+}
+
+impl TransitionRequest {
+    /// Convert typed [`AttributeValue`] entries to untyped [`AttributeInput`]
+    /// so `--json` payloads can pass through schema validation.
+    pub fn into_untyped(self) -> TransitionRequest<AttributeInput> {
+        TransitionRequest {
+            target: self.target,
+            transition_attributes: self
+                .transition_attributes
+                .into_iter()
+                .map(|(k, v)| (k, AttributeInput::from(v)))
+                .collect(),
+            comment: self.comment,
+            expected_version: self.expected_version,
+        }
+    }
+}
+
+/// Enforce an optimistic concurrency precondition, returning [`DomainError::Conflict`]
+/// when `expected` is `Some` and does not match `actual`.
+pub fn check_expected_version(
+    expected: Option<&str>,
+    actual: Option<&str>,
+    key: &str,
+) -> DomainResult<()> {
+    if let Some(expected) = expected
+        && actual != Some(expected)
+    {
+        return Err(DomainError::Conflict(format!(
+            "Version mismatch for '{key}': expected '{expected}', found '{}'",
+            actual.unwrap_or("<none>")
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -415,7 +638,7 @@ mod tests {
         let err = serde_json::to_string(&Patch::<String>::Unchanged).unwrap_err();
         assert!(err.to_string().contains("skip_serializing_if"));
 
-        let empty_patch = WorkItemPatch::default();
+        let empty_patch = WorkItemPatch::<AttributeValue>::default();
         assert!(empty_patch.is_empty());
         assert_eq!(serde_json::to_string(&empty_patch).unwrap(), "{}");
 
@@ -453,6 +676,43 @@ mod tests {
         // Must fail on unknown key or empty object
         assert!(serde_json::from_str::<BodyPatch>(r#"{"append":"a","extra":"x"}"#).is_err());
         assert!(serde_json::from_str::<BodyPatch>(r#"{}"#).is_err());
+    }
+
+    #[test]
+    fn body_patch_and_label_patch_apply_helpers() {
+        assert_eq!(Patch::<BodyPatch>::Unchanged.apply(Some("a")), None);
+        assert_eq!(Patch::<BodyPatch>::Clear.apply(Some("a")), Some(None));
+        assert_eq!(
+            Patch::Set(BodyPatch::Replace("b".into())).apply(Some("a")),
+            Some(Some("b".into()))
+        );
+        assert_eq!(
+            Patch::Set(BodyPatch::Append("\nb".into())).apply(Some("a")),
+            Some(Some("a\nb".into()))
+        );
+        assert_eq!(
+            Patch::Set(BodyPatch::Append("b".into())).apply(Some("")),
+            Some(Some("b".into()))
+        );
+        assert_eq!(
+            Patch::Set(BodyPatch::Append("b".into())).apply(None),
+            Some(Some("b".into()))
+        );
+
+        let existing = vec!["Bug".into(), "Triage".into(), "P1".into()];
+        assert_eq!(LabelPatch::Unchanged.apply_to(&existing), None);
+        assert_eq!(
+            LabelPatch::Replace(vec!["bug".into(), "BUG".into(), "ui".into()]).apply_to(&existing),
+            Some(vec!["bug".into(), "ui".into()])
+        );
+        assert_eq!(
+            LabelPatch::Modify {
+                add: vec!["bug".into(), "Urgent".into()],
+                remove: vec!["triage".into()],
+            }
+            .apply_to(&existing),
+            Some(vec!["Bug".into(), "P1".into(), "Urgent".into()])
+        );
     }
 
     #[test]
@@ -537,6 +797,37 @@ mod tests {
         let float_in: AttributeInput = serde_json::from_str("3.5").unwrap();
         assert_eq!(float_in, AttributeInput::float(3.5).unwrap());
         assert_eq!(serde_json::to_string(&float_in).unwrap(), "3.5");
+    }
+
+    #[test]
+    fn mutation_payloads_deny_unknown_fields_and_convert_untyped() {
+        assert!(
+            serde_json::from_str::<CreateWorkItem>(r#"{"project_key":"P","title":"T","extra":1}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<WorkItemPatch>(r#"{"extra":1}"#).is_err());
+        assert!(
+            serde_json::from_str::<TransitionRequest>(r#"{"target":"Done","extra":1}"#).is_err()
+        );
+
+        let typed = CreateWorkItem {
+            project_key: "P".into(),
+            title: "T".into(),
+            attributes: BTreeMap::from([("Points".into(), AttributeValue::int(5))]),
+            ..Default::default()
+        };
+        let untyped = typed.into_untyped();
+        assert_eq!(
+            untyped.attributes.get("Points"),
+            Some(&AttributeInput::int(5))
+        );
+
+        assert!(check_expected_version(None, Some("v1"), "P-1").is_ok());
+        assert!(check_expected_version(Some("v1"), Some("v1"), "P-1").is_ok());
+        assert!(matches!(
+            check_expected_version(Some("v1"), Some("v2"), "P-1"),
+            Err(DomainError::Conflict(_))
+        ));
     }
 
     #[test]

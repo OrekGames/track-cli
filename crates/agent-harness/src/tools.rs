@@ -12,22 +12,23 @@ pub fn track_cli_tool() -> Tool {
         description: r#"Execute a track CLI command to interact with the issue tracker.
 
 The track CLI supports the following commands:
-- issue get <ID> - Get an issue by ID (e.g., track issue get DEMO-1)
-- issue search <query> - Search for issues
-- issue create -p <project> -s <summary> [-d <description>] [--state <state>] [--priority <priority>]
-- issue update <ID> [--summary <summary>] [--state <state>] [--priority <priority>]
+- prime - Print offline project briefing (statuses, stages, fields, labels, templates)
+- issue get <ID> [--full] - Get an issue by key (e.g., track issue get DEMO-1)
+- issue search [query] [-T <template>] [--stage <stage>] [--status <status>] [--priority <priority>] [--project <project>] [--limit <N>] [--skip <N>] - Search for issues
+- issue create -p <project> --title <title> [--body <description>] [--status <status>|--stage <stage>] [--priority <priority>] [--kind <kind>] [--assignee <user>] [--label <label>] [--parent <key>]
+- issue update <ID> [--title <title>] [--body <description>|--append-body <text>] [--status <status>|--stage <stage>] [--priority <priority>] [--field <K=V>] [--add-label <label>]
+- issue start <ID> [--status <status>] - Start work on an issue
+- issue done <ID> [--status <status>] - Complete an issue
 - issue comment <ID> -m <message> - Add a comment to an issue
 - issue comments <ID> - List comments on an issue
 - issue link <source> <target> [-t <type>] - Link two issues
 - project list - List all projects
 - project get <ID> - Get project details
-- project fields <ID> - List custom fields for a project
-- tags list - List all tags
+- project fields <ID> - List schema fields and statuses for a project
+- tags list - List all labels/tags
 - cache show - Show cached context
 
-Use -o json for machine-readable output when you need to parse results.
-Common issue states: Open, In Progress, Done
-Common priorities: Low, Normal, High, Critical"#
+Default output is compact agent text (`-o agent`). Use `track prime` first to discover exact project status and field names."#
             .to_string(),
         input_schema: json!({
             "type": "object",

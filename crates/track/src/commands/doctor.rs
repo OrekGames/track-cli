@@ -212,7 +212,7 @@ fn audit_backend(
         };
     };
 
-    let cache = super::open_cache(backend, &config);
+    let cache = super::open_cache(backend, &config, cli.config.as_deref());
     let scope = super::cache_scope(backend, &config);
     let base_url = config.url.as_deref().unwrap_or("unknown");
     let backend_name = backend.to_string();

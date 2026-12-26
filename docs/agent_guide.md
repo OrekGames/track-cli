@@ -360,10 +360,10 @@ track config get default_project
 |-----------|---------|
 | List fields | `track field list` or `track field ls` |
 | Create field | `track field create "Name" -t enum` |
-| Create field with values + attach | `track field new "Name" -t enum -p PROJ -v "Val1,Val2,Val3"` |
+| Create field with values + attach | `track field new "Name" -t enum -p PROJ --values "Val1,Val2,Val3"` |
 | List bundles | `track bundle list -t enum` |
-| Create bundle | `track bundle create "Name" -t enum -v "Val1,Val2"` |
-| Add bundle value | `track bundle add-value <id> -t enum -v "NewValue"` |
+| Create bundle | `track bundle create "Name" -t enum --values "Val1,Val2"` |
+| Add bundle value | `track bundle add-value <id> -t enum --value "NewValue"` |
 
 **Field types**: `enum`, `multi-enum`, `state`, `text`, `date`, `integer`, `float`, `period`
 
@@ -371,8 +371,8 @@ track config get default_project
 
 **State fields with resolved markers**:
 ```bash
-track field new "Status" -t state -p PROJ -v "Open,In Progress,Done" --resolved "Done"
-track bundle create "Bug Status" -t state -v "Open,Fixed,Closed" --resolved "Fixed,Closed"
+track field new "Status" -t state -p PROJ --values "Open,In Progress,Done" --resolved "Done"
+track bundle create "Bug Status" -t state --values "Open,Fixed,Closed" --resolved "Fixed,Closed"
 ```
 
 ### Article Operations (Knowledge Base)
@@ -483,21 +483,22 @@ track i ix --ids - --include comments --jsonl < ids.txt
 ```
 
 The JSON report shape is
-`{"total": N, "succeeded": N, "failed": N, "issues": [...], "errors": [{"id", "error"}]}`.
+`{"total": N, "succeeded": N, "failed": N, "items": [...], "errors": [{"key", "error", "code?"}]}`.
 `total` counts the results in this report; in query mode a `query_total` field
 carries the backend-reported match count when known (it can exceed `total` if
 the page was truncated by `--limit`; text mode prints a truncation note).
-Each entry in `issues` is the issue object plus `comments`/`links`/`subtasks`/`history`
+Each entry in `items` is the work item object plus `comments`/`relations`/`subtasks`/`history`
 arrays for the requested includes; an unsupported include capability becomes a
-structured entry in that issue's `warnings` array. Other include fetch failures
-are per-issue errors.
+structured entry in that item's `warnings` array. Other include fetch failures
+are per-item errors.
 `--all` and `--include comments` honour the `TRACK_MAX_RESULTS` cap and say when
-it cut them short: a capped issue set adds `capped_at` (the cap) to the report,
-a stderr hint in JSON/JSONL and a note in the text report; an issue whose
+it cut them short: a capped item set adds `capped_at` (the cap) to the report,
+a stderr hint in JSON/JSONL and a note in the text report; an item whose
 comments were cut gets a `comments` entry in its `warnings`.
-`issue get --full` reads the whole comment thread under the same cap; when the
-cap cut it, the JSON envelope adds `comments_capped_at` and the agent view's
-comment header says the ones shown are not the newest.
+`issue get --full` reads the whole comment thread under the same cap; in JSON mode
+comments are wrapped in `{"items": [...], "capped": bool}`, so when the cap cut
+them `comments.capped` is `true` and the agent view's comment header says the ones
+shown are not the newest.
 `subtasks` is a links-derived view: the subset of issue links whose type is a
 subtask/parent relationship (including types mapped to the canonical `subtask`
 or `parent` keywords via `[backend.link_mappings]`). Positional IDs and
@@ -1263,10 +1264,11 @@ track i s --stage in_progress -o json --select key,title,status.stage,attributes
 **Always use `-o json` or `-o jsonl` when parsing output programmatically.**
 
 `-o jsonl` works for every command that prints JSON (`completions` rejects it) and prints the
-same document as `-o json`, rendered compactly. When the document is an array (list commands
-such as `i s`, `p ls`, `i comments`, `i history`), each element is one line and an empty array
-prints nothing; anything else (an object such as `i g`, a batch summary, a report) is a single
-line. Nested arrays stay inside their line. In both modes stdout holds only JSON; warnings,
+same document as `-o json`, rendered compactly. List commands such as `issue search` (`i s`),
+`project list` (`p ls`), `issue comments`, and `issue history` return a bare JSON array `[...]`
+under `-o json` (not an object envelope); under `-o jsonl`, each element is one line and an empty
+array prints nothing. Anything else (an object such as `i g`, a batch summary, a report) is a
+single line. Nested arrays stay inside their line. In both modes stdout holds only JSON; warnings,
 progress and errors go to stderr. `issue inspect --jsonl` streams one result per item.
 
 `--select` keeps only the listed fields of whatever JSON a command prints: comma-separated
@@ -1358,7 +1360,7 @@ The exit code says what kind of failure it was:
 | 0 | Success (a write the tracker only partly applied still exits 0, with a warning on stderr) | |
 | 1 | Any other failure | `api`, `parse`, `io`, `pagination_stalled`, `error` |
 | 2 | The command line did not parse | (clap's own message) |
-| 3 | Not found | `issue_not_found`, `project_not_found`, `not_found`, `template_not_found`, `unknown_topic` |
+| 3 | Not found | `item_not_found`, `project_not_found`, `not_found`, `template_not_found`, `unknown_topic` |
 | 4 | Not allowed or not set up | `auth`, `permission`, `not_configured`, `token_refused` |
 | 5 | Refused as given: fix the command | `unknown_field`, `invalid_value`, `read_only_field`, `invalid_state`, `invalid_input`, `select_no_match`, `unsupported`, `conflict` |
 | 6 | Some items of a batch failed | `partial_failure` |
@@ -1369,7 +1371,7 @@ The exit code says what kind of failure it was:
 |------|---------|
 | `auth` | The token was rejected |
 | `permission` | The token is valid but may not do this |
-| `issue_not_found`, `project_not_found`, `not_found` | No such issue, project or other resource (or the token cannot see it). `project_not_found` names the closest cached project key |
+| `item_not_found`, `project_not_found`, `not_found` | No such issue, project or other resource (or the token cannot see it). `project_not_found` names the closest cached project key |
 | `unknown_field`, `invalid_value`, `read_only_field` | Field validation failed; the message lists what is valid |
 | `invalid_state` | `issue start` / `complete` asked for a state the project does not have |
 | `template_not_found` | No such `-T` template, or it does not apply to this project |
@@ -1431,9 +1433,9 @@ track p ls                         # List projects
 
 # === CUSTOM FIELD ADMIN (YouTrack only) ===
 track field list                   # List field definitions
-track field new "Priority" -t enum -p PROJ -v "Low,Medium,High"
+track field new "Priority" -t enum -p PROJ --values "Low,Medium,High"
 track bundle list -t enum          # List bundles
-track bundle create "Status" -t state -v "Open,Done" --resolved "Done"
+track bundle create "Status" -t state --values "Open,Done" --resolved "Done"
 
 # === JIRA (when default or with -b j) ===
 track -b j PROJ-123                # Get issue (or just 'track PROJ-123' if default is jira)

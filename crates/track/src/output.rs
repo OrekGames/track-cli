@@ -42,10 +42,6 @@ impl RenderMode {
     pub const fn is_agent(self) -> bool {
         matches!(self, Self::Agent)
     }
-
-    pub const fn is_text(self) -> bool {
-        matches!(self, Self::Text | Self::Agent)
-    }
 }
 
 /// `--select` field projection configuration.
@@ -78,22 +74,6 @@ impl OutputOpts {
         self.verbose = verbose;
         self
     }
-
-    pub fn text() -> Self {
-        Self::new(RenderMode::Text, None)
-    }
-
-    pub fn agent() -> Self {
-        Self::new(RenderMode::Agent, None)
-    }
-
-    pub fn json() -> Self {
-        Self::new(RenderMode::Json, None)
-    }
-
-    pub fn jsonl() -> Self {
-        Self::new(RenderMode::Jsonl, None)
-    }
 }
 
 /// Stateless presenter writing to stdout/stderr according to [`OutputOpts`].
@@ -111,20 +91,12 @@ impl<'a> Presenter<'a> {
         self.opts
     }
 
-    pub const fn mode(&self) -> RenderMode {
-        self.opts.mode
-    }
-
     pub const fn is_verbose(&self) -> bool {
         self.opts.verbose
     }
 
     pub const fn is_json(&self) -> bool {
         self.opts.mode.is_json()
-    }
-
-    pub const fn is_jsonl(&self) -> bool {
-        self.opts.mode.is_jsonl()
     }
 
     pub const fn is_agent(&self) -> bool {
@@ -169,14 +141,30 @@ impl<'a> Presenter<'a> {
         write_json(writer, value, jsonl)
     }
 
+    /// Return a `SelectNoMatch` error using the active `--select` paths, if any.
+    pub fn select_no_match_error(&self) -> Option<anyhow::Error> {
+        let selection = self.opts.selection.as_ref()?;
+        Some(
+            crate::errors::CliError::new(
+                crate::errors::CliCode::SelectNoMatch,
+                no_match_message(&selection.paths),
+            )
+            .with_hint("Run the command once without --select to see the field names.")
+            .into(),
+        )
+    }
+
     /// Render one JSONL line for streaming commands (`issue inspect --jsonl`),
-    /// applying `--select` when configured.
-    pub fn jsonl_line<T: Serialize + ?Sized>(&self, value: &T) -> anyhow::Result<String> {
+    /// returning `(line, matched)` where `matched` is true when `--select` is
+    /// unset or matched at least one field.
+    pub fn jsonl_line<T: Serialize + ?Sized>(&self, value: &T) -> anyhow::Result<(String, bool)> {
         match &self.opts.selection {
-            None => Ok(serde_json::to_string(value)?),
-            Some(selection) => Ok(serde_json::to_string(
-                &select_from(serde_json::to_value(value)?, &selection.paths).0,
-            )?),
+            None => Ok((serde_json::to_string(value)?, true)),
+            Some(selection) => {
+                let (projected, matched) =
+                    select_from(serde_json::to_value(value)?, &selection.paths);
+                Ok((serde_json::to_string(&projected)?, matched))
+            }
         }
     }
 
@@ -222,7 +210,7 @@ impl<'a> Presenter<'a> {
     pub fn render_text(&self, text: &str) -> anyhow::Result<()> {
         let stdout = std::io::stdout();
         let mut writer = BufWriter::new(stdout.lock());
-        writeln!(writer, "{text}")?;
+        writeln!(writer, "{}", text.trim_end_matches('\n'))?;
         writer.flush()?;
         Ok(())
     }
@@ -309,7 +297,10 @@ fn is_empty_object(value: &Value) -> bool {
 /// child property (e.g. `priority.name` when `"priority": null`) should project
 /// `{"priority": null}` instead of failing with `SelectNoMatch`.
 fn is_nullable_object_field(name: &str) -> bool {
-    matches!(name, "priority" | "parent" | "author")
+    matches!(
+        name,
+        "priority" | "parent" | "author" | "current_user" | "snapshot"
+    )
 }
 
 /// Parse `--select` as comma-separated dotted paths. Double quotes preserve
@@ -392,7 +383,7 @@ fn project_one_ctx(value: &Value, path: &[String], in_attributes: bool) -> Optio
         }
         Value::Array(items) => {
             if items.is_empty() {
-                return Some(Value::Array(Vec::new()));
+                return None;
             }
             let mut any_hit = false;
             let projected: Vec<Value> = items
@@ -552,7 +543,6 @@ pub fn untrusted_certificate_tip(error: &str, use_system_certs: bool) -> Option<
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageTotal {
     Live(u64),
-    Cached { count: u64, age: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -590,7 +580,6 @@ fn page_hint(
             let reached = next_skip.unwrap_or(skip + shown);
             format!(" ({reached} of {total} total)")
         }
-        Some(PageTotal::Cached { count, age }) => format!(" (~{count} total, {age})"),
         None => String::new(),
     };
     let how = if let Some(cursor) = next_cursor {
@@ -657,7 +646,6 @@ fn agent_page_footer(
     }
     let of_total = match total {
         Some(PageTotal::Live(total)) => format!(" of {total}"),
-        Some(PageTotal::Cached { count, age }) => format!(" of ~{count} (counted {age})"),
         None => String::new(),
     };
     if let Some(cursor) = next_cursor {
@@ -728,10 +716,6 @@ impl CappedList {
         Self { shown, more }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.shown.is_empty()
-    }
-
     pub fn render(&self, hint: &str) -> String {
         let mut line = self
             .shown
@@ -769,59 +753,92 @@ pub trait Displayable {
     }
 }
 
+/// Strip control characters and collapse tabs/newlines to single spaces for
+/// single-line agent rows and metadata values without truncating.
+pub fn clean_inline(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut pending_space = false;
+    for ch in value.chars() {
+        if matches!(ch, '\t' | '\r' | '\n' | ' ') {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else if ch.is_control() {
+            // Drop NUL, ESC, and other C0/C1 control characters.
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Header of `v3.0` `-o agent` work item list tables (`#17` §4.2).
 pub const AGENT_ITEM_HEADER: &str = "# key\tstage\tstatus\tpriority\tassignee\ttitle";
 
 /// One work item row for `-o agent` tables.
 pub fn agent_item_row(item: &WorkItem) -> String {
-    let priority = item.priority.as_ref().map_or("-", |p| p.name.as_str());
+    let priority = item
+        .priority
+        .as_ref()
+        .map_or_else(|| "-".to_string(), |p| clean_inline(&p.name));
     let assignees = if item.assignees.is_empty() {
         "-".to_string()
     } else {
         item.assignees
             .iter()
-            .map(|a| a.handle.as_str())
+            .map(|a| clean_inline(&a.handle))
             .collect::<Vec<_>>()
             .join(",")
     };
-    let title = item.title.replace(['\t', '\n', '\r'], " ");
     format!(
         "{}\t{}\t{}\t{}\t{}\t{}",
-        item.key,
+        clean_inline(&item.key),
         item.status.stage.as_str(),
-        item.status.name.replace(['\t', '\n', '\r'], " "),
-        priority.replace(['\t', '\n', '\r'], " "),
+        clean_inline(&item.status.name),
+        priority,
         assignees,
-        title
+        clean_inline(&item.title)
     )
 }
 
 /// Compact one-line write acknowledgement for `-o agent` (`#17` §4.2).
 pub fn agent_item_ack(verb: &str, item: &WorkItem) -> String {
     let mut parts = vec![
-        format!("{verb} {}  {}", item.key, item.title),
+        format!(
+            "{verb} {}  {}",
+            clean_inline(&item.key),
+            clean_inline(&item.title)
+        ),
         format!(
             "status: {} [{}]",
-            item.status.name,
+            clean_inline(&item.status.name),
             item.status.stage.as_str()
         ),
     ];
     if let Some(p) = &item.priority {
-        parts.push(format!("priority: {}", p.name));
+        parts.push(format!("priority: {}", clean_inline(&p.name)));
     }
     if let Some(kind) = &item.kind {
-        parts.push(format!("kind: {kind}"));
+        parts.push(format!("kind: {}", clean_inline(kind)));
     }
     if !item.assignees.is_empty() {
-        let handles: Vec<&str> = item.assignees.iter().map(|a| a.handle.as_str()).collect();
+        let handles: Vec<String> = item
+            .assignees
+            .iter()
+            .map(|a| clean_inline(&a.handle))
+            .collect();
         parts.push(format!("assignees: {}", handles.join(", ")));
     }
     if let Some(ms) = &item.milestone {
-        parts.push(format!("milestone: {ms}"));
+        parts.push(format!("milestone: {}", clean_inline(ms)));
     }
     for (k, v) in &item.attributes {
         if let Some(text) = v.display_text() {
-            parts.push(format!("{k}: {text}"));
+            parts.push(format!("{}: {}", clean_inline(k), clean_inline(&text)));
         }
     }
     parts.join(" | ")
@@ -928,28 +945,36 @@ impl Displayable for WorkItem {
     }
 
     fn display_agent(&self) -> String {
-        let mut output = format!("{}  {}", self.key, self.title);
+        let mut output = format!("{}  {}", clean_inline(&self.key), clean_inline(&self.title));
 
         let mut core = vec![format!(
             "status: {} [{}]",
-            self.status.name,
+            clean_inline(&self.status.name),
             self.status.stage.as_str()
         )];
         if let Some(p) = &self.priority {
-            core.push(format!("priority: {} [{}]", p.name, p.level.as_str()));
+            core.push(format!(
+                "priority: {} [{}]",
+                clean_inline(&p.name),
+                p.level.as_str()
+            ));
         }
         if let Some(kind) = &self.kind {
-            core.push(format!("kind: {kind}"));
+            core.push(format!("kind: {}", clean_inline(kind)));
         }
         if !self.assignees.is_empty() {
-            let handles: Vec<&str> = self.assignees.iter().map(|a| a.handle.as_str()).collect();
+            let handles: Vec<String> = self
+                .assignees
+                .iter()
+                .map(|a| clean_inline(&a.handle))
+                .collect();
             core.push(format!("assignees: {}", handles.join(", ")));
         }
         if let Some(ms) = &self.milestone {
-            core.push(format!("milestone: {ms}"));
+            core.push(format!("milestone: {}", clean_inline(ms)));
         }
         if let Some(parent) = &self.parent_key {
-            core.push(format!("parent: {parent}"));
+            core.push(format!("parent: {}", clean_inline(parent)));
         }
         output.push('\n');
         output.push_str(&core.join(" | "));
@@ -957,16 +982,19 @@ impl Displayable for WorkItem {
         let attrs: Vec<String> = self
             .attributes
             .iter()
-            .filter_map(|(k, v)| v.display_text().map(|t| format!("{k}: {t}")))
+            .filter_map(|(k, v)| {
+                v.display_text()
+                    .map(|t| format!("{}: {}", clean_inline(k), clean_inline(&t)))
+            })
             .collect();
         if !attrs.is_empty() {
             output.push('\n');
             output.push_str(&attrs.join(" | "));
         }
 
-        let mut meta = vec![format!("project: {}", self.project.key)];
+        let mut meta = vec![format!("project: {}", clean_inline(&self.project.key))];
         if !self.labels.is_empty() {
-            let names: Vec<&str> = self.labels.iter().map(|l| l.name.as_str()).collect();
+            let names: Vec<String> = self.labels.iter().map(|l| clean_inline(&l.name)).collect();
             meta.push(format!("labels: {}", names.join(", ")));
         }
         meta.push(format!("created: {}", self.created_at.format("%Y-%m-%d")));
@@ -1002,6 +1030,71 @@ impl Displayable for WorkItem {
     }
 }
 
+fn render_work_item_view(view: &crate::app::WorkItemView, agent: bool) -> String {
+    let mut out = if agent {
+        view.item.display_agent()
+    } else {
+        view.item.display()
+    };
+    let clean_if_agent = |s: &str| {
+        if agent {
+            clean_inline(s)
+        } else {
+            s.to_string()
+        }
+    };
+    if let Some(rels) = &view.relations
+        && !rels.is_empty()
+    {
+        out.push_str("\n\nRelations:");
+        for r in rels {
+            let title = r
+                .target_title
+                .as_deref()
+                .map(|t| format!(" - {}", clean_if_agent(t)))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "\n  [{}] {} -> {}{title}",
+                clean_if_agent(&r.id),
+                r.kind,
+                clean_if_agent(&r.target_key)
+            ));
+        }
+    }
+    if let Some(comments) = &view.comments
+        && !comments.items.is_empty()
+    {
+        out.push_str(&format!("\n\nComments ({}):", comments.items.len()));
+        for c in &comments.items {
+            let rendered = if agent {
+                c.display_agent()
+            } else {
+                c.display()
+            };
+            out.push_str(&format!("\n  {rendered}"));
+        }
+    }
+    let label = if agent { "warning" } else { "Warning" };
+    for w in &view.warnings {
+        out.push_str(&format!(
+            "\n{label} ({}): {}",
+            w.include,
+            clean_if_agent(&w.message)
+        ));
+    }
+    out
+}
+
+impl Displayable for crate::app::WorkItemView {
+    fn display(&self) -> String {
+        render_work_item_view(self, false)
+    }
+
+    fn display_agent(&self) -> String {
+        render_work_item_view(self, true)
+    }
+}
+
 impl Displayable for Project {
     fn display(&self) -> String {
         let mut output = format!(
@@ -1018,10 +1111,13 @@ impl Displayable for Project {
 
     fn display_agent(&self) -> String {
         match &self.description {
-            Some(desc) if !desc.trim().is_empty() => {
-                format!("{}  {} | {}", self.key, self.name, clean(desc, 120))
-            }
-            _ => format!("{}  {}", self.key, self.name),
+            Some(desc) if !desc.trim().is_empty() => format!(
+                "{}  {} | {}",
+                clean_inline(&self.key),
+                clean_inline(&self.name),
+                clean(desc, 120)
+            ),
+            _ => format!("{}  {}", clean_inline(&self.key), clean_inline(&self.name)),
         }
     }
 }
@@ -1047,9 +1143,14 @@ impl Displayable for FieldSchemaDef {
             kind.push_str(", required");
         }
         if self.allowed_values.is_empty() {
-            format!("{} ({kind})", self.name)
+            format!("{} ({kind})", clean_inline(&self.name))
         } else {
-            format!("{} ({kind}): {}", self.name, self.allowed_values.join(", "))
+            let vals: Vec<String> = self
+                .allowed_values
+                .iter()
+                .map(|v| clean_inline(v))
+                .collect();
+            format!("{} ({kind}): {}", clean_inline(&self.name), vals.join(", "))
         }
     }
 }
@@ -1063,11 +1164,12 @@ impl Displayable for LabelRef {
     }
 
     fn display_agent(&self) -> String {
+        let name = clean_inline(&self.name);
         match (&self.color, &self.description) {
-            (Some(c), Some(d)) => format!("{} ({c}) - {d}", self.name),
-            (Some(c), None) => format!("{} ({c})", self.name),
-            (None, Some(d)) => format!("{} - {d}", self.name),
-            (None, None) => self.name.clone(),
+            (Some(c), Some(d)) => format!("{name} ({}) - {}", clean_inline(c), clean_inline(d)),
+            (Some(c), None) => format!("{name} ({})", clean_inline(c)),
+            (None, Some(d)) => format!("{name} - {}", clean_inline(d)),
+            (None, None) => name,
         }
     }
 }
@@ -1075,15 +1177,15 @@ impl Displayable for LabelRef {
 const DOC_PREVIEW_CHARS: usize = 200;
 
 fn doc_agent_meta(doc: &Document) -> Vec<String> {
-    let mut meta = vec![format!("project: {}", doc.project.key)];
+    let mut meta = vec![format!("project: {}", clean_inline(&doc.project.key))];
     if let Some(parent) = &doc.parent {
-        meta.push(format!("parent: {}", parent.key));
+        meta.push(format!("parent: {}", clean_inline(&parent.key)));
     }
     if doc.has_children {
         meta.push("has children".to_string());
     }
     if !doc.labels.is_empty() {
-        let names: Vec<&str> = doc.labels.iter().map(|l| l.name.as_str()).collect();
+        let names: Vec<String> = doc.labels.iter().map(|l| clean_inline(&l.name)).collect();
         meta.push(format!("labels: {}", names.join(", ")));
     }
     meta.push(format!("created: {}", doc.created_at.format("%Y-%m-%d")));
@@ -1138,7 +1240,7 @@ impl Displayable for Document {
     }
 
     fn display_agent(&self) -> String {
-        let mut output = format!("{}  {}", self.key, self.title);
+        let mut output = format!("{}  {}", clean_inline(&self.key), clean_inline(&self.title));
         output.push('\n');
         output.push_str(&doc_agent_meta(self).join(" | "));
         if let Some(body) = self.body.as_deref().map(str::trim_end)
@@ -1159,8 +1261,8 @@ impl Displayable for Document {
     fn display_agent_row(&self) -> String {
         format!(
             "{}  {} | {}",
-            self.key,
-            self.title.replace(['\t', '\n', '\r'], " "),
+            clean_inline(&self.key),
+            clean_inline(&self.title),
             doc_agent_meta(self).join(" | ")
         )
     }
@@ -1197,6 +1299,20 @@ impl Displayable for Attachment {
         }
         output
     }
+
+    fn display_agent(&self) -> String {
+        let mut parts = vec![clean_inline(&self.name), format_attachment_size(self.size)];
+        if let Some(mime) = &self.mime_type {
+            parts.push(clean_inline(mime));
+        }
+        if let Some(comment_id) = &self.comment_id {
+            parts.push(format!("comment: {}", clean_inline(comment_id)));
+        }
+        if let Some(url) = &self.url {
+            parts.push(clean_inline(url));
+        }
+        parts.join(" | ")
+    }
 }
 
 impl Displayable for Comment {
@@ -1217,8 +1333,8 @@ impl Displayable for Comment {
         let author = self
             .author
             .as_ref()
-            .map(|a| a.handle.as_str())
-            .unwrap_or("unknown");
+            .map(|a| clean_inline(&a.handle))
+            .unwrap_or_else(|| "unknown".to_string());
         let date = self
             .created_at
             .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
@@ -1246,6 +1362,29 @@ impl Displayable for HistoryEvent {
             to
         )
     }
+
+    fn display_agent(&self) -> String {
+        let author = self
+            .author
+            .as_ref()
+            .map(|a| clean_inline(&a.handle))
+            .unwrap_or_else(|| "unknown".to_string());
+        let date = self.at.format("%Y-%m-%d %H:%M").to_string();
+        let from = self
+            .from
+            .as_deref()
+            .map(clean_inline)
+            .unwrap_or_else(|| "-".to_string());
+        let to = self
+            .to
+            .as_deref()
+            .map(clean_inline)
+            .unwrap_or_else(|| "-".to_string());
+        format!(
+            "[{date}] {author} {}: {from} -> {to}",
+            clean_inline(&self.field)
+        )
+    }
 }
 
 impl Displayable for CustomFieldDefinition {
@@ -1255,6 +1394,15 @@ impl Displayable for CustomFieldDefinition {
             self.name.white().bold(),
             self.field_type.dimmed(),
             self.id.dimmed()
+        )
+    }
+
+    fn display_agent(&self) -> String {
+        format!(
+            "{}  {} | type: {}",
+            clean_inline(&self.id),
+            clean_inline(&self.name),
+            clean_inline(&self.field_type)
         )
     }
 }
@@ -1274,6 +1422,24 @@ impl Displayable for BundleDefinition {
             self.id.dimmed(),
             "Values".dimmed(),
             values_str
+        )
+    }
+
+    fn display_agent(&self) -> String {
+        let values_str = if self.values.is_empty() {
+            "(no values)".to_string()
+        } else {
+            self.values
+                .iter()
+                .map(|v| clean_inline(&v.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "{}  {} [{}] | values: {values_str}",
+            clean_inline(&self.id),
+            clean_inline(&self.name),
+            clean_inline(&self.bundle_type)
         )
     }
 }
@@ -1446,5 +1612,36 @@ mod tests {
             .write_json_value(&mut Vec::new(), &items[0])
             .unwrap_err();
         assert_eq!(crate::errors::code_of(&err), "select_no_match");
+    }
+
+    #[test]
+    fn select_rejects_empty_array_child_path_and_allows_nullable_context_fields() {
+        let doc = serde_json::json!({
+            "labels": [],
+            "current_user": null,
+            "snapshot": null
+        });
+        assert!(!select_from(doc.clone(), &parse_select_paths("labels.name")).1);
+        let (whole_arr, matched) = select_from(doc.clone(), &parse_select_paths("labels"));
+        assert!(matched);
+        assert_eq!(whole_arr, serde_json::json!({"labels": []}));
+
+        let (nulls, matched) = select_from(
+            doc,
+            &parse_select_paths("current_user.handle,snapshot.backend"),
+        );
+        assert!(matched);
+        assert_eq!(
+            nulls,
+            serde_json::json!({"current_user": null, "snapshot": null})
+        );
+    }
+
+    #[test]
+    fn clean_inline_strips_controls_and_collapses_tabs_and_newlines() {
+        assert_eq!(clean_inline("Fix\tlogin\r\nbug\x1b!\0"), "Fix login bug!");
+        assert_eq!(clean_inline("  spaced   out  "), "spaced out");
+        let long = "a".repeat(200);
+        assert_eq!(clean_inline(&long).len(), 200);
     }
 }

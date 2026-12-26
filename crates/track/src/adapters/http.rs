@@ -1,31 +1,27 @@
 //! Synchronous HTTP transport, JSON/status error mapping, multipart uploads,
 //! secret redaction, and pagination helpers shared by all tracker adapters.
 
-use std::collections::HashSet;
 use std::env;
 use std::time::Duration;
 
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use ureq::Agent;
+use ureq::typestate::{WithBody, WithoutBody};
 use ureq::unversioned::multipart::{Form, Part};
+use ureq::{Agent, RequestBuilder};
 
 use crate::domain::doc::AttachmentUploadFile;
 use crate::domain::error::{DomainError, DomainResult};
-use crate::domain::query::Capped;
+pub use crate::domain::query::{
+    DEFAULT_MAX_RESULTS, RawPage, fetch_cursor_pages, fetch_pages_to_end,
+};
 
 /// A response from a tracker API.
 pub type Response = ureq::http::Response<ureq::Body>;
 
 /// Default global HTTP timeout for tracker requests.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Default cap for `--all` fetches when `TRACK_MAX_RESULTS` is unset.
-pub const DEFAULT_MAX_RESULTS: usize = 1000;
-
-/// Maximum pages requested by [`fetch_pages_to_end`] or [`fetch_cursor_pages`]
-/// before aborting a stalled walk.
-const MAX_PAGES: usize = 10_000;
 
 /// Build an HTTP agent with [`crate::adapters::tls::tls_config`], a 30-second
 /// overall timeout, and non-2xx responses returned verbatim so
@@ -44,14 +40,27 @@ pub fn agent_with_timeout(use_system_certs: bool, timeout: Duration) -> Agent {
         .into()
 }
 
-/// Replace occurrences of `secret` with `<redacted>` so errors and logs never
-/// echo credentials or tokens.
-pub fn without_secret(text: &str, secret: &str) -> String {
-    if secret.is_empty() {
-        text.to_string()
-    } else {
-        text.replace(secret, "<redacted>")
+/// Replace raw and URL-encoded occurrences of every non-empty secret in
+/// `secrets` with `<redacted>` so errors and logs never echo credentials.
+pub fn without_secrets(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        if secret.is_empty() {
+            continue;
+        }
+        out = out.replace(secret, "<redacted>");
+        let encoded = urlencoding::encode(secret);
+        if encoded != *secret {
+            out = out.replace(encoded.as_ref(), "<redacted>");
+        }
     }
+    out
+}
+
+/// Replace occurrences of `secret` (raw and URL-encoded) with `<redacted>` so
+/// errors and logs never echo credentials or tokens.
+pub fn without_secret(text: &str, secret: &str) -> String {
+    without_secrets(text, &[secret])
 }
 
 /// Convert a `ureq::Error` into [`DomainError::Http`], keeping `ureq`'s text
@@ -60,21 +69,18 @@ pub fn map_ureq_err(err: ureq::Error) -> DomainError {
     DomainError::Http(err.to_string())
 }
 
-/// Convert a `ureq::Error` into [`DomainError::Http`] with `secret` redacted.
-pub fn map_ureq_err_redacted(err: ureq::Error, secret: &str) -> DomainError {
-    DomainError::Http(without_secret(&err.to_string(), secret))
-}
-
-/// Pass a 2xx response through and turn any other status into a [`DomainError`].
+/// Pass a 2xx response through and turn any other status into a [`DomainError`],
+/// scrubbing `secrets` (raw and URL-encoded) from error messages.
 ///
 /// `401` becomes [`DomainError::Unauthorized`] (dropping the response body).
 /// Any other non-2xx status becomes [`DomainError::Api`] whose message is what
 /// `extract_message` finds in the JSON body (used as-is, even when empty),
 /// else the raw response text, else `HTTP <status>` when the body is empty or
 /// unreadable.
-pub fn check_response(
+pub fn check_response_with_secrets(
     mut response: Response,
     extract_message: fn(&Value) -> Option<String>,
+    secrets: &[&str],
 ) -> DomainResult<Response> {
     let status = response.status().as_u16();
     if (200..300).contains(&status) {
@@ -100,27 +106,165 @@ pub fn check_response(
     if status == 401 {
         Err(DomainError::Unauthorized)
     } else {
-        Err(DomainError::Api { status, message })
+        Err(DomainError::Api {
+            status,
+            message: without_secrets(&message, secrets),
+        })
     }
+}
+
+/// Pass a 2xx response through and turn any other status into a [`DomainError`].
+#[cfg(test)]
+pub fn check_response(
+    response: Response,
+    extract_message: fn(&Value) -> Option<String>,
+) -> DomainResult<Response> {
+    check_response_with_secrets(response, extract_message, &[])
+}
+
+/// Decode a successful response's JSON body, scrubbing `secrets` from errors
+/// and returning a clear [`DomainError::Parse`] error on empty/204 bodies.
+pub fn read_json_with_secrets<T: DeserializeOwned>(
+    mut response: Response,
+    secrets: &[&str],
+) -> DomainResult<T> {
+    let status = response.status().as_u16();
+    let body = response
+        .body_mut()
+        .read_to_vec()
+        .map_err(|err| DomainError::Http(without_secrets(&err.to_string(), secrets)))?;
+    if status == 204 || body.is_empty() {
+        return Err(DomainError::Parse(format!(
+            "expected JSON response body, got empty body (HTTP {status})"
+        )));
+    }
+    serde_json::from_slice(&body)
+        .map_err(|err| DomainError::Parse(without_secrets(&err.to_string(), secrets)))
 }
 
 /// Decode a successful response's JSON body.
-///
-/// Reads the full body into memory first under `ureq`'s 10 MB limit so read
-/// failures become [`DomainError::Http`] and only invalid/unexpected JSON
-/// becomes [`DomainError::Parse`].
-pub fn read_json<T: DeserializeOwned>(mut response: Response) -> DomainResult<T> {
-    let body = response.body_mut().read_to_vec().map_err(map_ureq_err)?;
-    serde_json::from_slice(&body).map_err(|err| DomainError::Parse(err.to_string()))
+#[cfg(test)]
+pub fn read_json<T: DeserializeOwned>(response: Response) -> DomainResult<T> {
+    read_json_with_secrets(response, &[])
 }
 
-/// Multipart part holding `file`, named and typed from its path unless the
-/// upload overrides them.
-pub fn file_part<'a>(file: &AttachmentUploadFile) -> DomainResult<Part<'a>> {
-    let mut part = Part::file(&file.path).map_err(|err| DomainError::Io(err.to_string()))?;
-    if let Some(name) = &file.name {
-        part = part.file_name(name);
+/// Authenticated synchronous HTTP client that attaches an auth header and
+/// scrubs configured secrets (raw and URL-encoded) from every error.
+#[derive(Clone)]
+pub struct AuthedHttp {
+    agent: Agent,
+    auth_header_name: String,
+    auth_header_value: String,
+    secrets: Vec<String>,
+    extract_message: fn(&Value) -> Option<String>,
+}
+
+impl AuthedHttp {
+    pub fn new(
+        agent: Agent,
+        auth_header_name: impl Into<String>,
+        auth_header_value: impl Into<String>,
+        secrets: Vec<String>,
+        extract_message: fn(&Value) -> Option<String>,
+    ) -> Self {
+        Self {
+            agent,
+            auth_header_name: auth_header_name.into(),
+            auth_header_value: auth_header_value.into(),
+            secrets,
+            extract_message,
+        }
     }
+
+    pub fn agent(&self) -> &Agent {
+        &self.agent
+    }
+
+    pub fn secrets(&self) -> &[String] {
+        &self.secrets
+    }
+
+    fn secret_refs(&self) -> Vec<&str> {
+        self.secrets.iter().map(String::as_str).collect()
+    }
+
+    pub fn authorized<B>(&self, request: RequestBuilder<B>) -> RequestBuilder<B> {
+        if self.auth_header_name.is_empty() || self.auth_header_value.is_empty() {
+            request
+        } else {
+            request.header(&self.auth_header_name, &self.auth_header_value)
+        }
+    }
+
+    pub fn redact(&self, text: &str) -> String {
+        let refs = self.secret_refs();
+        without_secrets(text, &refs)
+    }
+
+    pub fn map_err(&self, err: ureq::Error) -> DomainError {
+        DomainError::Http(self.redact(&err.to_string()))
+    }
+
+    pub fn check_response(&self, response: Response) -> DomainResult<Response> {
+        let refs = self.secret_refs();
+        check_response_with_secrets(response, self.extract_message, &refs)
+    }
+
+    pub fn read_json<T: DeserializeOwned>(&self, response: Response) -> DomainResult<T> {
+        let refs = self.secret_refs();
+        read_json_with_secrets(response, &refs)
+    }
+
+    pub fn call(&self, request: RequestBuilder<WithoutBody>) -> DomainResult<Response> {
+        let response = self
+            .authorized(request)
+            .call()
+            .map_err(|err| self.map_err(err))?;
+        self.check_response(response)
+    }
+
+    pub fn send_json(
+        &self,
+        request: RequestBuilder<WithBody>,
+        body: &impl Serialize,
+    ) -> DomainResult<Response> {
+        let response = self
+            .authorized(request)
+            .header("Content-Type", "application/json")
+            .send_json(body)
+            .map_err(|err| self.map_err(err))?;
+        self.check_response(response)
+    }
+
+    pub fn delete(&self, url: &str) -> DomainResult<()> {
+        let _ = self.call(self.agent.delete(url))?;
+        Ok(())
+    }
+}
+
+/// Multipart part holding `file`, always passing a sanitized filename
+/// (rejecting NUL/CR/LF and percent-encoding `"` and `\`).
+pub fn file_part<'a>(file: &AttachmentUploadFile) -> DomainResult<Part<'a>> {
+    let effective_name = file
+        .name
+        .as_deref()
+        .or_else(|| file.path.file_name().and_then(|n| n.to_str()))
+        .ok_or_else(|| {
+            DomainError::InvalidInput(format!(
+                "Attachment '{}' has no valid UTF-8 filename",
+                file.path.display()
+            ))
+        })?;
+    if effective_name.contains(['\0', '\r', '\n']) {
+        return Err(DomainError::InvalidInput(format!(
+            "Attachment filename for '{}' cannot contain NUL or newline characters",
+            file.path.display()
+        )));
+    }
+    let sanitized = effective_name.replace('"', "%22").replace('\\', "%5C");
+
+    let mut part = Part::file(&file.path).map_err(|err| DomainError::Io(err.to_string()))?;
+    part = part.file_name(&sanitized);
     if let Some(mime_type) = &file.mime_type {
         part = part.mime_str(mime_type).map_err(map_ureq_err)?;
     }
@@ -135,197 +279,13 @@ pub fn file_form<'a>(field: &'a str, files: &[AttachmentUploadFile]) -> DomainRe
 }
 
 /// Return the maximum results limit from `TRACK_MAX_RESULTS` or
-/// [`DEFAULT_MAX_RESULTS`].
+/// [`DEFAULT_MAX_RESULTS`]. Trims whitespace and ignores non-positive values.
 pub fn get_max_results() -> usize {
     env::var("TRACK_MAX_RESULTS")
         .ok()
-        .and_then(|v| v.parse().ok())
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|&n| n > 0)
         .unwrap_or(DEFAULT_MAX_RESULTS)
-}
-
-/// Fetch up to `max_results` items via `fetch_all` and report whether more
-/// items exist beyond the cap.
-///
-/// Requests `max_results.saturating_add(1)` items so an exact-cap result is
-/// still distinguished from a truncated one.
-pub fn fetch_capped<T, F>(max_results: usize, fetch_all: F) -> DomainResult<Capped<T>>
-where
-    F: FnOnce(usize) -> DomainResult<Vec<T>>,
-{
-    let mut items = fetch_all(max_results.saturating_add(1))?;
-    let capped = items.len() > max_results;
-    items.truncate(max_results);
-    Ok(Capped { items, capped })
-}
-
-/// Fetch all pages of an offset-paged resource, deduplicating by `key` and
-/// failing with [`DomainError::PaginationStalled`] when a full page adds no
-/// new keys.
-pub fn fetch_all_pages_keyed<T, F, K>(
-    mut fetch_page: F,
-    page_size: usize,
-    max_results: usize,
-    mut key: K,
-) -> DomainResult<Vec<T>>
-where
-    F: FnMut(usize, usize) -> DomainResult<Vec<T>>,
-    K: FnMut(&T) -> String,
-{
-    let mut seen = HashSet::new();
-    let mut all_results: Vec<T> = Vec::new();
-    let mut current_offset = 0;
-
-    loop {
-        let remaining = max_results.saturating_sub(all_results.len());
-        if remaining == 0 {
-            break;
-        }
-
-        let limit = std::cmp::min(page_size, remaining);
-        let page_results = fetch_page(current_offset, limit)?;
-        let page_len = page_results.len();
-
-        if page_len == 0 {
-            break;
-        }
-
-        let before = all_results.len();
-        for item in page_results {
-            if seen.insert(key(&item)) {
-                all_results.push(item);
-            }
-        }
-
-        if page_len < limit {
-            break;
-        }
-        if all_results.len() == before {
-            return Err(DomainError::PaginationStalled(
-                "page returned no new results; backend pagination may be broken".to_string(),
-            ));
-        }
-
-        current_offset += page_len;
-    }
-
-    Ok(all_results)
-}
-
-/// One page of a backend's native paging for [`fetch_pages_to_end`] and
-/// [`fetch_window`].
-pub struct RawPage<T> {
-    pub items: Vec<T>,
-    /// True when no further page follows this one.
-    pub last: bool,
-}
-
-/// Fetch pages until one is marked [`RawPage::last`] and return all items in
-/// order. Fails with [`DomainError::PaginationStalled`] after `MAX_PAGES`
-/// requests.
-pub fn fetch_pages_to_end<T, F>(what: &str, mut fetch_page: F) -> DomainResult<Vec<T>>
-where
-    F: FnMut() -> DomainResult<RawPage<T>>,
-{
-    let mut items = Vec::new();
-    for _ in 0..MAX_PAGES {
-        let page = fetch_page()?;
-        items.extend(page.items);
-        if page.last {
-            return Ok(items);
-        }
-    }
-    Err(DomainError::PaginationStalled(format!(
-        "{what} did not terminate after {MAX_PAGES} pages"
-    )))
-}
-
-/// Fetch cursor-paged items up to `max_results`, reporting whether a further
-/// page existed. Detects repeated cursors and caps iterations at `MAX_PAGES`.
-pub fn fetch_cursor_pages<T, F>(max_results: usize, mut fetch_page: F) -> DomainResult<Capped<T>>
-where
-    F: FnMut(Option<&str>, usize) -> DomainResult<(Vec<T>, Option<String>)>,
-{
-    let mut items = Vec::new();
-    let mut cursor: Option<String> = None;
-    let mut seen_cursors: HashSet<String> = HashSet::new();
-
-    for _ in 0..MAX_PAGES {
-        let need = max_results.saturating_add(1).saturating_sub(items.len());
-        if need == 0 {
-            items.truncate(max_results);
-            return Ok(Capped {
-                items,
-                capped: true,
-            });
-        }
-
-        let (page_items, next_cursor) = fetch_page(cursor.as_deref(), need)?;
-        items.extend(page_items);
-
-        if items.len() > max_results {
-            items.truncate(max_results);
-            return Ok(Capped {
-                items,
-                capped: true,
-            });
-        }
-
-        match next_cursor {
-            None => {
-                return Ok(Capped {
-                    items,
-                    capped: false,
-                });
-            }
-            Some(next) => {
-                if !seen_cursors.insert(next.clone()) {
-                    return Err(DomainError::PaginationStalled(format!(
-                        "cursor '{next}' repeated; backend pagination may be broken"
-                    )));
-                }
-                cursor = Some(next);
-            }
-        }
-    }
-
-    Err(DomainError::PaginationStalled(format!(
-        "cursor walk did not terminate after {MAX_PAGES} pages"
-    )))
-}
-
-/// Collect `limit` items starting `skip` items in, by walking native pages in
-/// order. `fetch_page` receives how many items are still wanted (remaining
-/// skip + remaining limit).
-pub fn fetch_window<T, F>(limit: usize, skip: usize, mut fetch_page: F) -> DomainResult<Vec<T>>
-where
-    F: FnMut(usize) -> DomainResult<RawPage<T>>,
-{
-    let mut items = Vec::new();
-    let mut remaining_skip = skip;
-
-    if limit == 0 {
-        return Ok(items);
-    }
-
-    for _ in 0..MAX_PAGES {
-        let need = limit - items.len();
-        let page = fetch_page(remaining_skip.saturating_add(need))?;
-
-        if remaining_skip >= page.items.len() {
-            remaining_skip -= page.items.len();
-        } else {
-            items.extend(page.items.into_iter().skip(remaining_skip).take(need));
-            remaining_skip = 0;
-        }
-
-        if items.len() >= limit || page.last {
-            return Ok(items);
-        }
-    }
-
-    Err(DomainError::PaginationStalled(format!(
-        "window walk did not terminate after {MAX_PAGES} pages"
-    )))
 }
 
 #[cfg(test)]
@@ -378,16 +338,22 @@ mod tests {
     }
 
     #[test]
-    fn without_secret_redacts_non_empty_secret() {
+    fn without_secrets_redacts_raw_and_url_encoded() {
         assert_eq!(
             without_secret("auth failed for tok_12345 (tok_12345)", "tok_12345"),
             "auth failed for <redacted> (<redacted>)"
         );
         assert_eq!(without_secret("plain error", ""), "plain error");
+        let secret = "a+b/c=d";
+        let encoded = urlencoding::encode(secret);
+        assert_eq!(
+            without_secrets(&format!("raw={secret} enc={encoded}"), &[secret, ""]),
+            "raw=<redacted> enc=<redacted>"
+        );
     }
 
     #[test]
-    fn check_response_maps_statuses_correctly() {
+    fn check_response_maps_statuses_and_redacts_secrets() {
         let mut ok = check_response(response(204, "x"), message).unwrap();
         assert_eq!(ok.status().as_u16(), 204);
         assert_eq!(ok.body_mut().read_to_string().unwrap(), "x");
@@ -395,12 +361,16 @@ mod tests {
         let unauth = check_response(response(401, r#"{"message":"Bad credentials"}"#), message);
         assert!(matches!(unauth, Err(DomainError::Unauthorized)));
 
-        match check_response(response(400, r#"{"message":"boom"}"#), message) {
+        match check_response_with_secrets(
+            response(400, r#"{"message":"bad tok+1"}"#),
+            message,
+            &["tok+1"],
+        ) {
             Err(DomainError::Api {
                 status: 400,
                 message,
-            }) => assert_eq!(message, "boom"),
-            other => panic!("expected Api(400, boom), got {other:?}"),
+            }) => assert_eq!(message, "bad <redacted>"),
+            other => panic!("expected Api(400, redacted), got {other:?}"),
         }
 
         match check_response(response(400, ""), message) {
@@ -429,10 +399,18 @@ mod tests {
     }
 
     #[test]
-    fn read_json_distinguishes_parse_and_http_errors() {
+    fn read_json_distinguishes_empty_parse_and_http_errors() {
         let val: Value = read_json(response(200, r#"{"a":1}"#)).unwrap();
         assert_eq!(val["a"], 1);
 
+        assert!(matches!(
+            read_json::<Value>(response(204, "")),
+            Err(DomainError::Parse(ref msg)) if msg.contains("empty body") && msg.contains("204")
+        ));
+        assert!(matches!(
+            read_json::<Value>(response(200, "")),
+            Err(DomainError::Parse(ref msg)) if msg.contains("empty body") && msg.contains("200")
+        ));
         assert!(matches!(
             read_json::<Value>(response(200, "not-json")),
             Err(DomainError::Parse(_))
@@ -444,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn file_part_and_form_handle_errors() {
+    fn file_part_and_form_handle_errors_and_sanitize_filename() {
         assert!(matches!(
             file_part(&missing_file()),
             Err(DomainError::Io(_))
@@ -457,6 +435,35 @@ mod tests {
             file_part(&bad_mime),
             Err(DomainError::Http(ref msg)) if msg.starts_with("invalid MIME type")
         ));
+        for bad_name in ["a\rb.txt", "a\nb.txt", "a\0b.txt"] {
+            let file = AttachmentUploadFile {
+                name: Some(bad_name.to_string()),
+                ..existing_file()
+            };
+            assert!(matches!(
+                file_part(&file),
+                Err(DomainError::InvalidInput(_))
+            ));
+        }
+
+        let quoted = AttachmentUploadFile {
+            name: Some(r#"a"b\c.txt"#.to_string()),
+            ..existing_file()
+        };
+        let server = MockHttp::once(MockResponse::ok("{}"));
+        let client = agent(false);
+        let form = file_form("file", &[quoted]).unwrap();
+        let _ = client
+            .post(format!("{}/upload", server.url()))
+            .send(form)
+            .unwrap();
+        let reqs = server.join();
+        let body = reqs[0].body_text();
+        assert!(
+            body.contains(r#"filename="a%22b%5Cc.txt""#),
+            "expected escaped filename in multipart body, got: {body}"
+        );
+
         assert!(matches!(
             file_form("file", &[existing_file(), missing_file()]),
             Err(DomainError::Io(_))
@@ -470,138 +477,42 @@ mod tests {
     }
 
     #[test]
-    fn fetch_capped_distinguishes_exact_and_overflow() {
-        let data: Vec<i32> = (1..=20).collect();
-        let exact = fetch_capped(20, |max| Ok(data.iter().copied().take(max).collect())).unwrap();
-        assert_eq!(exact.items.len(), 20);
-        assert!(!exact.capped);
-
-        let more: Vec<i32> = (1..=21).collect();
-        let over = fetch_capped(20, |max| Ok(more.iter().copied().take(max).collect())).unwrap();
-        assert_eq!(over.items.len(), 20);
-        assert!(over.capped);
-    }
-
-    #[test]
-    fn fetch_all_pages_keyed_dedups_and_detects_stall() {
-        let data: Vec<i32> = (1..=20).collect();
-        let deduped = fetch_all_pages_keyed(
-            |offset, limit| {
-                let start = offset.saturating_sub(2);
-                Ok(data[start..].iter().copied().take(limit).collect())
-            },
-            10,
-            100,
-            |i| i.to_string(),
-        )
-        .unwrap();
-        assert_eq!(deduped, data);
-
-        let stalled = fetch_all_pages_keyed(
-            |_, limit| Ok((1..=limit as i32).collect()),
-            10,
-            100,
-            |i| i.to_string(),
+    fn authed_http_round_trips_and_redacts() {
+        let server = MockHttp::responses([
+            MockResponse::ok(r#"{"hello":"world"}"#),
+            MockResponse::status(500, r#"{"message":"leaked secret+tok"}"#),
+        ]);
+        let client = AuthedHttp::new(
+            agent(false),
+            "Authorization",
+            "Bearer secret+tok",
+            vec!["secret+tok".into()],
+            message,
         );
-        assert!(matches!(stalled, Err(DomainError::PaginationStalled(_))));
-    }
-
-    #[test]
-    fn fetch_cursor_pages_handles_complete_capped_and_repeat() {
-        let mut calls = 0;
-        let complete = fetch_cursor_pages(10, |cursor, _| {
-            calls += 1;
-            match cursor {
-                None => Ok((vec![1, 2], Some("c1".into()))),
-                Some("c1") => Ok((vec![3, 4], None)),
-                _ => panic!("unexpected cursor"),
-            }
-        })
-        .unwrap();
-        assert_eq!(complete.items, vec![1, 2, 3, 4]);
-        assert!(!complete.capped);
-        assert_eq!(calls, 2);
-
-        let capped = fetch_cursor_pages(3, |cursor, _| match cursor {
-            None => Ok((vec![1, 2], Some("c1".into()))),
-            Some("c1") => Ok((vec![3, 4], Some("c2".into()))),
-            _ => panic!("should stop once capped"),
-        })
-        .unwrap();
-        assert_eq!(capped.items, vec![1, 2, 3]);
-        assert!(capped.capped);
-
-        let stalled = fetch_cursor_pages::<i32, _>(10, |_, _| Ok((vec![1], Some("same".into()))));
-        assert!(matches!(stalled, Err(DomainError::PaginationStalled(_))));
-    }
-
-    #[test]
-    fn fetch_pages_to_end_and_window() {
-        let mut calls = 0;
-        let err = fetch_pages_to_end("'/labels'", || {
-            calls += 1;
-            Ok(RawPage {
-                items: vec![calls],
-                last: false,
-            })
-        })
-        .unwrap_err();
-        assert_eq!(calls, MAX_PAGES);
-        assert!(matches!(err, DomainError::PaginationStalled(_)));
-
-        let mut pages = vec![
-            RawPage {
-                items: vec![1, 2, 3],
-                last: false,
-            },
-            RawPage {
-                items: vec![4, 5, 6],
-                last: false,
-            },
-            RawPage {
-                items: vec![7, 8, 9],
-                last: false,
-            },
-        ]
-        .into_iter();
-        let windowed = fetch_window(3, 4, |_| Ok(pages.next().unwrap())).unwrap();
-        assert_eq!(windowed, vec![5, 6, 7]);
-
-        let mut zero_calls = 0;
-        let empty = fetch_window::<i32, _>(0, 5, |_| {
-            zero_calls += 1;
-            Ok(RawPage {
-                items: vec![1],
-                last: false,
-            })
-        })
-        .unwrap();
-        assert!(empty.is_empty());
-        assert_eq!(zero_calls, 0);
-
-        let mut stalled_calls = 0;
-        let stalled_err = fetch_window::<i32, _>(5, 0, |_| {
-            stalled_calls += 1;
-            Ok(RawPage {
-                items: Vec::new(),
-                last: false,
-            })
-        })
-        .unwrap_err();
-        assert_eq!(stalled_calls, MAX_PAGES);
-        assert!(matches!(stalled_err, DomainError::PaginationStalled(_)));
-    }
-
-    #[test]
-    fn agent_round_trips_against_mock_http() {
-        let server = MockHttp::once(MockResponse::ok(r#"{"hello":"world"}"#));
-        let client = agent(false);
-        let resp = client.get(format!("{}/ping", server.url())).call().unwrap();
-        let resp = check_response(resp, message).unwrap();
-        let body: Value = read_json(resp).unwrap();
+        let resp = client
+            .call(client.agent().get(format!("{}/ping", server.url())))
+            .unwrap();
+        let body: Value = client.read_json(resp).unwrap();
         assert_eq!(body["hello"], "world");
+
+        let err = client
+            .send_json(
+                client.agent().post(format!("{}/fail", server.url())),
+                &serde_json::json!({}),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::Api {
+                status: 500,
+                ref message
+            } if message == "leaked <redacted>"
+        ));
+
         let reqs = server.join();
-        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].header("authorization"), Some("Bearer secret+tok"));
         assert_eq!(reqs[0].path(), "/ping");
+        assert_eq!(reqs[1].path(), "/fail");
     }
 }

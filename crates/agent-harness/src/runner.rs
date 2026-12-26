@@ -48,6 +48,15 @@ pub enum ContextMode {
     None,
 }
 
+/// Shared runner configuration across all agent providers.
+pub struct RunnerConfig {
+    pub scenario_path: PathBuf,
+    pub scenario: Scenario,
+    pub run: RunSetup,
+    pub max_turns: usize,
+    pub verbose: bool,
+}
+
 /// What one scenario run gives every provider, prepared once before the agent
 /// starts.
 #[derive(Clone, Debug, Default)]
@@ -59,38 +68,50 @@ pub struct RunSetup {
 }
 
 impl RunSetup {
-    /// Prepare a run of `scenario` with `cache_dir` as its private cache.
+    /// Prepare a run of `scenario` with `cache_dir` as its private cache and
+    /// isolated empty config file.
     ///
-    /// In [`ContextMode::Prime`] this runs `track cache refresh` and
-    /// `track prime` against the mock, as a project's session hook would have.
-    /// Those calls land in the call log, so clear it afterwards: they are not
-    /// part of the run being scored.
+    /// When `scenario.setup.cache_available` is true or in
+    /// [`ContextMode::Prime`], this pre-warms `track cache refresh` (and runs
+    /// `track prime` in `Prime` mode) against the mock. Those calls land in the
+    /// call log, so clear it afterwards: they are not part of the scored run.
     pub fn prepare(
         scenario_path: &Path,
         scenario: &Scenario,
         context: ContextMode,
         cache_dir: &Path,
     ) -> Self {
+        let config_path = cache_dir.join("track.toml");
+        if !config_path.exists() {
+            let _ = std::fs::write(&config_path, "");
+        }
         let track_env = track_env(
             context,
             cache_dir,
+            Some(&config_path),
+            &scenario.scenario.backend,
             scenario.setup.default_project.as_deref(),
         );
+        let prewarm = scenario.setup.cache_available || context == ContextMode::Prime;
+        if prewarm {
+            let _ = tools::execute_track(
+                &["cache".into(), "refresh".into()],
+                scenario_path,
+                &track_env,
+            );
+        }
         let reference = match context {
             ContextMode::None => String::new(),
             ContextMode::Skill => skill_reference(&scenario.scenario.backend),
             ContextMode::Prime => {
-                // A project that uses the hook has a cache, so build one first.
-                let _ = tools::execute_track(
-                    &["cache".into(), "refresh".into()],
-                    scenario_path,
-                    &track_env,
-                );
                 let (output, is_error) =
                     tools::execute_track(&["prime".into()], scenario_path, &track_env);
                 prime_reference(&output, is_error)
             }
         };
+        if prewarm {
+            let _ = track::mock::clear_call_log(scenario_path);
+        }
         Self {
             reference,
             track_env,
@@ -99,22 +120,68 @@ impl RunSetup {
 }
 
 /// Environment a `track` command of a run gets beyond the mock directory:
-/// the run's private cache, so the agent's own cache or an earlier run cannot
-/// change how many backend calls this one makes, and, when the session hook
-/// is being simulated, the project default and output mode the hook sets.
+/// the run's private cache and empty config file so host state cannot leak in,
+/// `TRACKER_BACKEND` when the scenario targets a specific backend,
+/// `TRACKER_DEFAULT_PROJECT` whenever the scenario sets one, and
+/// `TRACK_OUTPUT=agent` when simulating the session hook.
 fn track_env(
     context: ContextMode,
     cache_dir: &Path,
+    config_path: Option<&Path>,
+    backend: &str,
     default_project: Option<&str>,
 ) -> Vec<(&'static str, String)> {
     let mut env = vec![("TRACK_CACHE_DIR", cache_dir.display().to_string())];
+    if let Some(config) = config_path {
+        env.push(("TRACKER_CONFIG", config.display().to_string()));
+    }
+    if !backend.is_empty() && !backend.eq_ignore_ascii_case("any") {
+        env.push(("TRACKER_BACKEND", backend.to_string()));
+    }
+    if let Some(project) = default_project {
+        env.push(("TRACKER_DEFAULT_PROJECT", project.to_string()));
+    }
     if context == ContextMode::Prime {
-        if let Some(project) = default_project {
-            env.push(("TRACKER_DEFAULT_PROJECT", project.to_string()));
-        }
         env.push(("TRACK_OUTPUT", "agent".to_string()));
     }
     env
+}
+
+/// Build the shared evaluation system prompt for any runner, embedding `reference`.
+pub(crate) fn build_system_prompt(scenario: &Scenario, reference: &str) -> String {
+    let mut prompt = String::new();
+
+    prompt.push_str("# Evaluation Mode\n\n");
+    prompt.push_str(
+        "You are being evaluated on your ability to use the `track` CLI efficiently and correctly.\n\n",
+    );
+
+    prompt.push_str("## Constraints\n\n");
+    prompt.push_str("- You can ONLY use the `track` CLI\n");
+    prompt.push_str("- Do NOT use any other tools, commands, or file operations\n");
+    prompt.push_str("- Minimize the number of commands you execute\n\n");
+
+    prompt.push_str(reference);
+
+    if let Some(context) = &scenario.setup.context {
+        prompt.push_str("## Scenario Context\n\n");
+        prompt.push_str(context);
+        prompt.push_str("\n\n");
+    }
+
+    prompt.push_str(
+        "When you have completed all tasks, respond with a brief summary of what you did.\n",
+    );
+
+    prompt
+}
+
+/// Build the shared initial task prompt from `scenario`.
+pub(crate) fn build_task_prompt(scenario: &Scenario) -> String {
+    format!(
+        "## Your Task\n\n{}\n\nPlease complete this task using the track CLI.",
+        scenario.setup.prompt
+    )
 }
 
 /// The reference section for [`ContextMode::Prime`]: what the session hook
@@ -225,11 +292,9 @@ impl SessionRunner {
         let mut commands_executed = Vec::new();
         let mut turns = 0;
 
-        // Build system prompt
-        let system = self.build_system_prompt();
+        let system = build_system_prompt(&self.scenario, &self.run.reference);
 
-        // Initial user message with the task
-        let task_message = self.build_task_message();
+        let task_message = build_task_prompt(&self.scenario);
         let prompt_bytes = system.len() + task_message.len();
         self.messages.push(Message {
             role: Role::User,
@@ -401,41 +466,6 @@ impl SessionRunner {
             prompt_bytes,
         })
     }
-
-    /// Build the system prompt using the track skill file
-    fn build_system_prompt(&self) -> String {
-        let mut prompt = String::new();
-
-        prompt.push_str("# Evaluation Mode\n\n");
-        prompt.push_str("You are an AI agent being evaluated on your ability to use the `track` CLI tool efficiently and correctly.\n\n");
-
-        prompt.push_str("## Guidelines\n\n");
-        prompt.push_str("1. Use the `track` tool to execute CLI commands\n");
-        prompt.push_str("2. Be efficient - minimize the number of commands you use\n");
-        prompt.push_str("3. Parse command output to inform your next actions\n");
-        prompt.push_str("4. When you've completed the task, simply respond with a summary (no more tool calls)\n");
-        prompt.push_str("5. Use -o json for output you need to parse programmatically\n\n");
-
-        prompt.push_str(&self.run.reference);
-
-        if let Some(context) = &self.scenario.setup.context {
-            prompt.push_str("## Context\n\n");
-            prompt.push_str(context);
-            prompt.push_str("\n\n");
-        }
-
-        prompt.push_str("Remember: You are being evaluated on both correctness AND efficiency. Complete the task with as few commands as possible while ensuring all requirements are met.");
-
-        prompt
-    }
-
-    /// Build the initial task message
-    fn build_task_message(&self) -> String {
-        format!(
-            "## Your Task\n\n{}\n\nPlease complete this task using the track CLI tool.",
-            self.scenario.setup.prompt
-        )
-    }
 }
 
 #[cfg(test)]
@@ -465,24 +495,38 @@ default_project = "{default_project}"
     }
 
     #[test]
-    fn track_env_isolates_the_cache_and_simulates_the_hook_only_in_prime_mode() {
+    fn track_env_isolates_cache_config_backend_and_default_project() {
         let cache = Path::new("/tmp/run-cache");
+        let cfg = Path::new("/tmp/run-cache/track.toml");
         assert_eq!(
-            track_env(ContextMode::Skill, cache, Some("DEMO")),
-            vec![("TRACK_CACHE_DIR", "/tmp/run-cache".to_string())]
-        );
-        assert_eq!(
-            track_env(ContextMode::Prime, cache, Some("DEMO")),
+            track_env(
+                ContextMode::Skill,
+                cache,
+                Some(cfg),
+                "youtrack",
+                Some("DEMO")
+            ),
             vec![
                 ("TRACK_CACHE_DIR", "/tmp/run-cache".to_string()),
+                ("TRACKER_CONFIG", "/tmp/run-cache/track.toml".to_string()),
+                ("TRACKER_BACKEND", "youtrack".to_string()),
+                ("TRACKER_DEFAULT_PROJECT", "DEMO".to_string()),
+            ]
+        );
+        assert_eq!(
+            track_env(ContextMode::Prime, cache, Some(cfg), "any", Some("DEMO")),
+            vec![
+                ("TRACK_CACHE_DIR", "/tmp/run-cache".to_string()),
+                ("TRACKER_CONFIG", "/tmp/run-cache/track.toml".to_string()),
                 ("TRACKER_DEFAULT_PROJECT", "DEMO".to_string()),
                 ("TRACK_OUTPUT", "agent".to_string()),
             ]
         );
         assert_eq!(
-            track_env(ContextMode::Prime, cache, None),
+            track_env(ContextMode::Prime, cache, Some(cfg), "any", None),
             vec![
                 ("TRACK_CACHE_DIR", "/tmp/run-cache".to_string()),
+                ("TRACKER_CONFIG", "/tmp/run-cache/track.toml".to_string()),
                 ("TRACK_OUTPUT", "agent".to_string()),
             ]
         );
@@ -554,11 +598,25 @@ default_project = "{default_project}"
         assert_eq!(skill.reference, skill_reference("youtrack"));
         assert_eq!(
             skill.track_env,
-            track_env(ContextMode::Skill, dir.path(), Some("DEMO"))
+            track_env(
+                ContextMode::Skill,
+                dir.path(),
+                Some(&dir.path().join("track.toml")),
+                "youtrack",
+                Some("DEMO"),
+            )
         );
+        assert!(dir.path().join("track.toml").is_file());
 
         // Nothing ran against the mock, so there is no call log to clear.
         assert!(!track::mock::call_log_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn system_prompt_omits_json_nudge() {
+        let scenario = scenario("youtrack", "DEMO");
+        let prompt = build_system_prompt(&scenario, "");
+        assert!(!prompt.contains("-o json"));
     }
 
     #[test]

@@ -59,7 +59,7 @@ pub fn nearest<'a>(wanted: &str, candidates: &'a [String]) -> Option<&'a str> {
     }
     if let Some(prefix_match) = candidates.iter().find(|candidate| {
         let key = candidate.to_lowercase();
-        key.starts_with(&wanted_key) || wanted_key.starts_with(&key)
+        key.chars().count() >= 3 && (key.starts_with(&wanted_key) || wanted_key.starts_with(&key))
     }) {
         return Some(prefix_match);
     }
@@ -137,5 +137,6 @@ mod tests {
         assert_eq!(nearest("asignee", &names), Some("Assignee"));
         assert_eq!(nearest("Sprint", &names), None);
         assert_eq!(nearest("", &names), None);
+        assert_eq!(nearest("Identifier", &["ID".to_string()]), None);
     }
 }

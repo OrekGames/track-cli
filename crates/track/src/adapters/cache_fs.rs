@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::RwLock;
 
 use chrono::Utc;
@@ -27,11 +28,30 @@ const LEGACY_ENTRIES: [&str; 5] = ["index.json", "projects", "backend", "kb", "r
 
 /// Resolve the base cache root directory:
 /// 1. `$TRACK_CACHE_DIR` if set and non-empty
-/// 2. `./.tracker-cache` if `.track.toml` exists in the current directory
-/// 3. `~/.tracker-cli/cache`
-pub fn resolve_cache_root() -> Option<PathBuf> {
+/// 2. If `explicit_config` is supplied: global cache dir if it points at the
+///    global config, else `<config_parent>/.tracker-cache`
+/// 3. `./.tracker-cache` if `.track.toml` exists in the current directory
+/// 4. `~/.tracker-cli/cache`
+pub fn resolve_cache_root(explicit_config: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os(CACHE_DIR_ENV).filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir));
+    }
+    if let Some(cfg) = explicit_config {
+        let is_global = crate::config::global_config_path().is_some_and(|global| {
+            cfg == global
+                || match (fs::canonicalize(cfg), fs::canonicalize(&global)) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => false,
+                }
+        });
+        if is_global {
+            return crate::config::global_cache_dir();
+        }
+        return Some(
+            cfg.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(|| PathBuf::from(CACHE_DIR_NAME), |p| p.join(CACHE_DIR_NAME)),
+        );
     }
     if Path::new(".track.toml").exists() {
         return Some(PathBuf::from(CACHE_DIR_NAME));
@@ -64,6 +84,7 @@ impl FsMetadataCache {
     }
 
     /// Create a cache directly at `dir` (already including the backend subdir).
+    #[cfg(test)]
     pub fn from_dir(
         dir: impl Into<PathBuf>,
         backend: impl Into<String>,
@@ -87,10 +108,14 @@ impl FsMetadataCache {
     fn cleanup_legacy_entries(&self) {
         for entry in LEGACY_ENTRIES {
             let path = self.dir.join(entry);
-            if path.is_dir() {
-                let _ = fs::remove_dir_all(&path);
-            } else if path.exists() {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() || ft.is_file() {
                 let _ = fs::remove_file(&path);
+            } else if ft.is_dir() {
+                let _ = fs::remove_dir_all(&path);
             }
         }
     }
@@ -142,12 +167,8 @@ impl MetadataCachePort for FsMetadataCache {
     fn save_snapshot(&self, snapshot: &CacheSnapshot, sync_fs: bool) -> DomainResult<()> {
         let mut to_write = snapshot.clone();
         to_write.version = CACHE_VERSION;
-        if to_write.backend.is_empty() {
-            to_write.backend = self.backend.clone();
-        }
-        if to_write.scope.is_empty() {
-            to_write.scope = self.scope.clone();
-        }
+        to_write.backend = self.backend.clone();
+        to_write.scope = self.scope.clone();
         let json = serde_json::to_vec_pretty(&to_write)
             .map_err(|err| DomainError::Parse(err.to_string()))?;
         atomic_write(&self.snapshot_path(), &json, sync_fs)?;
@@ -158,7 +179,13 @@ impl MetadataCachePort for FsMetadataCache {
     fn load_runtime(&self) -> DomainResult<Option<CacheRuntime>> {
         let bytes = match fs::read(self.runtime_path()) {
             Ok(bytes) => bytes,
-            Err(_) => return Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(DomainError::Io(format!(
+                    "read cache runtime {}: {err}",
+                    self.runtime_path().display()
+                )));
+            }
         };
         let Ok(runtime) = serde_json::from_slice::<CacheRuntime>(&bytes) else {
             return Ok(None);
@@ -186,6 +213,7 @@ impl MetadataCachePort for FsMetadataCache {
 }
 
 /// In-memory [`MetadataCachePort`] for fast unit tests.
+#[cfg(test)]
 #[derive(Debug)]
 pub struct InMemoryMetadataCache {
     dir: PathBuf,
@@ -195,6 +223,7 @@ pub struct InMemoryMetadataCache {
     runtime: RwLock<Option<CacheRuntime>>,
 }
 
+#[cfg(test)]
 impl InMemoryMetadataCache {
     pub fn new(backend: impl Into<String>, scope: impl Into<String>) -> Self {
         let backend = backend.into();
@@ -208,6 +237,7 @@ impl InMemoryMetadataCache {
     }
 }
 
+#[cfg(test)]
 impl MetadataCachePort for InMemoryMetadataCache {
     fn cache_dir(&self) -> &Path {
         &self.dir
@@ -232,12 +262,8 @@ impl MetadataCachePort for InMemoryMetadataCache {
     fn save_snapshot(&self, snapshot: &CacheSnapshot, _sync_fs: bool) -> DomainResult<()> {
         let mut to_store = snapshot.clone();
         to_store.version = CACHE_VERSION;
-        if to_store.backend.is_empty() {
-            to_store.backend = self.backend.clone();
-        }
-        if to_store.scope.is_empty() {
-            to_store.scope = self.scope.clone();
-        }
+        to_store.backend = self.backend.clone();
+        to_store.scope = self.scope.clone();
         *self.snapshot.write().unwrap() = Some(to_store);
         Ok(())
     }
@@ -385,7 +411,24 @@ mod tests {
     fn detects_scope_mismatch_and_incompatible_version() {
         let dir = tempfile::tempdir().unwrap();
         let writer = FsMetadataCache::new(dir.path(), "jira", "https://a.example.com|");
+        // Unconditional stamping overwrites mismatched backend/scope in the snapshot.
         writer
+            .save_snapshot(
+                &sample_snapshot("youtrack", "https://other.example.com|"),
+                true,
+            )
+            .unwrap();
+        match writer.load_snapshot().unwrap() {
+            SnapshotLoad::Usable(loaded) => {
+                assert_eq!(loaded.backend, "jira");
+                assert_eq!(loaded.scope, "https://a.example.com|");
+            }
+            other => panic!("expected stamped snapshot to be Usable, got {other:?}"),
+        }
+
+        let foreign =
+            FsMetadataCache::from_dir(writer.cache_dir(), "youtrack", "https://a.example.com|");
+        foreign
             .save_snapshot(&sample_snapshot("youtrack", "https://a.example.com|"), true)
             .unwrap();
 

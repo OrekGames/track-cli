@@ -110,14 +110,16 @@ track apply delete-plan.json --allow-delete
   "resumed": false,
   "summary": {
     "total": 6,
-    "by_status": { "ok": 6 },
+    "by_status": { "created": 2, "updated": 1, "transitioned": 1, "linked": 1, "commented": 1 },
     "by_op": { "create_item": 2, "patch_item": 1, "transition_item": 1, "link": 1, "comment": 1 }
   },
   "refs": { "epic": "PROJ-10", "task1": "PROJ-11" },
   "results": [
-    { "index": 0, "op": "create_item", "status": "ok", "key": "PROJ-10", "ref": "epic" }
+    { "index": 0, "op": "create_item", "status": "created", "key": "PROJ-10", "ref": "epic" }
   ]
 }
 ```
+
+Valid `status` values (`PlanOpStatus`): `created`, `reused`, `updated`, `transitioned`, `commented`, `linked`, `unlinked`, `deleted`, `planned`, `skipped`, `failed`.
 
 Results use `key` (not `issue`). Sequential execution stops on the first failed operation; re-running with `--resume <path>` skips completed operations when `plan_checksum` matches.

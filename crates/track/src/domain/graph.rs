@@ -52,15 +52,15 @@ impl FromStr for RelationKind {
         if trimmed.is_empty() {
             return Err("relation kind cannot be empty".to_string());
         }
-        Ok(match trimmed {
-            "blocks" => Self::Blocks,
-            "blocked_by" => Self::BlockedBy,
-            "parent_of" => Self::ParentOf,
-            "child_of" => Self::ChildOf,
-            "relates_to" => Self::RelatesTo,
-            "duplicates" => Self::Duplicates,
-            "duplicated_by" => Self::DuplicatedBy,
-            other => Self::Custom(other.to_string()),
+        Ok(match trimmed.to_ascii_lowercase().as_str() {
+            "blocks" | "depends" | "depend" | "dep" => Self::Blocks,
+            "blocked_by" | "blocked-by" | "required" => Self::BlockedBy,
+            "parent" | "parent_of" | "parent-of" => Self::ParentOf,
+            "subtask" | "child" | "child_of" | "child-of" => Self::ChildOf,
+            "relates" | "relates_to" | "relates-to" | "related" => Self::RelatesTo,
+            "duplicates" | "duplicate" | "dup" => Self::Duplicates,
+            "duplicated_by" | "duplicated-by" => Self::DuplicatedBy,
+            _ => Self::Custom(trimmed.to_string()),
         })
     }
 }
@@ -166,6 +166,32 @@ mod tests {
         }
         assert!(serde_json::from_str::<RelationKind>("\"\"").is_err());
         assert_eq!(RelationKind::default(), RelationKind::RelatesTo);
+
+        assert_eq!(
+            "subtask".parse::<RelationKind>().unwrap(),
+            RelationKind::ChildOf
+        );
+        assert_eq!(
+            "parent".parse::<RelationKind>().unwrap(),
+            RelationKind::ParentOf
+        );
+        assert_eq!("dep".parse::<RelationKind>().unwrap(), RelationKind::Blocks);
+        assert_eq!(
+            "depend".parse::<RelationKind>().unwrap(),
+            RelationKind::Blocks
+        );
+        assert_eq!(
+            "depends".parse::<RelationKind>().unwrap(),
+            RelationKind::Blocks
+        );
+        assert_eq!(
+            "dup".parse::<RelationKind>().unwrap(),
+            RelationKind::Duplicates
+        );
+        assert_eq!(
+            "relates".parse::<RelationKind>().unwrap(),
+            RelationKind::RelatesTo
+        );
     }
 
     #[test]

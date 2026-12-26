@@ -6,7 +6,6 @@ use colored::Colorize;
 use crate::app::AppContext;
 use crate::cli::BundleCommands;
 use crate::domain::{BundleType, CreateBundle, CreateBundleValue};
-use crate::errors::CliError;
 use crate::output::Presenter;
 use crate::ports::SnapshotLoad;
 
@@ -15,12 +14,7 @@ pub fn handle_bundle(
     action: &BundleCommands,
     presenter: &Presenter<'_>,
 ) -> Result<()> {
-    let admin = ctx.backend.as_schema_admin().ok_or_else(|| {
-        CliError::unsupported(
-            "Bundle administration",
-            &ctx.backend.capabilities().backend_kind,
-        )
-    })?;
+    let admin = ctx.require_schema_admin()?;
 
     match action {
         BundleCommands::List { bundle_type } => {

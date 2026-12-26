@@ -3,7 +3,7 @@
 use crate::scenario::{ComplexOutcome, ExpectedOutcome, Scenario, ScoringConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use track::domain::contains_ignore_case;
+use track::domain::{contains_ignore_case, unicode_eq_ignore_case};
 use track::mock::CallLogEntry;
 
 /// Points deducted per expected outcome that was not achieved.
@@ -276,7 +276,7 @@ impl Evaluator {
             let issue_referenced = calls
                 .iter()
                 .filter(|call| method_to_check.is_none_or(|method| call.method == method))
-                .any(|call| references_value(call, issue));
+                .any(|call| matches_issue(call, issue));
 
             expected_parts.push(format!("issue '{issue}'"));
 
@@ -289,15 +289,25 @@ impl Evaluator {
         }
 
         if let (Some(field), Some(value)) = (&outcome.field, &outcome.value) {
-            let update_called = calls
+            let field_matched = calls
                 .iter()
-                .any(|c| matches!(c.method.as_str(), "patch_item" | "transition_item"));
+                .filter(|call| match method_to_check {
+                    Some(method) => call.method == method,
+                    None => matches!(call.method.as_str(), "patch_item" | "transition_item"),
+                })
+                .filter(|call| {
+                    outcome
+                        .issue
+                        .as_deref()
+                        .is_none_or(|issue| matches_issue(call, issue))
+                })
+                .any(|call| call_matches_field_value(call, field, value));
 
             expected_parts.push(format!("{field} = '{value}'"));
-            if update_called {
-                actual_parts.push("update called (field check simplified)".to_string());
+            if field_matched {
+                actual_parts.push(format!("matched {field} = '{value}'"));
             } else {
-                actual_parts.push("no update with matching field/value".to_string());
+                actual_parts.push(format!("no update matching {field} = '{value}'"));
                 checks_passed = false;
             }
         }
@@ -326,6 +336,20 @@ impl Evaluator {
                 actual_parts.push(format!("found text with '{contains}'"));
             } else {
                 actual_parts.push(format!("no matching text for '{contains}'"));
+                checks_passed = false;
+            }
+        }
+
+        if is_expected_error_outcome(outcome) {
+            let saw_error = calls
+                .iter()
+                .filter(|call| outcome_matches_call_scope(outcome, call))
+                .any(|call| call.error.is_some() || call.status >= 400);
+            expected_parts.push("error response expected".to_string());
+            if saw_error {
+                actual_parts.push("error response observed".to_string());
+            } else {
+                actual_parts.push("no error response observed".to_string());
                 checks_passed = false;
             }
         }
@@ -404,7 +428,7 @@ impl Evaluator {
             breakdown.total_penalties += penalty;
         }
 
-        let errors = calls.iter().filter(|c| c.error.is_some()).count();
+        let errors = self.count_unexpected_errors(calls);
         if errors > 0 {
             let penalty = errors as i32 * scoring.penalties.command_error;
             breakdown.penalties.push(ScoreAdjustment {
@@ -461,6 +485,25 @@ impl Evaluator {
         }
 
         breakdown
+    }
+
+    fn count_unexpected_errors(&self, calls: &[CallLogEntry]) -> usize {
+        calls
+            .iter()
+            .filter(|call| call.error.is_some())
+            .filter(|call| !self.is_expected_error_call(call))
+            .count()
+    }
+
+    fn is_expected_error_call(&self, call: &CallLogEntry) -> bool {
+        self.scenario.expected_outcomes.values().any(|outcome| {
+            matches!(
+                outcome,
+                ExpectedOutcome::Complex(complex)
+                    if is_expected_error_outcome(complex)
+                        && outcome_matches_call_scope(complex, call)
+            )
+        })
     }
 
     /// Count redundant fetches (same `get_*` call with the same `key` twice).
@@ -521,7 +564,7 @@ impl Evaluator {
             ));
         }
 
-        let errors = calls.iter().filter(|c| c.error.is_some()).count();
+        let errors = self.count_unexpected_errors(calls);
         if errors > 0 {
             suggestions.push(format!(
                 "{errors} command(s) resulted in errors. Check arguments and resource existence."
@@ -530,6 +573,67 @@ impl Evaluator {
 
         suggestions
     }
+}
+
+fn normalize_issue_key(key: &str) -> &str {
+    key.strip_prefix('#').unwrap_or(key)
+}
+
+fn matches_issue(call: &CallLogEntry, issue: &str) -> bool {
+    let wanted = normalize_issue_key(issue);
+    call.args.values().any(|v| normalize_issue_key(v) == wanted)
+}
+
+fn is_expected_error_outcome(outcome: &ComplexOutcome) -> bool {
+    outcome.expect_error || outcome.expected_exit.is_some_and(|code| code != 0)
+}
+
+fn outcome_matches_call_scope(outcome: &ComplexOutcome, call: &CallLogEntry) -> bool {
+    outcome
+        .method_called
+        .as_deref()
+        .is_none_or(|method| call.method == method)
+        && outcome
+            .issue
+            .as_deref()
+            .is_none_or(|issue| matches_issue(call, issue))
+}
+
+fn call_matches_field_value(call: &CallLogEntry, field: &str, value: &str) -> bool {
+    let field_lower = field.to_ascii_lowercase();
+    if matches!(field_lower.as_str(), "status" | "state" | "stage")
+        && (call
+            .args
+            .get("target")
+            .is_some_and(|v| unicode_eq_ignore_case(v, value))
+            || call
+                .args
+                .get("stage")
+                .is_some_and(|v| unicode_eq_ignore_case(v, value)))
+    {
+        return true;
+    }
+
+    if call
+        .args
+        .iter()
+        .any(|(k, v)| unicode_eq_ignore_case(k, field) && unicode_eq_ignore_case(v, value))
+    {
+        return true;
+    }
+
+    if let Some(attrs) = call.args.get("attributes") {
+        for entry in attrs.split(',') {
+            if let Some((k, v)) = entry.split_once('=')
+                && unicode_eq_ignore_case(k.trim(), field)
+                && unicode_eq_ignore_case(v.trim(), value)
+            {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 /// Whether any argument of `call` equals `value` exactly.
@@ -693,26 +797,119 @@ mod tests {
 
     #[test]
     fn test_field_check_matches_patch_item_and_transition_item() {
-        let outcome = serde_json::json!({ "field": "status", "value": "In Progress" });
+        let status_outcome = serde_json::json!({
+            "issue": "DEMO-1",
+            "field": "status",
+            "value": "In Progress"
+        });
 
         assert!(!achieves(
-            outcome.clone(),
+            status_outcome.clone(),
             &[make_call("get_item", vec![("key", "DEMO-1")])]
         ));
-        assert!(achieves(
-            outcome.clone(),
+        assert!(!achieves(
+            status_outcome.clone(),
             &[make_call(
                 "patch_item",
                 vec![("key", "DEMO-1"), ("priority", "High")]
             )]
         ));
+        assert!(!achieves(
+            status_outcome.clone(),
+            &[make_call(
+                "transition_item",
+                vec![("key", "DEMO-2"), ("target", "In Progress")]
+            )]
+        ));
         assert!(achieves(
-            outcome,
+            status_outcome.clone(),
             &[make_call(
                 "transition_item",
                 vec![("key", "DEMO-1"), ("target", "In Progress")]
             )]
         ));
+        assert!(achieves(
+            serde_json::json!({ "field": "stage", "value": "in_progress" }),
+            &[make_call(
+                "transition_item",
+                vec![
+                    ("key", "DEMO-1"),
+                    ("target", "Building"),
+                    ("stage", "in_progress")
+                ]
+            )]
+        ));
+        assert!(achieves(
+            serde_json::json!({ "method_called": "patch_item", "field": "Component", "value": "CLI" }),
+            &[make_call(
+                "patch_item",
+                vec![
+                    ("key", "DEMO-1"),
+                    ("attributes", "Priority=High,Component=CLI")
+                ]
+            )]
+        ));
+        assert!(!achieves(
+            serde_json::json!({ "method_called": "patch_item", "field": "Component", "value": "API" }),
+            &[make_call(
+                "patch_item",
+                vec![("key", "DEMO-1"), ("attributes", "Component=CLI")]
+            )]
+        ));
+        assert!(achieves(
+            serde_json::json!({ "method_called": "patch_item", "issue": "#1", "field": "labels", "value": "bug" }),
+            &[make_call(
+                "patch_item",
+                vec![("key", "1"), ("labels", "bug")]
+            )]
+        ));
+    }
+
+    #[test]
+    fn test_expected_error_outcome_skips_command_error_penalty() {
+        let mut scenario = make_test_scenario();
+        scenario.expected_outcomes = [(
+            "missing".to_string(),
+            serde_json::from_value(serde_json::json!({
+                "method_called": "get_item",
+                "issue": "DEMO-999",
+                "expect_error": true
+            }))
+            .unwrap(),
+        )]
+        .into_iter()
+        .collect();
+        scenario.scoring.penalties.command_error = -15;
+        let evaluator = Evaluator::new(scenario);
+
+        let mut expected_err = make_call("get_item", vec![("key", "DEMO-999")]);
+        expected_err.status = 404;
+        expected_err.error = Some("Not found".to_string());
+
+        let result_ok = evaluator.evaluate(&[expected_err.clone()]);
+        assert!(result_ok.success);
+        assert!(
+            result_ok
+                .score_breakdown
+                .penalties
+                .iter()
+                .all(|p| p.reason != "Command errors")
+        );
+
+        let mut unexpected_err = make_call("get_item", vec![("key", "DEMO-1")]);
+        unexpected_err.status = 500;
+        unexpected_err.error = Some("Server error".to_string());
+
+        let result_penalized = evaluator.evaluate(&[expected_err, unexpected_err]);
+        assert!(result_penalized.success);
+        let cmd_err = result_penalized
+            .score_breakdown
+            .penalties
+            .iter()
+            .find(|p| p.reason == "Command errors")
+            .expect("unexpected error should be penalized");
+        assert_eq!(cmd_err.count, 1);
+        assert_eq!(cmd_err.points, -15);
     }
 
     #[test]

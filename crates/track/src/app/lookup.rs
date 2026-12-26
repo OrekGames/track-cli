@@ -1,21 +1,12 @@
 //! Read-through schema and project lookup with live-retry on stale cache
 //! rejections, attribute coercion, and best-effort cache write-backs.
 
-use super::{AppContext, DEFAULT_CACHE_STALE_HOURS, ValidationMode, parse_duration_str};
+use super::{AppContext, ValidationMode, upsert_schema_entry};
 use crate::domain::*;
 use crate::ports::*;
 use chrono::{Duration, NaiveDate, Utc};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
-
-const TTL_ENV: &str = "TRACK_SCHEMA_TTL";
-
-fn default_ttl() -> Duration {
-    std::env::var(TTL_ENV)
-        .ok()
-        .and_then(|v| parse_duration_str(&v).ok())
-        .unwrap_or_else(|| Duration::hours(DEFAULT_CACHE_STALE_HOURS))
-}
 
 #[derive(Clone)]
 struct CachedInRunSchema {
@@ -23,18 +14,23 @@ struct CachedInRunSchema {
     live: bool,
 }
 
+/// Shared in-run memoization cache owned by [`AppContext`] so repeated calls to
+/// `ctx.lookup()` reuse resolved project keys and fetched schemas.
+#[derive(Default)]
+pub(crate) struct LookupMemo {
+    projects: Mutex<HashMap<String, String>>,
+    schemas: Mutex<HashMap<String, CachedInRunSchema>>,
+}
+
 /// Thread-safe read-through cache helper for `(project, kind)` schemas,
 /// project key resolution, and attribute/transition validation.
 pub struct SchemaLookup<'a> {
     backend: &'a dyn Backend,
     cache: &'a dyn MetadataCachePort,
-    backend_name: String,
-    base_url: String,
     scope: String,
     use_cache: bool,
     ttl: Duration,
-    projects: Mutex<HashMap<String, String>>,
-    schemas: Mutex<HashMap<String, CachedInRunSchema>>,
+    memo: &'a LookupMemo,
 }
 
 impl<'a> SchemaLookup<'a> {
@@ -42,22 +38,20 @@ impl<'a> SchemaLookup<'a> {
         Self {
             backend: ctx.backend,
             cache: ctx.cache,
-            backend_name: ctx.backend_name.clone(),
-            base_url: ctx.base_url.clone(),
             scope: ctx.scope.clone(),
             use_cache: ctx.use_cache,
-            ttl: default_ttl(),
-            projects: Mutex::new(HashMap::new()),
-            schemas: Mutex::new(HashMap::new()),
+            ttl: ctx.schema_ttl,
+            memo: &ctx.memo,
         }
     }
 
     /// Resolve a user-supplied project identifier (key, name, or internal ID)
     /// to its canonical project key, consulting in-run memory -> `runtime.json`
-    /// -> `snapshot.json` -> live backend.
+    /// -> `snapshot.json` (TTL-checked) -> live backend.
     pub fn resolve_project_key(&self, identifier: &str) -> DomainResult<String> {
         let folded = case_key(identifier);
         if let Some(known) = self
+            .memo
             .projects
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -77,6 +71,7 @@ impl<'a> SchemaLookup<'a> {
             }
 
             if let Ok(SnapshotLoad::Usable(snap)) = self.cache.load_snapshot()
+                && now.signed_duration_since(snap.updated_at) <= self.ttl
                 && let Some(project) = snap.find_project(identifier)
             {
                 self.remember_project(&folded, &project.key);
@@ -108,6 +103,7 @@ impl<'a> SchemaLookup<'a> {
     fn schema_with_origin(&self, project_key: &str) -> DomainResult<(Arc<ProjectSchema>, bool)> {
         let folded = case_key(project_key);
         if let Some(entry) = self
+            .memo
             .schemas
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -150,31 +146,56 @@ impl<'a> SchemaLookup<'a> {
         Ok(arc)
     }
 
-    /// Run a schema validation closure against the cached schema; if validation
-    /// fails on a cached (non-live) schema, automatically re-fetch live and
-    /// re-run once so stale `snapshot.json` never causes false rejections.
-    pub fn validate_with_live_retry<F>(
+    /// Run a schema validation + coercion closure against the cached schema; if
+    /// validation fails on a cached (non-live) schema, automatically re-fetch
+    /// live and re-run once so stale `snapshot.json` never causes false
+    /// rejections while avoiding duplicate coercion on success.
+    pub fn validate_with_live_retry<T, F>(
         &self,
         project_key: &str,
         check: F,
-    ) -> DomainResult<(Arc<ProjectSchema>, ValidationReport)>
+    ) -> DomainResult<(Arc<ProjectSchema>, T, ValidationReport)>
     where
-        F: Fn(&ProjectSchema) -> ValidationReport,
+        F: Fn(&ProjectSchema) -> (T, ValidationReport),
     {
         let (schema, is_live) = self.schema_with_origin(project_key)?;
-        let report = check(&schema);
+        let (value, report) = check(&schema);
         if report.is_ok() || is_live || schema.is_project_independent {
-            return Ok((schema, report));
+            return Ok((schema, value, report));
         }
 
         let fresh = self.schema_live(project_key)?;
-        let fresh_report = check(&fresh);
-        Ok((fresh, fresh_report))
+        let (fresh_value, fresh_report) = check(&fresh);
+        Ok((fresh, fresh_value, fresh_report))
+    }
+
+    /// Resolve a schema key for a target work item, falling back to `""` when
+    /// no project can be derived and the backend advertises a
+    /// `is_project_independent` schema (e.g. GitHub/GitLab `#42` or `42`).
+    pub(crate) fn resolve_target_schema_key(
+        &self,
+        item_key: &str,
+        project_hint: Option<&str>,
+        default_project: Option<&str>,
+    ) -> Option<String> {
+        if let Some(hint) = project_hint {
+            return Some(hint.to_string());
+        }
+        if let Some(derived) = Self::derive_project_key(item_key) {
+            return Some(derived);
+        }
+        if let Some(default) = default_project {
+            return Some(default.to_string());
+        }
+        self.schema("")
+            .ok()
+            .filter(|s| s.is_project_independent)
+            .map(|_| String::new())
     }
 
     /// Best-effort cache write-back after creating or updating a project.
     pub fn record_project(&self, project: &Project) {
-        self.mutate_snapshot(|snap| {
+        self.mutate_existing_snapshot(|snap| {
             if let Some(existing) = snap
                 .projects
                 .iter_mut()
@@ -187,24 +208,39 @@ impl<'a> SchemaLookup<'a> {
         });
     }
 
-    /// Best-effort cache write-back after creating or updating a label.
+    /// Best-effort cache write-back after creating or updating a single label.
     pub fn record_label(&self, label: &LabelRef) {
-        self.mutate_snapshot(|snap| {
-            if let Some(existing) = snap
-                .labels
-                .iter_mut()
-                .find(|l| unicode_eq_ignore_case(&l.name, &label.name))
-            {
-                *existing = label.clone();
-            } else {
-                snap.labels.push(label.clone());
+        self.record_labels_inner(std::slice::from_ref(label), false);
+    }
+
+    /// Best-effort cache write-back after reading multiple labels
+    /// in a single snapshot read-modify-write.
+    pub fn record_labels(&self, labels: &[LabelRef]) {
+        self.record_labels_inner(labels, true);
+    }
+
+    fn record_labels_inner(&self, labels: &[LabelRef], require_use_cache: bool) {
+        if (require_use_cache && !self.use_cache) || labels.is_empty() {
+            return;
+        }
+        self.mutate_existing_snapshot(|snap| {
+            for label in labels {
+                if let Some(existing) = snap
+                    .labels
+                    .iter_mut()
+                    .find(|l| unicode_eq_ignore_case(&l.name, &label.name))
+                {
+                    *existing = label.clone();
+                } else {
+                    snap.labels.push(label.clone());
+                }
             }
         });
     }
 
     /// Best-effort cache write-back after deleting a label.
     pub fn remove_label(&self, name: &str) {
-        self.mutate_snapshot(|snap| {
+        self.mutate_existing_snapshot(|snap| {
             snap.labels
                 .retain(|l| !unicode_eq_ignore_case(&l.name, name));
         });
@@ -212,20 +248,24 @@ impl<'a> SchemaLookup<'a> {
 
     /// Best-effort invalidation of one project's cached schema (e.g. after DDL attach).
     pub fn invalidate_schema(&self, project_key: &str) {
-        self.schemas
+        self.memo
+            .schemas
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&case_key(project_key));
-        self.mutate_snapshot(|snap| {
+        self.mutate_existing_snapshot(|snap| {
             snap.schemas
                 .retain(|k, _| !unicode_eq_ignore_case(k, project_key));
         });
     }
 
     /// Derive a project key from a work item key (`"PROJ-123"` -> `"PROJ"`,
-    /// `"owner/repo#42"` -> `"owner/repo"`).
+    /// `"owner/repo#42"` -> `"owner/repo"`). Excludes 36-char hex UUIDs.
     pub fn derive_project_key(item_key: &str) -> Option<String> {
         let trimmed = item_key.trim();
+        if is_uuid(trimmed) {
+            return None;
+        }
         if let Some((repo, num)) = trimmed.rsplit_once('#')
             && !repo.is_empty()
             && num.chars().all(|c| c.is_ascii_digit())
@@ -332,12 +372,110 @@ impl<'a> SchemaLookup<'a> {
                     && !allowed.iter().any(|s| unicode_eq_ignore_case(s, curr))
                 {
                     report.errors.push(FieldProblem::InvalidState {
-                        requested: status_def.name.clone(),
-                        valid_states: allowed.clone(),
+                        requested: format!(
+                            "{} (cannot transition from '{curr}'; allowed source states: {})",
+                            status_def.name,
+                            allowed.join(", ")
+                        ),
+                        valid_states: Vec::new(),
                         suggestion: None,
                     });
                 }
             }
+        }
+
+        report
+    }
+
+    /// Validate a work item kind/type name against `schema.kinds` when non-empty.
+    pub fn validate_kind(
+        schema: &ProjectSchema,
+        kind: &str,
+        mode: ValidationMode,
+    ) -> ValidationReport {
+        let mut report = ValidationReport::default();
+        if mode == ValidationMode::Off || schema.kinds.is_empty() {
+            return report;
+        }
+        if !schema
+            .kinds
+            .iter()
+            .any(|k| unicode_eq_ignore_case(&k.name, kind))
+        {
+            let valid: Vec<String> = schema.kinds.iter().map(|k| k.name.clone()).collect();
+            report
+                .errors
+                .push(FieldProblem::invalid_value("Type", kind, valid));
+        }
+        report
+    }
+
+    /// Enforce `required_on_create` fields and `KindSchemaDef.required_fields`
+    /// on create payloads when non-empty.
+    pub fn validate_required_on_create(
+        schema: &ProjectSchema,
+        draft: &CreateWorkItem<AttributeInput>,
+        coerced_attrs: &BTreeMap<String, AttributeValue>,
+        mode: ValidationMode,
+    ) -> ValidationReport {
+        let mut report = ValidationReport::default();
+        if mode == ValidationMode::Off {
+            return report;
+        }
+
+        let kind = draft.kind.as_deref();
+        let mut required_names: Vec<String> = Vec::new();
+        for field in schema.fields_for_kind(kind) {
+            if field.required_on_create
+                && !required_names
+                    .iter()
+                    .any(|n| unicode_eq_ignore_case(n, &field.name))
+            {
+                required_names.push(field.name.clone());
+            }
+        }
+        if let Some(k) = kind
+            && let Some(kd) = schema
+                .kinds
+                .iter()
+                .find(|kd| unicode_eq_ignore_case(&kd.name, k))
+        {
+            for name in &kd.required_fields {
+                if !required_names
+                    .iter()
+                    .any(|n| unicode_eq_ignore_case(n, name))
+                {
+                    required_names.push(name.clone());
+                }
+            }
+        }
+
+        for req_name in required_names {
+            if is_state_field_name(&req_name)
+                || core_create_field_satisfied(&req_name, draft)
+                || coerced_attrs
+                    .keys()
+                    .any(|k| unicode_eq_ignore_case(k, &req_name))
+            {
+                continue;
+            }
+            if let Some(def) = schema.find_field(&req_name, kind) {
+                if def.read_only_hint.is_some() {
+                    continue;
+                }
+                if coerced_attrs.keys().any(|k| {
+                    unicode_eq_ignore_case(k, &def.name)
+                        || def
+                            .aliases
+                            .iter()
+                            .any(|alias| unicode_eq_ignore_case(k, alias))
+                }) {
+                    continue;
+                }
+            }
+            report
+                .errors
+                .push(FieldProblem::missing_required(&req_name));
         }
 
         report
@@ -367,20 +505,25 @@ impl<'a> SchemaLookup<'a> {
     }
 
     fn remember_project(&self, folded: &str, key: &str) {
-        self.projects
+        self.memo
+            .projects
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(folded.to_string(), key.to_string());
     }
 
     fn remember_schema(&self, folded: &str, schema: Arc<ProjectSchema>, live: bool) {
-        self.schemas
+        self.memo
+            .schemas
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(folded.to_string(), CachedInRunSchema { schema, live });
     }
 
     fn write_back_resolved_project(&self, folded: &str, resolved_key: &str) {
+        if !self.use_cache {
+            return;
+        }
         let mut runtime = match self.cache.load_runtime() {
             Ok(Some(rt)) => rt,
             _ => CacheRuntime {
@@ -402,39 +545,59 @@ impl<'a> SchemaLookup<'a> {
     }
 
     fn write_back_schema(&self, schema: &ProjectSchema) {
+        if !self.use_cache {
+            return;
+        }
         let now = Utc::now();
-        self.mutate_snapshot(|snap| {
-            snap.schemas.insert(
-                schema.project_key.clone(),
-                CachedSchemaEntry {
-                    fetched_at: now,
-                    schema: schema.clone(),
-                    template_counts: BTreeMap::new(),
-                },
-            );
+        self.mutate_existing_snapshot(|snap| {
+            upsert_schema_entry(&mut snap.schemas, now, schema.clone());
         });
     }
 
-    fn mutate_snapshot(&self, f: impl FnOnce(&mut CacheSnapshot)) {
-        let mut snap = match self.cache.load_snapshot() {
-            Ok(SnapshotLoad::Usable(existing)) => existing,
-            _ => CacheSnapshot {
-                version: CACHE_VERSION,
-                updated_at: Utc::now(),
-                backend: self.backend_name.clone(),
-                base_url: self.base_url.clone(),
-                scope: self.scope.clone(),
-                default_project: None,
-                current_user: None,
-                projects: Vec::new(),
-                schemas: BTreeMap::new(),
-                labels: Vec::new(),
-                link_types: Vec::new(),
-                docs: Vec::new(),
-            },
+    /// Mutate `snapshot.json` only when a usable snapshot already exists on disk;
+    /// never fabricate a fresh `projects: []` snapshot from opportunistic write-backs.
+    fn mutate_existing_snapshot(&self, f: impl FnOnce(&mut CacheSnapshot)) {
+        let Ok(SnapshotLoad::Usable(mut snap)) = self.cache.load_snapshot() else {
+            return;
         };
         f(&mut snap);
         let _ = self.cache.save_snapshot(&snap, false);
+    }
+}
+
+fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
+fn core_create_field_satisfied(name: &str, draft: &CreateWorkItem<AttributeInput>) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "summary" | "title" => !draft.title.is_empty(),
+        "description" | "body" => draft.body.is_some(),
+        "priority" => draft.priority.is_some(),
+        "type" | "issue type" | "issuetype" | "kind" => draft.kind.is_some(),
+        "assignee" | "assignees" => !draft.assignees.is_empty(),
+        "labels" | "tags" => !draft.labels.is_empty(),
+        "milestone" | "fix versions" | "fixversions" => draft.milestone.is_some(),
+        "parent" | "parent_key" => draft.parent_key.is_some(),
+        _ => false,
+    }
+}
+
+fn format_input(input: &AttributeInput) -> String {
+    match input {
+        AttributeInput::Text(s) => s.clone(),
+        AttributeInput::Number(n) => n.to_string(),
+        AttributeInput::Bool(b) => b.to_string(),
+        AttributeInput::List(vs) => format!("[{}]", vs.join(", ")),
     }
 }
 
@@ -447,6 +610,12 @@ fn check_field_exists_and_writable<'a>(
 ) -> Option<&'a FieldSchemaDef> {
     let field = schema.find_field(raw_name, kind);
     let Some(def) = field else {
+        if is_state_field_name(raw_name) {
+            report
+                .errors
+                .push(FieldProblem::read_only(raw_name, "Use --status or --stage"));
+            return None;
+        }
         let available: Vec<String> = schema
             .fields_for_kind(kind)
             .into_iter()
@@ -465,8 +634,33 @@ fn check_field_exists_and_writable<'a>(
         report
             .errors
             .push(FieldProblem::read_only(&def.name, hint.clone()));
+    } else if is_state_field_name(&def.name) || is_state_field_name(raw_name) {
+        report.errors.push(FieldProblem::read_only(
+            &def.name,
+            "Use --status or --stage",
+        ));
     }
     Some(def)
+}
+
+fn validate_and_canonicalize_enum_item(
+    def: &FieldSchemaDef,
+    value: &str,
+    mode: ValidationMode,
+    report: &mut ValidationReport,
+) -> String {
+    if mode != ValidationMode::Off
+        && let ValueCheck::Invalid { valid_values } = check_field_membership(def, value)
+    {
+        report
+            .errors
+            .push(FieldProblem::invalid_value(&def.name, value, valid_values));
+    }
+    def.allowed_values
+        .iter()
+        .find(|known| unicode_eq_ignore_case(known, value))
+        .cloned()
+        .unwrap_or_else(|| value.to_string())
 }
 
 fn coerce_one_attribute(
@@ -484,8 +678,19 @@ fn coerce_one_attribute(
     };
 
     let Some(def) = field else {
-        return (raw_name.to_string(), fallback_attribute_value(input));
+        return (raw_name.to_string(), AttributeValue::from(input));
     };
+
+    let push_type_err =
+        |report: &mut ValidationReport, other: &AttributeInput, expected: Vec<String>| {
+            if mode != ValidationMode::Off {
+                report.errors.push(FieldProblem::invalid_value(
+                    &def.name,
+                    &format_input(other),
+                    expected,
+                ));
+            }
+        };
 
     let value = match (def.value_type, input) {
         (FieldValueType::Text, AttributeInput::Text(s)) => AttributeValue::Text(s.clone()),
@@ -502,17 +707,14 @@ fn coerce_one_attribute(
             {
                 val
             } else {
-                if mode != ValidationMode::Off {
-                    report.errors.push(FieldProblem::invalid_value(
-                        &def.name,
-                        s,
-                        vec!["<number>".into()],
-                    ));
-                }
+                push_type_err(report, input, vec!["<number>".into()]);
                 AttributeValue::Text(s.clone())
             }
         }
-        (FieldValueType::Number, other) => fallback_attribute_value(other),
+        (FieldValueType::Number, other) => {
+            push_type_err(report, other, vec!["<number>".into()]);
+            AttributeValue::from(other)
+        }
 
         (FieldValueType::Bool, AttributeInput::Bool(b)) => AttributeValue::Bool(*b),
         (FieldValueType::Bool, AttributeInput::Text(s)) => {
@@ -520,123 +722,95 @@ fn coerce_one_attribute(
                 "true" | "1" | "yes" => AttributeValue::Bool(true),
                 "false" | "0" | "no" => AttributeValue::Bool(false),
                 _ => {
-                    if mode != ValidationMode::Off {
-                        report.errors.push(FieldProblem::invalid_value(
-                            &def.name,
-                            s,
-                            vec!["true".into(), "false".into()],
-                        ));
-                    }
+                    push_type_err(report, input, vec!["true".into(), "false".into()]);
                     AttributeValue::Text(s.clone())
                 }
             }
         }
-        (FieldValueType::Bool, other) => fallback_attribute_value(other),
+        (FieldValueType::Bool, other) => {
+            push_type_err(report, other, vec!["true".into(), "false".into()]);
+            AttributeValue::from(other)
+        }
 
         (FieldValueType::Date, AttributeInput::Text(s)) => {
             match NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d") {
                 Ok(d) => AttributeValue::Date(d),
                 Err(_) => {
-                    if mode != ValidationMode::Off {
-                        report.errors.push(FieldProblem::invalid_value(
-                            &def.name,
-                            s,
-                            vec!["YYYY-MM-DD".into()],
-                        ));
-                    }
+                    push_type_err(report, input, vec!["YYYY-MM-DD".into()]);
                     AttributeValue::Text(s.clone())
                 }
             }
         }
-        (FieldValueType::Date, other) => fallback_attribute_value(other),
+        (FieldValueType::Date, other) => {
+            push_type_err(report, other, vec!["YYYY-MM-DD".into()]);
+            AttributeValue::from(other)
+        }
 
         (FieldValueType::Period, AttributeInput::Text(s)) => AttributeValue::Period(s.clone()),
-        (FieldValueType::Period, other) => fallback_attribute_value(other),
+        (FieldValueType::Period, other) => {
+            push_type_err(report, other, vec!["<period>".into()]);
+            AttributeValue::from(other)
+        }
 
         (FieldValueType::SingleEnum, AttributeInput::Text(s)) => {
-            if mode != ValidationMode::Off
-                && let ValueCheck::Invalid { valid_values } = check_field_membership(def, s)
-            {
-                report
-                    .errors
-                    .push(FieldProblem::invalid_value(&def.name, s, valid_values));
-            }
-            let canonical_val = def
-                .allowed_values
-                .iter()
-                .find(|v| unicode_eq_ignore_case(v, s))
-                .cloned()
-                .unwrap_or_else(|| s.clone());
-            AttributeValue::Enum(canonical_val)
+            AttributeValue::Enum(validate_and_canonicalize_enum_item(def, s, mode, report))
         }
-        (FieldValueType::SingleEnum, other) => fallback_attribute_value(other),
+        (FieldValueType::SingleEnum, AttributeInput::Number(n)) => {
+            let s = n.to_string();
+            AttributeValue::Enum(validate_and_canonicalize_enum_item(def, &s, mode, report))
+        }
+        (FieldValueType::SingleEnum, AttributeInput::Bool(b)) => {
+            let s = b.to_string();
+            AttributeValue::Enum(validate_and_canonicalize_enum_item(def, &s, mode, report))
+        }
+        (FieldValueType::SingleEnum, other @ AttributeInput::List(_)) => {
+            let expected = if def.allowed_values.is_empty() {
+                vec!["<value>".into()]
+            } else {
+                def.allowed_values.clone()
+            };
+            push_type_err(report, other, expected);
+            AttributeValue::from(other)
+        }
 
         (FieldValueType::MultiEnum, AttributeInput::List(vs)) => {
-            let mut canonical_vals = Vec::with_capacity(vs.len());
-            for v in vs {
-                if mode != ValidationMode::Off
-                    && let ValueCheck::Invalid { valid_values } = check_field_membership(def, v)
-                {
-                    report
-                        .errors
-                        .push(FieldProblem::invalid_value(&def.name, v, valid_values));
-                }
-                let canonical = def
-                    .allowed_values
-                    .iter()
-                    .find(|known| unicode_eq_ignore_case(known, v))
-                    .cloned()
-                    .unwrap_or_else(|| v.clone());
-                canonical_vals.push(canonical);
-            }
+            let canonical_vals = vs
+                .iter()
+                .map(|v| validate_and_canonicalize_enum_item(def, v, mode, report))
+                .collect();
             AttributeValue::MultiEnum(canonical_vals)
         }
         (FieldValueType::MultiEnum, AttributeInput::Text(s)) => {
-            let parts: Vec<String> = s
+            let canonical_vals = s
                 .split(',')
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
-                .map(str::to_string)
+                .map(|v| validate_and_canonicalize_enum_item(def, v, mode, report))
                 .collect();
-            let mut canonical_vals = Vec::with_capacity(parts.len());
-            for v in parts {
-                if mode != ValidationMode::Off
-                    && let ValueCheck::Invalid { valid_values } = check_field_membership(def, &v)
-                {
-                    report
-                        .errors
-                        .push(FieldProblem::invalid_value(&def.name, &v, valid_values));
-                }
-                let canonical = def
-                    .allowed_values
-                    .iter()
-                    .find(|known| unicode_eq_ignore_case(known, &v))
-                    .cloned()
-                    .unwrap_or(v);
-                canonical_vals.push(canonical);
-            }
             AttributeValue::MultiEnum(canonical_vals)
         }
-        (FieldValueType::MultiEnum, other) => fallback_attribute_value(other),
+        (FieldValueType::MultiEnum, other) => {
+            let expected = if def.allowed_values.is_empty() {
+                vec!["<list>".into()]
+            } else {
+                def.allowed_values.clone()
+            };
+            push_type_err(report, other, expected);
+            AttributeValue::from(other)
+        }
 
         (FieldValueType::User, AttributeInput::Text(s)) => AttributeValue::User(ActorRef {
             id: None,
             handle: s.clone(),
             name: None,
         }),
-        (FieldValueType::User, other) => fallback_attribute_value(other),
+        (FieldValueType::User, other) => {
+            push_type_err(report, other, vec!["<user>".into()]);
+            AttributeValue::from(other)
+        }
     };
 
     (def.name.clone(), value)
-}
-
-fn fallback_attribute_value(input: &AttributeInput) -> AttributeValue {
-    match input {
-        AttributeInput::Text(s) => AttributeValue::Text(s.clone()),
-        AttributeInput::Number(n) => AttributeValue::Number(n.clone()),
-        AttributeInput::Bool(b) => AttributeValue::Bool(*b),
-        AttributeInput::List(vs) => AttributeValue::MultiEnum(vs.clone()),
-    }
 }
 
 #[cfg(test)]
@@ -714,6 +888,7 @@ mod tests {
             status_field_name: "Status".into(),
             states: vec![StatusSchemaDef {
                 name: "Open".into(),
+                aliases: vec![],
                 stage: StageCategory::Todo,
                 ordinal: 0,
                 is_default_for_stage: true,
@@ -758,7 +933,6 @@ mod tests {
                         CachedSchemaEntry {
                             fetched_at: Utc::now(),
                             schema: stale,
-                            template_counts: BTreeMap::new(),
                         },
                     )]),
                     labels: vec![],
@@ -781,7 +955,7 @@ mod tests {
             "Components".to_string(),
             AttributeInput::List(vec!["New".into()]),
         )]);
-        let (_, report) = lookup
+        let (_, coerced, report) = lookup
             .validate_with_live_retry("PROJ", |s| {
                 SchemaLookup::coerce_and_validate_attributes(
                     s,
@@ -789,16 +963,48 @@ mod tests {
                     &inputs,
                     ValidationMode::Default,
                 )
-                .1
             })
             .unwrap();
 
         assert!(report.is_ok(), "live retry should accept newly added value");
+        assert_eq!(
+            coerced.get("Components"),
+            Some(&AttributeValue::MultiEnum(vec!["New".into()]))
+        );
+        assert_eq!(backend.schema_calls.load(Ordering::SeqCst), 1);
+
+        // Subsequent ctx.lookup() call shares AppContext's LookupMemo.
+        let _ = ctx.lookup().schema("PROJ").unwrap();
         assert_eq!(backend.schema_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
-    fn derive_project_key_handles_jira_and_github_keys() {
+    fn mutate_snapshot_does_not_fabricate_empty_snapshot() {
+        let cache = InMemoryMetadataCache::new("stub", "scope");
+        let backend = StubBackend {
+            caps: Capabilities::default(),
+            live_schema: schema_with_values(&["Old"]),
+            schema_calls: AtomicUsize::new(0),
+        };
+        let ctx = AppContext::new(&backend, &cache, "stub", "https://stub.local", "scope");
+        let lookup = ctx.lookup();
+
+        lookup.record_labels(&[LabelRef {
+            id: None,
+            name: "bug".into(),
+            color: None,
+            description: None,
+        }]);
+        let _ = lookup.schema_live("PROJ").unwrap();
+
+        assert!(matches!(
+            cache.load_snapshot().unwrap(),
+            SnapshotLoad::Missing
+        ));
+    }
+
+    #[test]
+    fn derive_project_key_handles_jira_github_and_excludes_uuid() {
         assert_eq!(
             SchemaLookup::derive_project_key("PROJ-123").as_deref(),
             Some("PROJ")
@@ -807,6 +1013,70 @@ mod tests {
             SchemaLookup::derive_project_key("owner/repo#42").as_deref(),
             Some("owner/repo")
         );
+        assert_eq!(
+            SchemaLookup::derive_project_key("550e8400-e29b-41d4-a716-446655440000"),
+            None
+        );
         assert_eq!(SchemaLookup::derive_project_key("not-a-key"), None);
+    }
+
+    #[test]
+    fn coerce_rejects_mismatched_types_and_state_fields_and_enforces_required() {
+        let mut schema = schema_with_values(&["A"]);
+        schema.fields.push(FieldSchemaDef {
+            id: "n1".into(),
+            name: "Points".into(),
+            aliases: vec![],
+            value_type: FieldValueType::Number,
+            required_on_create: true,
+            read_only_hint: None,
+            allowed_values: vec![],
+            values_exhaustive: false,
+        });
+        schema.kinds.push(KindSchemaDef {
+            name: "Task".into(),
+            states_override: None,
+            required_fields: vec![],
+            extra_fields: vec![],
+        });
+
+        let bad_attrs = BTreeMap::from([
+            ("Points".to_string(), AttributeInput::Bool(true)),
+            ("Status".to_string(), AttributeInput::Text("Done".into())),
+        ]);
+        let (_, report) = SchemaLookup::coerce_and_validate_attributes(
+            &schema,
+            Some("Task"),
+            &bad_attrs,
+            ValidationMode::Default,
+        );
+        assert!(report.errors.iter().any(|e| matches!(
+            e,
+            FieldProblem::InvalidValue { field, .. } if field == "Points"
+        )));
+        assert!(report.errors.iter().any(|e| matches!(
+            e,
+            FieldProblem::ReadOnlyField { name, hint } if name == "Status" && hint.contains("--status")
+        )));
+
+        let kind_err = SchemaLookup::validate_kind(&schema, "Unknown", ValidationMode::Default);
+        assert!(!kind_err.is_ok());
+
+        let draft = CreateWorkItem::<AttributeInput> {
+            project_key: "PROJ".into(),
+            kind: Some("Task".into()),
+            title: "T".into(),
+            ..Default::default()
+        };
+        let req_err = SchemaLookup::validate_required_on_create(
+            &schema,
+            &draft,
+            &BTreeMap::new(),
+            ValidationMode::Default,
+        );
+        assert!(req_err.errors.iter().any(|e| matches!(
+            e,
+            FieldProblem::MissingRequired { field } if field == "Points"
+        )));
     }
 }

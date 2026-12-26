@@ -620,6 +620,11 @@ pub(super) fn github_project_schema(project_key: &str) -> ProjectSchema {
         states: vec![
             StatusSchemaDef {
                 name: "open".to_string(),
+                aliases: vec![
+                    "reopen".to_string(),
+                    "reopened".to_string(),
+                    "in progress".to_string(),
+                ],
                 stage: StageCategory::Todo,
                 ordinal: 0,
                 is_default_for_stage: true,
@@ -628,8 +633,27 @@ pub(super) fn github_project_schema(project_key: &str) -> ProjectSchema {
             },
             StatusSchemaDef {
                 name: "closed".to_string(),
+                aliases: vec![
+                    "close".to_string(),
+                    "done".to_string(),
+                    "completed".to_string(),
+                    "resolved".to_string(),
+                ],
                 stage: StageCategory::Done,
                 ordinal: 1,
+                is_default_for_stage: true,
+                allowed_from: None,
+                required_attributes: vec![],
+            },
+            StatusSchemaDef {
+                name: "not_planned".to_string(),
+                aliases: vec![
+                    "canceled".to_string(),
+                    "cancelled".to_string(),
+                    "wontfix".to_string(),
+                ],
+                stage: StageCategory::Canceled,
+                ordinal: 2,
                 is_default_for_stage: true,
                 allowed_from: None,
                 required_attributes: vec![],
@@ -646,8 +670,12 @@ pub(super) fn github_project_schema(project_key: &str) -> ProjectSchema {
 /// Map a CLI/user status name to GitHub's `(state, state_reason)` pair.
 pub(super) fn resolve_status_name(name: &str) -> Option<(&'static str, Option<&'static str>)> {
     match name.trim().to_ascii_lowercase().as_str() {
-        "open" | "in progress" | "develop" | "reopened" | "todo" | "triage" => Some(("open", None)),
-        "closed" | "done" | "resolved" | "completed" => Some(("closed", None)),
+        "open" | "in progress" | "develop" | "reopen" | "reopened" | "todo" | "triage" => {
+            Some(("open", None))
+        }
+        "closed" | "close" | "done" | "resolved" | "completed" => {
+            Some(("closed", Some("completed")))
+        }
         "not_planned" | "not planned" | "canceled" | "cancelled" | "wontfix" => {
             Some(("closed", Some("not_planned")))
         }
@@ -673,7 +701,11 @@ pub(super) fn resolve_transition_target(
             DomainError::Validation(crate::domain::ValidationReport {
                 errors: vec![crate::domain::FieldProblem::invalid_state(
                     name,
-                    vec!["open".to_string(), "closed".to_string()],
+                    vec![
+                        "open".to_string(),
+                        "closed".to_string(),
+                        "not_planned".to_string(),
+                    ],
                 )],
                 warnings: vec![],
             })
@@ -724,9 +756,12 @@ pub(super) fn compile_query(
             let repo_scope = resolve_repo_scope(project.as_deref(), default_owner, default_repo);
             let trimmed = query.trim();
             let mut parts = Vec::new();
-            let has_scope = trimmed
-                .split_whitespace()
-                .any(|tok| tok.starts_with("repo:") || tok.starts_with("org:"));
+            let has_scope = trimmed.split_whitespace().any(|tok| {
+                let lower = tok.to_ascii_lowercase();
+                lower.starts_with("repo:")
+                    || lower.starts_with("org:")
+                    || lower.starts_with("user:")
+            });
             if !has_scope {
                 parts.push(format!("repo:{repo_scope}"));
             }
@@ -759,11 +794,30 @@ fn resolve_repo_scope(project: Option<&str>, default_owner: &str, default_repo: 
     }
 }
 
-fn quote_github_term(value: &str) -> String {
-    if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c == '"') {
-        format!("\"{}\"", value.replace('"', "\\\""))
+pub(super) fn quote_github_term(value: &str) -> String {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | ','))
+    {
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
     } else {
         value.to_string()
+    }
+}
+
+fn neutralize_github_text(text: &str) -> String {
+    let needs_quoting = text.contains([':', '"', '\\', '(', ')'])
+        || text
+            .split_whitespace()
+            .any(|tok| tok.starts_with('-') || matches!(tok, "OR" | "AND" | "NOT"));
+    if needs_quoting {
+        let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        text.to_string()
     }
 }
 
@@ -825,18 +879,21 @@ fn compile_filter_spec(
         let mut st_done = false;
         let mut st_canceled = false;
         for name in &filter.statuses_in {
-            match resolve_status_name(name) {
-                Some(("open", _)) => st_open = true,
-                Some(("closed", Some("not_planned"))) => st_canceled = true,
-                Some(("closed", _)) => {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "closed" | "close" => {
                     st_done = true;
                     st_canceled = true;
                 }
-                _ => {
-                    return Err(DomainError::InvalidInput(format!(
-                        "Unknown GitHub issue status '{name}'; expected 'open' or 'closed'"
-                    )));
-                }
+                _ => match resolve_status_name(name) {
+                    Some(("open", _)) => st_open = true,
+                    Some(("closed", Some("not_planned"))) => st_canceled = true,
+                    Some(("closed", _)) => st_done = true,
+                    _ => {
+                        return Err(DomainError::InvalidInput(format!(
+                            "Unknown GitHub issue status '{name}'; expected 'open', 'closed', or 'not_planned'"
+                        )));
+                    }
+                },
             }
         }
         want_open &= st_open;
@@ -857,7 +914,7 @@ fn compile_filter_spec(
         (false, true, true) => parts.push("is:closed".to_string()),
         (false, true, false) => {
             parts.push("is:closed".to_string());
-            parts.push("reason:completed".to_string());
+            parts.push("-reason:\"not planned\"".to_string());
         }
         (false, false, true) => {
             parts.push("is:closed".to_string());
@@ -901,7 +958,7 @@ fn compile_filter_spec(
     if let Some(text) = &filter.text {
         let trimmed = text.trim();
         if !trimmed.is_empty() {
-            parts.push(trimmed.to_string());
+            parts.push(neutralize_github_text(trimmed));
         }
     }
 

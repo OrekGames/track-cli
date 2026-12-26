@@ -137,7 +137,7 @@ track -o json i s --stage todo --select key,title,status.stage
 | Strict | `--validate` | Requires schema fetch; rejects unknown fields and out-of-set values |
 | Off | `--no-validate` | Sends fields verbatim |
 
-- **YouTrack, GitHub, GitLab, Linear**: `exhaustive_fields` is strict (unknown attributes error; GitHub/GitLab allow only status/assignee via field flags).
+- **YouTrack, GitHub, GitLab, Linear**: `exhaustive_fields` is strict (unknown attributes error; on GitHub/GitLab use `--status`/`--stage`, `--assignee`, `--label`, and `--milestone` rather than `--field`, and note `canceled` maps to `closed` / `not_planned` on GitHub and `closed` on GitLab).
 - **Jira**: Unknown attributes warn rather than hard-error; known `Priority`, `Type`, and `Components` values are checked before write.
 - **`--dry-run`**: Validates against live/cached schema without writing.
 - **Post-action verification**: Ignored fields trigger `⚠ Warning:` on stderr (exit `0`). `--verbose` (`-v`) prints field diffs in text mode.

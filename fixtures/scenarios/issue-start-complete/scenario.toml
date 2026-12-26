@@ -11,27 +11,27 @@ You have access to a YouTrack instance with project DEMO.
 
 Task:
 1. Start work on issue DEMO-1 (transition to "In Progress")
-2. Start work on DEMO-2 with a custom state field "Stage" and value "Develop"
+2. Start work on DEMO-2 explicitly specifying the status name "In Progress"
 3. Complete issue DEMO-3 (transition to "Done")
-4. Complete issue DEMO-4 with a custom state "Resolved" using the "Status" field
+4. Complete issue DEMO-4 explicitly specifying the status name "Done"
 
-Use the track issue start and track issue complete commands.
+Use the track issue start and track issue complete (alias: done) commands.
 """
 default_project = "DEMO"
 cache_available = true
 context = """
-Default field for state: "State"
-This project's states: Open, In Progress, Done
-Without --state, start uses the backend default ("Develop" on YouTrack), which
-this project does not have; complete uses "Done".
-Custom fields can be specified with --field and --state flags.
+Status field for this project: "State"
+This project's states: Open (todo), In Progress (in_progress), Done (done)
+`track issue start` targets the project's default `in_progress` state ("In Progress").
+`track issue complete` (alias `done`) targets the default `done` state ("Done").
+Pass `--status "<name>"` (alias `--state`) to specify a status name explicitly.
 """
 
 [expected_outcomes]
-issue_started = { method_called = "transition_item", issue = "DEMO-1" }
-issue_started_custom = { method_called = "transition_item", issue = "DEMO-2" }
-issue_completed = { method_called = "transition_item", issue = "DEMO-3" }
-issue_completed_custom = { method_called = "transition_item", issue = "DEMO-4" }
+issue_started = { method_called = "transition_item", issue = "DEMO-1", field = "status", value = "In Progress" }
+issue_started_custom = { method_called = "transition_item", issue = "DEMO-2", field = "status", value = "In Progress" }
+issue_completed = { method_called = "transition_item", issue = "DEMO-3", field = "status", value = "Done" }
+issue_completed_custom = { method_called = "transition_item", issue = "DEMO-4", field = "status", value = "Done" }
 
 [scoring]
 min_commands = 4

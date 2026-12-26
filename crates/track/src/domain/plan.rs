@@ -228,6 +228,200 @@ impl PlanOp {
             Self::Unlink { from, .. } => vec![from.as_str()],
         }
     }
+
+    /// Return all `$ident` tokens embedded inside free-text fields (`title`, `body`, `comment`).
+    pub fn text_refs(&self) -> Vec<&str> {
+        let mut refs = Vec::new();
+        match self {
+            Self::CreateItem { title, body, .. } => {
+                refs.extend(extract_text_refs(title));
+                if let Some(body) = body {
+                    refs.extend(extract_text_refs(body));
+                }
+            }
+            Self::PatchItem { title, body, .. } => {
+                if let Some(title) = title {
+                    refs.extend(extract_text_refs(title));
+                }
+                if let Patch::Set(BodyPatch::Replace(md) | BodyPatch::Append(md)) = body {
+                    refs.extend(extract_text_refs(md));
+                }
+            }
+            Self::TransitionItem {
+                comment: Some(comment),
+                ..
+            } => {
+                refs.extend(extract_text_refs(comment));
+            }
+            Self::Comment { body, .. } => {
+                refs.extend(extract_text_refs(body));
+            }
+            _ => {}
+        }
+        refs
+    }
+
+    /// Convert a `CreateItem` variant into an untyped [`CreateWorkItem<AttributeInput>`].
+    pub fn into_create_draft(self, project_key: String) -> Option<CreateWorkItem<AttributeInput>> {
+        match self {
+            Self::CreateItem {
+                kind,
+                milestone,
+                title,
+                body,
+                status,
+                priority,
+                assignees,
+                labels,
+                parent_key,
+                attributes,
+                ..
+            } => Some(CreateWorkItem {
+                project_key,
+                kind,
+                milestone,
+                title,
+                body,
+                initial_status: status,
+                priority,
+                assignees,
+                labels,
+                parent_key,
+                attributes,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Convert a `PatchItem` variant into an untyped [`WorkItemPatch<AttributeInput>`].
+    pub fn into_patch_draft(self) -> Option<WorkItemPatch<AttributeInput>> {
+        match self {
+            Self::PatchItem {
+                title,
+                body,
+                kind,
+                milestone,
+                priority,
+                assignees,
+                labels,
+                parent_key,
+                attributes,
+                expected_version,
+                ..
+            } => Some(WorkItemPatch {
+                title,
+                body,
+                kind,
+                milestone,
+                priority,
+                assignees,
+                labels,
+                parent_key,
+                attributes,
+                expected_version,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Convert a `TransitionItem` variant into an untyped [`TransitionRequest<AttributeInput>`].
+    pub fn into_transition_draft(self) -> Option<TransitionRequest<AttributeInput>> {
+        match self {
+            Self::TransitionItem {
+                target,
+                transition_attributes,
+                comment,
+                expected_version,
+                ..
+            } => Some(TransitionRequest {
+                target,
+                transition_attributes,
+                comment,
+                expected_version,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Extract maximal `$ident` tokens (`[A-Za-z_][A-Za-z0-9_-]*`) from `text` in a single pass.
+///
+/// Escaped `$$` sequences are skipped verbatim.
+pub fn extract_text_refs(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if bytes.get(i + 1) == Some(&b'$') {
+                i += 2;
+                continue;
+            }
+            if let Some(&next) = bytes.get(i + 1)
+                && is_ref_start(next)
+            {
+                let start = i + 1;
+                let mut end = start + 1;
+                while end < bytes.len() && is_ref_continue(bytes[end]) {
+                    end += 1;
+                }
+                out.push(&text[start..end]);
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Expand `$ident` references in `text` in a single pass without re-scanning
+/// substituted values. Escaped `$$` becomes a literal `$`. Unknown `$ident`
+/// tokens are left intact.
+pub fn expand_refs_in_text(text: &str, refs: &BTreeMap<String, String>) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if bytes.get(i + 1) == Some(&b'$') {
+                out.push_str(&text[last..i]);
+                out.push('$');
+                i += 2;
+                last = i;
+                continue;
+            }
+            if let Some(&next) = bytes.get(i + 1)
+                && is_ref_start(next)
+            {
+                let start = i + 1;
+                let mut end = start + 1;
+                while end < bytes.len() && is_ref_continue(bytes[end]) {
+                    end += 1;
+                }
+                let name = &text[start..end];
+                if let Some(val) = refs.get(name) {
+                    out.push_str(&text[last..i]);
+                    out.push_str(val);
+                    last = end;
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+const fn is_ref_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+const fn is_ref_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
 /// Fully schema-resolved operation passed to [`crate::ports::BatchPort::apply_atomic`].
@@ -265,12 +459,53 @@ pub enum ResolvedPlanOp {
     },
 }
 
+/// Typed status for a [`PlanOpOutcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanOpStatus {
+    Created,
+    Reused,
+    Updated,
+    Transitioned,
+    Commented,
+    Linked,
+    Unlinked,
+    Deleted,
+    Planned,
+    Skipped,
+    Failed,
+}
+
+impl PlanOpStatus {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Reused => "reused",
+            Self::Updated => "updated",
+            Self::Transitioned => "transitioned",
+            Self::Commented => "commented",
+            Self::Linked => "linked",
+            Self::Unlinked => "unlinked",
+            Self::Deleted => "deleted",
+            Self::Planned => "planned",
+            Self::Skipped => "skipped",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for PlanOpStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Execution outcome for a single operation in a declarative plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanOpOutcome {
     pub index: usize,
     pub op: String,
-    pub status: String,
+    pub status: PlanOpStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "ref")]
@@ -421,6 +656,41 @@ mod tests {
         assert_eq!(
             spec.query,
             DedupeQuery::Native("project: PROJ #Unresolved".into())
+        );
+    }
+
+    #[test]
+    fn text_ref_scanner_handles_boundaries_escapes_and_single_pass() {
+        let refs = BTreeMap::from([
+            ("task1".into(), "PROJ-1".into()),
+            ("task10".into(), "PROJ-10".into()),
+            ("dry".into(), "<dry-run:$task1>".into()),
+        ]);
+
+        assert_eq!(
+            extract_text_refs("See $task1, $task10, $task_dir, $$escaped, $100, and $."),
+            vec!["task1", "task10", "task_dir"]
+        );
+        assert_eq!(
+            expand_refs_in_text(
+                "See $task1, $task10, $task_dir, $$task1, $100, $dry.",
+                &refs
+            ),
+            "See PROJ-1, PROJ-10, $task_dir, $task1, $100, <dry-run:$task1>."
+        );
+    }
+
+    #[test]
+    fn plan_op_status_serde_and_display() {
+        assert_eq!(PlanOpStatus::Created.as_str(), "created");
+        assert_eq!(PlanOpStatus::Failed.to_string(), "failed");
+        assert_eq!(
+            serde_json::to_string(&PlanOpStatus::Transitioned).unwrap(),
+            r#""transitioned""#
+        );
+        assert_eq!(
+            serde_json::from_str::<PlanOpStatus>(r#""reused""#).unwrap(),
+            PlanOpStatus::Reused
         );
     }
 }

@@ -577,20 +577,20 @@ track field list
 track field create "Priority" -t enum
 
 # Create field with values and attach to project (convenience command)
-track field new "Sprint Phase" -t enum -p PROJ -v "Planning,Development,Testing,Done"
+track field new "Sprint Phase" -t enum -p PROJ --values "Planning,Development,Testing,Done"
 
 # For state fields with resolved markers
-track field new "Bug Status" -t state -p PROJ -v "Open,In Progress,Fixed,Closed" --resolved "Fixed,Closed"
+track field new "Bug Status" -t state -p PROJ --values "Open,In Progress,Fixed,Closed" --resolved "Fixed,Closed"
 
 # List bundles by type
 track bundle list -t enum
 track bundle list -t state
 
 # Create a bundle with values
-track bundle create "Priority Levels" -t enum -v "Low,Medium,High,Critical"
+track bundle create "Priority Levels" -t enum --values "Low,Medium,High,Critical"
 
 # Add value to existing bundle
-track bundle add-value <bundle-id> -t enum -v "Urgent"
+track bundle add-value <bundle-id> -t enum --value "Urgent"
 
 # Attach a field to a project
 track project attach-field PROJ -f <field-id> --bundle <bundle-id>
@@ -968,7 +968,7 @@ The exit code says what kind of failure it was:
 | 0 | Success (a write the tracker only partly applied still exits 0, with a warning on stderr) | |
 | 1 | Any other failure | `api`, `parse`, `io`, `pagination_stalled`, `error` |
 | 2 | The command line did not parse | (clap's own message) |
-| 3 | Not found | `issue_not_found`, `project_not_found`, `not_found`, `template_not_found`, `unknown_topic` |
+| 3 | Not found | `item_not_found`, `project_not_found`, `not_found`, `template_not_found`, `unknown_topic` |
 | 4 | Not allowed or not set up | `auth`, `permission`, `not_configured`, `token_refused` |
 | 5 | Refused as given: fix the command | `unknown_field`, `invalid_value`, `read_only_field`, `invalid_state`, `invalid_input`, `select_no_match`, `unsupported`, `conflict` |
 | 6 | Some items of a batch failed | `partial_failure` |
@@ -979,7 +979,7 @@ The exit code says what kind of failure it was:
 |------|---------|
 | `auth` | The token was rejected |
 | `permission` | The token is valid but may not do this |
-| `issue_not_found`, `project_not_found`, `not_found` | No such issue, project or other resource (or the token cannot see it). `project_not_found` names the closest cached project key |
+| `item_not_found`, `project_not_found`, `not_found` | No such issue, project or other resource (or the token cannot see it). `project_not_found` names the closest cached project key |
 | `unknown_field`, `invalid_value`, `read_only_field` | Field validation failed; the message lists what is valid |
 | `invalid_state` | `issue start` / `complete` asked for a state the project does not have |
 | `template_not_found` | No such `-T` template, or it does not apply to this project |

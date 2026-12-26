@@ -195,7 +195,9 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Run clippy
-        run: cargo clippy --workspace --all-features -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --package track --lib --bins --no-default-features -- -D warnings
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -393,7 +395,7 @@ jobs:
             ### Install from Source
 
             ```bash
-            cargo install --git https://github.com/${{ github.repository }} --tag v${{ needs.detect-release.outputs.version }} track
+            cargo install --git https://github.com/${{ github.repository }} --tag v${{ needs.detect-release.outputs.version }} --no-default-features track
             ```
 
             ### Homebrew (macOS and Linux)
@@ -405,7 +407,7 @@ jobs:
 
             ### Shell Completions
 
-            Shell completions (bash, zsh, fish) are included in the macOS and Linux x86_64 archives, and installed automatically via Homebrew.
+            Shell completions (bash, zsh, fish) are included in the macOS, Linux x86_64, and Linux ARM64 archives, and installed automatically via Homebrew.
 
             ## Verification
 

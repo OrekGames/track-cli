@@ -26,14 +26,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
 echo "Building track CLI in release mode..."
-cargo build --release
+(cd "$PROJECT_DIR" && cargo build --release --no-default-features --package track)
 
 echo "Creating install directory: $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR"
 mkdir -p "$DOCS_DIR"
 
 echo "Copying binary to $INSTALL_DIR/$BINARY_NAME"
-cp "target/release/$BINARY_NAME" "$INSTALL_DIR/$BINARY_NAME"
+cp "$PROJECT_DIR/target/release/$BINARY_NAME" "$INSTALL_DIR/$BINARY_NAME"
 chmod +x "$INSTALL_DIR/$BINARY_NAME"
 
 # On macOS, re-sign the binary to fix code signature after copying
@@ -95,6 +95,7 @@ if [[ ! -f "$GLOBAL_CONFIG" ]]; then
 # email = "you@example.com"
 # token = "your-api-token"
 TOML
+    chmod 600 "$GLOBAL_CONFIG"
 else
     echo ""
     echo "Global config already exists: $GLOBAL_CONFIG (skipped)"

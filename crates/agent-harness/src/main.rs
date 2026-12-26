@@ -144,7 +144,7 @@ enum Commands {
         #[arg(long, default_value_t = 70)]
         min_score: u8,
 
-        /// Fail unless all expected outcomes were achieved
+        /// Fail unless all expected outcomes were achieved (always enforced; kept for compatibility)
         #[arg(long)]
         strict: bool,
 
@@ -299,9 +299,9 @@ fn main() -> Result<()> {
         Commands::Evaluate {
             scenario,
             min_score,
-            strict,
+            strict: _,
             format,
-        } => eval_cli::evaluate_scenario(&scenario, min_score, strict, format),
+        } => eval_cli::evaluate_scenario(&scenario, min_score, format),
 
         Commands::EvaluateAll {
             path,
@@ -435,29 +435,7 @@ fn run_scenario(
                 usage.tool_output_bytes
             );
 
-            // Outcomes
-            println!("\n{}:", "Expected Outcomes".white().bold());
-            for outcome in &eval_result.outcomes {
-                let icon = if outcome.achieved {
-                    "✓".green()
-                } else {
-                    "✗".red()
-                };
-                println!("  {} {}", icon, outcome.name);
-                if !outcome.achieved {
-                    println!("    Expected: {}", outcome.expected.dimmed());
-                    println!("    Actual:   {}", outcome.actual.yellow());
-                }
-            }
-
-            // Suggestions
-            if !eval_result.suggestions.is_empty() {
-                println!("\n{}:", "Suggestions".white().bold());
-                for suggestion in &eval_result.suggestions {
-                    println!("  • {}", suggestion.yellow());
-                }
-            }
-
+            eval_cli::print_outcomes_and_suggestions(&eval_result);
             println!();
         }
     }
@@ -512,49 +490,39 @@ fn run_agent_session(
     // Held until the session ends, then removed.
     let (_cache_dir, run) = prepare_run(&scenario_path, &scenario, options.context)?;
 
+    if matches!(provider, Provider::Anthropic) {
+        let api_key =
+            api_key.context("API key required. Set ANTHROPIC_API_KEY or use --api-key")?;
+        return runner::SessionRunner::new(
+            scenario_path,
+            scenario,
+            run,
+            api_key.to_string(),
+            model.unwrap_or(DEFAULT_ANTHROPIC_MODEL).to_string(),
+            max_turns,
+            verbose,
+        )
+        .run();
+    }
+
+    let config = runner::RunnerConfig {
+        scenario_path,
+        scenario,
+        run,
+        max_turns,
+        verbose,
+    };
     match provider {
-        Provider::Anthropic => {
-            let api_key =
-                api_key.context("API key required. Set ANTHROPIC_API_KEY or use --api-key")?;
-            runner::SessionRunner::new(
-                scenario_path,
-                scenario,
-                run,
-                api_key.to_string(),
-                model.unwrap_or(DEFAULT_ANTHROPIC_MODEL).to_string(),
-                max_turns,
-                verbose,
-            )
-            .run()
-        }
-        Provider::ClaudeCode => claude_code::run_claude_code(&claude_code::ClaudeCodeConfig {
-            scenario_path,
-            scenario,
-            run,
-            max_turns,
-            verbose,
-        }),
-        Provider::CopilotCli => copilot_cli::run_copilot_cli(&copilot_cli::CopilotCliConfig {
-            scenario_path,
-            scenario,
-            run,
-            max_turns,
-            verbose,
-            copilot_mode: copilot_cli::CopilotMode::Suggest,
-        }),
-        Provider::Gemini => gemini_runner::run_gemini(&gemini_runner::GeminiRunnerConfig {
-            scenario_path,
-            scenario,
-            run,
-            max_turns,
-            verbose,
-        }),
+        Provider::Anthropic => unreachable!(),
+        Provider::ClaudeCode => claude_code::run_claude_code(&config),
+        Provider::CopilotCli => copilot_cli::run_copilot_cli(&config),
+        Provider::Gemini => gemini_runner::run_gemini(&config),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_all_scenarios(
-    path: &PathBuf,
+    path: &std::path::Path,
     provider: Provider,
     model: Option<String>,
     max_turns: usize,
@@ -571,18 +539,7 @@ fn run_all_scenarios(
         ));
     }
 
-    let entries = std::fs::read_dir(path)?;
-    let mut scenarios: Vec<(PathBuf, Scenario)> = Vec::new();
-
-    for entry in entries.flatten() {
-        let scenario_file = entry.path().join("scenario.toml");
-        if scenario_file.exists()
-            && let Ok(scenario) = Scenario::load(&scenario_file)
-        {
-            scenarios.push((entry.path(), scenario));
-        }
-    }
-
+    let scenarios = eval_cli::discover_scenarios(path)?;
     if scenarios.is_empty() {
         return Err(anyhow::anyhow!("No scenarios found in {}", path.display()));
     }
@@ -665,46 +622,7 @@ fn run_all_scenarios(
         }
     }
 
-    // Final summary
-    match format {
-        OutputFormat::Json => {
-            let passed_count = results
-                .iter()
-                .filter(|r| r["passed"].as_bool().unwrap_or(false))
-                .count();
-            let output = serde_json::json!({
-                "all_passed": all_passed,
-                "total": results.len(),
-                "passed": passed_count,
-                "failed": results.len() - passed_count,
-                "results": results,
-            });
-            println!("{}", serde_json::to_string_pretty(&output)?);
-        }
-        OutputFormat::Text => {
-            println!("\n{}", "─".repeat(60));
-            let passed_count = results
-                .iter()
-                .filter(|r| r["passed"].as_bool().unwrap_or(false))
-                .count();
-            if all_passed {
-                println!(
-                    "  {} {}/{} scenarios passed",
-                    "✓".green().bold(),
-                    passed_count,
-                    results.len()
-                );
-            } else {
-                println!(
-                    "  {} {}/{} scenarios passed",
-                    "✗".red().bold(),
-                    passed_count,
-                    results.len()
-                );
-            }
-            println!();
-        }
-    }
+    eval_cli::print_batch_summary("Run Summary", &results, all_passed, format)?;
 
     if !all_passed {
         std::process::exit(1);

@@ -2,16 +2,22 @@
 
 pub mod adapters;
 pub mod app;
-pub mod cli;
-pub mod color;
-pub mod commands;
-pub mod config;
+pub(crate) mod cli;
+pub(crate) mod color;
+pub(crate) mod commands;
+pub(crate) mod config;
 pub mod domain;
-pub mod errors;
-pub mod fsutil;
-pub mod output;
+mod entrypoint;
+pub(crate) mod errors;
+pub(crate) mod fsutil;
+pub(crate) mod output;
 pub mod ports;
-pub mod token_guard;
+pub(crate) mod token_guard;
+
+pub use entrypoint::cli_main;
 
 #[cfg(feature = "mock")]
 pub use adapters::mock;
+
+#[cfg(any(test, feature = "mock"))]
+pub use adapters::test_http;

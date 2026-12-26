@@ -5,7 +5,6 @@
 //! and sequential execution with `0600` FNV-1a checksummed `ResumeJournal`.
 
 use super::items::{ExecMode, TransitionDraft, WorkItemDraft, WorkItemPatchDraft, WorkItemService};
-use super::lookup::SchemaLookup;
 use super::search::validate_filter_against_caps;
 use super::{AppContext, ValidationMode};
 use crate::domain::*;
@@ -59,6 +58,11 @@ impl<'a> PlanApplyService<'a> {
 
     /// Verify every `$ref` is defined before use and ref names are unique.
     pub fn validate_ref_order(plan: &DeclarativePlan) -> Result<(), (usize, &'static str, String)> {
+        let all_defined: BTreeSet<&str> = plan
+            .operations
+            .iter()
+            .filter_map(PlanOp::defined_ref)
+            .collect();
         let mut defined: BTreeSet<String> = BTreeSet::new();
 
         for (idx, op) in plan.operations.iter().enumerate() {
@@ -74,6 +78,16 @@ impl<'a> PlanApplyService<'a> {
                             format!("Reference '${ref_name}' used before it is defined"),
                         ));
                     }
+                }
+            }
+
+            for ref_name in op.text_refs() {
+                if all_defined.contains(ref_name) && !defined.contains(ref_name) {
+                    return Err((
+                        idx,
+                        op.op_name(),
+                        format!("Reference '${ref_name}' used before it is defined"),
+                    ));
                 }
             }
 
@@ -226,31 +240,24 @@ impl<'a> PlanApplyService<'a> {
             )
         });
 
+        let exec_ctx = self.ctx.clone_with_defaults(
+            plan.defaults
+                .project
+                .clone()
+                .or_else(|| self.ctx.default_project.clone()),
+            effective_validation,
+        );
+        let item_svc = WorkItemService::new(&exec_ctx);
+
         // Delegate to atomic BatchPort when available, live, non-resuming, and no interactive dedupe probes.
         if !opts.dry_run
             && opts.resume_path.is_none()
             && !has_dedupe
             && let Some(batch) = self.ctx.backend.as_batch()
         {
-            return self.execute_atomic(&plan, batch, effective_validation);
+            return self.execute_atomic(&plan, batch, &exec_ctx, &item_svc);
         }
 
-        let exec_ctx = AppContext {
-            backend: self.ctx.backend,
-            cache: self.ctx.cache,
-            backend_name: self.ctx.backend_name.clone(),
-            base_url: self.ctx.base_url.clone(),
-            scope: self.ctx.scope.clone(),
-            default_project: plan
-                .defaults
-                .project
-                .clone()
-                .or_else(|| self.ctx.default_project.clone()),
-            workflow_pack: self.ctx.workflow_pack.clone(),
-            use_cache: self.ctx.use_cache,
-            validation_mode: effective_validation,
-        };
-        let item_svc = WorkItemService::new(&exec_ctx);
         let mode = if opts.dry_run {
             ExecMode::DryRun
         } else {
@@ -258,19 +265,20 @@ impl<'a> PlanApplyService<'a> {
         };
 
         let mut results: Vec<PlanOpOutcome> = Vec::with_capacity(plan.operations.len());
+        let mut ref_projects: BTreeMap<String, String> = BTreeMap::new();
         let mut all_ok = true;
 
         for (idx, op) in plan.operations.iter().enumerate() {
             if journal.completed.contains(&idx) {
                 if let Some(prev) = journal.results.iter().find(|r| r.index == idx) {
                     let mut skipped = prev.clone();
-                    skipped.status = "skipped".to_string();
+                    skipped.status = PlanOpStatus::Skipped;
                     results.push(skipped);
                 } else {
                     results.push(PlanOpOutcome {
                         index: idx,
                         op: op.op_name().to_string(),
-                        status: "skipped".to_string(),
+                        status: PlanOpStatus::Skipped,
                         key: None,
                         ref_name: op.defined_ref().map(str::to_string),
                         error: None,
@@ -280,25 +288,27 @@ impl<'a> PlanApplyService<'a> {
                 continue;
             }
 
-            let outcome =
-                self.run_single_op(&exec_ctx, &item_svc, idx, op, &mut journal.refs, mode);
+            let outcome = self.run_single_op(
+                &exec_ctx,
+                &item_svc,
+                idx,
+                op,
+                &mut journal.refs,
+                &mut ref_projects,
+                mode,
+            );
 
-            let failed = outcome.status == "failed";
+            let failed = outcome.status == PlanOpStatus::Failed;
             results.push(outcome.clone());
 
             if failed {
                 all_ok = false;
-                if let Some(ref resume_path) = opts.resume_path
-                    && !opts.dry_run
-                {
-                    journal.results = results.clone();
-                    let _ = save_resume_journal(resume_path, &journal);
-                }
                 break;
             }
 
             if !opts.dry_run {
                 journal.completed.insert(idx);
+                journal.results.retain(|r| r.index != idx);
                 journal.results.push(outcome);
                 if let Some(ref resume_path) = opts.resume_path {
                     save_resume_journal(resume_path, &journal)?;
@@ -321,30 +331,37 @@ impl<'a> PlanApplyService<'a> {
         &self,
         plan: &DeclarativePlan,
         batch: &dyn BatchPort,
-        validation_mode: ValidationMode,
+        exec_ctx: &AppContext<'_>,
+        item_svc: &WorkItemService<'_>,
     ) -> DomainResult<PlanOutput> {
-        let lookup = self.ctx.lookup();
-        let default_project = plan
-            .defaults
-            .project
-            .as_deref()
-            .or(self.ctx.default_project.as_deref());
+        let empty_refs = BTreeMap::new();
+        let mut ref_projects: BTreeMap<String, String> = BTreeMap::new();
         let mut resolved_ops = Vec::with_capacity(plan.operations.len());
 
-        for op in &plan.operations {
-            resolved_ops.push(resolve_plan_op_for_batch(
-                op,
-                default_project,
-                &lookup,
-                validation_mode,
-            )?);
+        for (idx, op) in plan.operations.iter().enumerate() {
+            match resolve_plan_op_for_batch(op, exec_ctx, item_svc, &empty_refs, &mut ref_projects)
+            {
+                Ok(resolved) => resolved_ops.push(resolved),
+                Err(err @ (DomainError::Validation(_) | DomainError::InvalidInput(_))) => {
+                    return Ok(preflight_failure_output(
+                        plan,
+                        false,
+                        false,
+                        BTreeMap::new(),
+                        idx,
+                        op.op_name(),
+                        err.to_string(),
+                    ));
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         let results = batch.apply_atomic(&resolved_ops)?;
         let mut refs = BTreeMap::new();
         let mut success = true;
         for outcome in &results {
-            if outcome.status == "failed" {
+            if outcome.status == PlanOpStatus::Failed {
                 success = false;
             }
             if let (Some(r), Some(k)) = (&outcome.ref_name, &outcome.key) {
@@ -362,6 +379,7 @@ impl<'a> PlanApplyService<'a> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_single_op(
         &self,
         exec_ctx: &AppContext<'_>,
@@ -369,6 +387,7 @@ impl<'a> PlanApplyService<'a> {
         index: usize,
         op: &PlanOp,
         refs: &mut BTreeMap<String, String>,
+        ref_projects: &mut BTreeMap<String, String>,
         mode: ExecMode,
     ) -> PlanOpOutcome {
         let op_name = op.op_name().to_string();
@@ -390,8 +409,8 @@ impl<'a> PlanApplyService<'a> {
                 attributes,
                 dedupe,
             } => {
-                let project_key = match project.as_deref().or(exec_ctx.default_project.as_deref()) {
-                    Some(p) => p.to_string(),
+                let raw_project = match project.as_deref().or(exec_ctx.default_project.as_deref()) {
+                    Some(p) => p,
                     None => {
                         return failed_outcome(
                             index,
@@ -402,17 +421,69 @@ impl<'a> PlanApplyService<'a> {
                     }
                 };
 
-                // Dedupe check before creating
+                let project_key = match exec_ctx.lookup().resolve_project_key(raw_project) {
+                    Ok(k) => k,
+                    Err(err) => {
+                        return failed_outcome(index, &op_name, defined_ref, err.to_string());
+                    }
+                };
+
+                let resolved_parent =
+                    match parent_key.as_deref().map(|p| resolve_ref(p, refs, mode)) {
+                        Some(Ok(v)) => Some(v),
+                        Some(Err(e)) => return failed_outcome(index, &op_name, defined_ref, e),
+                        None => None,
+                    };
+
+                let draft = WorkItemDraft {
+                    project_key: project_key.clone(),
+                    kind: kind.clone(),
+                    milestone: milestone.clone(),
+                    title: expand_refs_in_text(title, refs),
+                    body: body.as_deref().map(|b| expand_refs_in_text(b, refs)),
+                    initial_status: status.clone(),
+                    priority: priority.clone(),
+                    assignees: assignees.clone(),
+                    labels: labels.clone(),
+                    parent_key: resolved_parent,
+                    attributes: attributes.clone(),
+                };
+
+                // Validate and coerce against schema before running any live dedupe query.
+                let (cmd, schema, warnings) = match item_svc.prepare_create(&draft) {
+                    Ok(prepared) => prepared,
+                    Err(err) => {
+                        return failed_outcome(index, &op_name, defined_ref, err.to_string());
+                    }
+                };
+
+                if mode == ExecMode::DryRun {
+                    if let Some(r) = ref_name {
+                        refs.insert(r.clone(), format!("<dry-run:{r}>"));
+                        ref_projects.insert(r.clone(), cmd.project_key.clone());
+                    }
+                    return PlanOpOutcome {
+                        index,
+                        op: op_name,
+                        status: PlanOpStatus::Planned,
+                        key: None,
+                        ref_name: defined_ref,
+                        error: None,
+                        warnings,
+                    };
+                }
+
+                // Live dedupe check before creating
                 if let Some(d) = dedupe {
                     let query = match &d.query {
                         DedupeQuery::Native(raw) => QueryInput::Native {
                             query: raw.clone(),
-                            project: Some(project_key.clone()),
+                            project: Some(cmd.project_key.clone()),
                         },
                         DedupeQuery::Filter(spec) => {
                             let mut s = (**spec).clone();
                             if s.project.is_none() {
-                                s.project = Some(project_key.clone());
+                                s.project = Some(cmd.project_key.clone());
                             }
                             QueryInput::Filter(Box::new(s))
                         }
@@ -431,17 +502,19 @@ impl<'a> PlanApplyService<'a> {
                         }
                         Ok(page) if !page.items.is_empty() => {
                             let reused_key = page.items[0].key.clone();
+                            let reused_proj = page.items[0].project.key.clone();
                             if let Some(r) = ref_name {
                                 refs.insert(r.clone(), reused_key.clone());
+                                ref_projects.insert(r.clone(), reused_proj);
                             }
                             return PlanOpOutcome {
                                 index,
                                 op: op_name,
-                                status: "reused".to_string(),
+                                status: PlanOpStatus::Reused,
                                 key: Some(reused_key),
                                 ref_name: defined_ref,
                                 error: None,
-                                warnings: vec![],
+                                warnings,
                             };
                         }
                         Ok(_) => {}
@@ -451,42 +524,24 @@ impl<'a> PlanApplyService<'a> {
                     }
                 }
 
-                let resolved_parent =
-                    match parent_key.as_deref().map(|p| resolve_ref(p, refs, mode)) {
-                        Some(Ok(v)) => Some(v),
-                        Some(Err(e)) => return failed_outcome(index, &op_name, defined_ref, e),
-                        None => None,
-                    };
-
-                let draft = WorkItemDraft {
-                    project_key,
-                    kind: kind.clone(),
-                    milestone: milestone.clone(),
-                    title: expand_refs_in_text(title, refs),
-                    body: body.as_deref().map(|b| expand_refs_in_text(b, refs)),
-                    initial_status: status.clone(),
-                    priority: priority.clone(),
-                    assignees: assignees.clone(),
-                    labels: labels.clone(),
-                    parent_key: resolved_parent,
-                    attributes: attributes.clone(),
-                };
-
-                match item_svc.create(&draft, mode) {
+                match item_svc.execute_prepared_create(&cmd, schema.as_deref(), warnings) {
                     Ok(receipt) => {
                         let key = receipt.item.as_ref().map(|i| i.key.clone());
                         if let Some(r) = ref_name {
-                            let ref_val = key.clone().unwrap_or_else(|| format!("<dry-run:${r}>"));
-                            refs.insert(r.clone(), ref_val);
+                            if let Some(ref k) = key {
+                                refs.insert(r.clone(), k.clone());
+                            }
+                            let proj = receipt
+                                .item
+                                .as_ref()
+                                .map(|i| i.project.key.clone())
+                                .unwrap_or_else(|| cmd.project_key.clone());
+                            ref_projects.insert(r.clone(), proj);
                         }
                         PlanOpOutcome {
                             index,
                             op: op_name,
-                            status: if mode == ExecMode::DryRun {
-                                "planned".to_string()
-                            } else {
-                                "created".to_string()
-                            },
+                            status: PlanOpStatus::Created,
                             key,
                             ref_name: defined_ref,
                             error: None,
@@ -513,17 +568,11 @@ impl<'a> PlanApplyService<'a> {
                     Ok(k) => k,
                     Err(e) => return failed_outcome(index, &op_name, None, e),
                 };
+                let project_hint = item
+                    .strip_prefix('$')
+                    .and_then(|r| ref_projects.get(r).map(String::as_str));
 
-                let expanded_body = match body {
-                    Patch::Unchanged => Patch::Unchanged,
-                    Patch::Clear => Patch::Clear,
-                    Patch::Set(BodyPatch::Replace(md)) => {
-                        Patch::Set(BodyPatch::Replace(expand_refs_in_text(md, refs)))
-                    }
-                    Patch::Set(BodyPatch::Append(md)) => {
-                        Patch::Set(BodyPatch::Append(expand_refs_in_text(md, refs)))
-                    }
-                };
+                let expanded_body = expand_body_patch(body, refs);
                 let resolved_parent = match parent_key {
                     Patch::Unchanged => Patch::Unchanged,
                     Patch::Clear => Patch::Clear,
@@ -546,30 +595,25 @@ impl<'a> PlanApplyService<'a> {
                     expected_version: expected_version.clone(),
                 };
 
-                match item_svc.update_and_transition(
-                    std::slice::from_ref(&target_key),
+                match item_svc.update_one_with_hint(
+                    &target_key,
                     Some(&draft),
                     None,
                     mode,
+                    project_hint,
                 ) {
-                    Ok(summary) => match summary.outcomes.into_iter().next() {
-                        Some(o) => match o.result {
-                            Ok(receipt) => PlanOpOutcome {
-                                index,
-                                op: op_name,
-                                status: if mode == ExecMode::DryRun {
-                                    "planned".to_string()
-                                } else {
-                                    "updated".to_string()
-                                },
-                                key: Some(target_key),
-                                ref_name: None,
-                                error: None,
-                                warnings: receipt.warnings,
-                            },
-                            Err(e) => failed_outcome(index, &op_name, None, e.message),
+                    Ok(receipt) => PlanOpOutcome {
+                        index,
+                        op: op_name,
+                        status: if mode == ExecMode::DryRun {
+                            PlanOpStatus::Planned
+                        } else {
+                            PlanOpStatus::Updated
                         },
-                        None => failed_outcome(index, &op_name, None, "no outcome returned"),
+                        key: Some(target_key),
+                        ref_name: None,
+                        error: None,
+                        warnings: receipt.warnings,
                     },
                     Err(err) => failed_outcome(index, &op_name, None, err.to_string()),
                 }
@@ -585,6 +629,9 @@ impl<'a> PlanApplyService<'a> {
                     Ok(k) => k,
                     Err(e) => return failed_outcome(index, &op_name, None, e),
                 };
+                let project_hint = item
+                    .strip_prefix('$')
+                    .and_then(|r| ref_projects.get(r).map(String::as_str));
                 let draft = TransitionDraft {
                     target: target.clone(),
                     transition_attributes: transition_attributes.clone(),
@@ -592,30 +639,25 @@ impl<'a> PlanApplyService<'a> {
                     expected_version: expected_version.clone(),
                 };
 
-                match item_svc.update_and_transition(
-                    std::slice::from_ref(&target_key),
+                match item_svc.update_one_with_hint(
+                    &target_key,
                     None,
                     Some(&draft),
                     mode,
+                    project_hint,
                 ) {
-                    Ok(summary) => match summary.outcomes.into_iter().next() {
-                        Some(o) => match o.result {
-                            Ok(receipt) => PlanOpOutcome {
-                                index,
-                                op: op_name,
-                                status: if mode == ExecMode::DryRun {
-                                    "planned".to_string()
-                                } else {
-                                    "transitioned".to_string()
-                                },
-                                key: Some(target_key),
-                                ref_name: None,
-                                error: None,
-                                warnings: receipt.warnings,
-                            },
-                            Err(e) => failed_outcome(index, &op_name, None, e.message),
+                    Ok(receipt) => PlanOpOutcome {
+                        index,
+                        op: op_name,
+                        status: if mode == ExecMode::DryRun {
+                            PlanOpStatus::Planned
+                        } else {
+                            PlanOpStatus::Transitioned
                         },
-                        None => failed_outcome(index, &op_name, None, "no outcome returned"),
+                        key: Some(target_key),
+                        ref_name: None,
+                        error: None,
+                        warnings: receipt.warnings,
                     },
                     Err(err) => failed_outcome(index, &op_name, None, err.to_string()),
                 }
@@ -629,7 +671,7 @@ impl<'a> PlanApplyService<'a> {
                     return PlanOpOutcome {
                         index,
                         op: op_name,
-                        status: "planned".to_string(),
+                        status: PlanOpStatus::Planned,
                         key: Some(target_key),
                         ref_name: None,
                         error: None,
@@ -641,7 +683,7 @@ impl<'a> PlanApplyService<'a> {
                     Ok(_) => PlanOpOutcome {
                         index,
                         op: op_name,
-                        status: "commented".to_string(),
+                        status: PlanOpStatus::Commented,
                         key: Some(target_key),
                         ref_name: None,
                         error: None,
@@ -663,7 +705,7 @@ impl<'a> PlanApplyService<'a> {
                     return PlanOpOutcome {
                         index,
                         op: op_name,
-                        status: "planned".to_string(),
+                        status: PlanOpStatus::Planned,
                         key: Some(from_key),
                         ref_name: None,
                         error: None,
@@ -677,7 +719,7 @@ impl<'a> PlanApplyService<'a> {
                     Ok(()) => PlanOpOutcome {
                         index,
                         op: op_name,
-                        status: "linked".to_string(),
+                        status: PlanOpStatus::Linked,
                         key: Some(from_key),
                         ref_name: None,
                         error: None,
@@ -695,7 +737,7 @@ impl<'a> PlanApplyService<'a> {
                     return PlanOpOutcome {
                         index,
                         op: op_name,
-                        status: "planned".to_string(),
+                        status: PlanOpStatus::Planned,
                         key: Some(from_key),
                         ref_name: None,
                         error: None,
@@ -709,7 +751,7 @@ impl<'a> PlanApplyService<'a> {
                     Ok(()) => PlanOpOutcome {
                         index,
                         op: op_name,
-                        status: "unlinked".to_string(),
+                        status: PlanOpStatus::Unlinked,
                         key: Some(from_key),
                         ref_name: None,
                         error: None,
@@ -727,7 +769,7 @@ impl<'a> PlanApplyService<'a> {
                     return PlanOpOutcome {
                         index,
                         op: op_name,
-                        status: "planned".to_string(),
+                        status: PlanOpStatus::Planned,
                         key: Some(target_key),
                         ref_name: None,
                         error: None,
@@ -738,7 +780,7 @@ impl<'a> PlanApplyService<'a> {
                     Ok(()) => PlanOpOutcome {
                         index,
                         op: op_name,
-                        status: "deleted".to_string(),
+                        status: PlanOpStatus::Deleted,
                         key: Some(target_key),
                         ref_name: None,
                         error: None,
@@ -747,6 +789,19 @@ impl<'a> PlanApplyService<'a> {
                     Err(err) => failed_outcome(index, &op_name, None, err.to_string()),
                 }
             }
+        }
+    }
+}
+
+fn expand_body_patch(body: &Patch<BodyPatch>, refs: &BTreeMap<String, String>) -> Patch<BodyPatch> {
+    match body {
+        Patch::Unchanged => Patch::Unchanged,
+        Patch::Clear => Patch::Clear,
+        Patch::Set(BodyPatch::Replace(md)) => {
+            Patch::Set(BodyPatch::Replace(expand_refs_in_text(md, refs)))
+        }
+        Patch::Set(BodyPatch::Append(md)) => {
+            Patch::Set(BodyPatch::Append(expand_refs_in_text(md, refs)))
         }
     }
 }
@@ -769,22 +824,12 @@ fn resolve_ref(
     }
 }
 
-fn expand_refs_in_text(text: &str, refs: &BTreeMap<String, String>) -> String {
-    let mut out = text.to_string();
-    // Replace longer ref names first so `$task10` isn't partially matched by `$task1`.
-    let mut entries: Vec<(&String, &String)> = refs.iter().collect();
-    entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-    for (name, key) in entries {
-        out = out.replace(&format!("${name}"), key);
-    }
-    out
-}
-
 fn resolve_plan_op_for_batch(
     op: &PlanOp,
-    default_project: Option<&str>,
-    lookup: &SchemaLookup<'_>,
-    mode: ValidationMode,
+    exec_ctx: &AppContext<'_>,
+    item_svc: &WorkItemService<'_>,
+    refs: &BTreeMap<String, String>,
+    ref_projects: &mut BTreeMap<String, String>,
 ) -> DomainResult<ResolvedPlanOp> {
     match op {
         PlanOp::CreateItem {
@@ -802,42 +847,34 @@ fn resolve_plan_op_for_batch(
             attributes,
             ..
         } => {
-            let pkey = project.as_deref().or(default_project).ok_or_else(|| {
-                DomainError::InvalidInput(
-                    "create_item requires 'project' or defaults.project".into(),
-                )
-            })?;
-            let resolved_pkey = lookup.resolve_project_key(pkey)?;
-            let attrs = if attributes.is_empty() && mode == ValidationMode::Off {
-                BTreeMap::new()
-            } else {
-                let schema = lookup.schema(&resolved_pkey)?;
-                let (coerced, report) = SchemaLookup::coerce_and_validate_attributes(
-                    &schema,
-                    kind.as_deref(),
-                    attributes,
-                    mode,
-                );
-                if !report.is_ok() {
-                    return Err(DomainError::Validation(report));
-                }
-                coerced
+            let pkey = project
+                .as_deref()
+                .or(exec_ctx.default_project.as_deref())
+                .ok_or_else(|| {
+                    DomainError::InvalidInput(
+                        "create_item requires 'project' or defaults.project".into(),
+                    )
+                })?;
+            let draft = WorkItemDraft {
+                project_key: pkey.to_string(),
+                kind: kind.clone(),
+                milestone: milestone.clone(),
+                title: expand_refs_in_text(title, refs),
+                body: body.as_deref().map(|b| expand_refs_in_text(b, refs)),
+                initial_status: status.clone(),
+                priority: priority.clone(),
+                assignees: assignees.clone(),
+                labels: labels.clone(),
+                parent_key: parent_key.clone(),
+                attributes: attributes.clone(),
             };
+            let (command, _, _) = item_svc.prepare_create(&draft)?;
+            if let Some(r) = ref_name {
+                ref_projects.insert(r.clone(), command.project_key.clone());
+            }
             Ok(ResolvedPlanOp::CreateItem {
                 ref_name: ref_name.clone(),
-                command: CreateWorkItem {
-                    project_key: resolved_pkey,
-                    kind: kind.clone(),
-                    milestone: milestone.clone(),
-                    title: title.clone(),
-                    body: body.clone(),
-                    initial_status: status.clone(),
-                    priority: priority.clone(),
-                    assignees: assignees.clone(),
-                    labels: labels.clone(),
-                    parent_key: parent_key.clone(),
-                    attributes: attrs,
-                },
+                command,
             })
         }
         PlanOp::PatchItem {
@@ -853,23 +890,36 @@ fn resolve_plan_op_for_batch(
             attributes,
             expected_version,
         } => {
-            let attrs = attributes
-                .iter()
-                .map(|(k, v)| (k.clone(), v.as_ref().map(untyped_to_attr)))
-                .collect();
+            let project_hint = item
+                .strip_prefix('$')
+                .and_then(|r| ref_projects.get(r).map(String::as_str));
+            let draft = WorkItemPatchDraft {
+                title: title.as_deref().map(|t| expand_refs_in_text(t, refs)),
+                body: expand_body_patch(body, refs),
+                kind: kind.clone(),
+                milestone: milestone.clone(),
+                priority: priority.clone(),
+                assignees: assignees.clone(),
+                labels: labels.clone(),
+                parent_key: parent_key.clone(),
+                attributes: attributes.clone(),
+                expected_version: expected_version.clone(),
+            };
+            let (_, coerced_attrs, _, _) =
+                item_svc.prepare_update(item, Some(&draft), None, project_hint)?;
             Ok(ResolvedPlanOp::PatchItem {
                 key: item.clone(),
                 patch: WorkItemPatch {
-                    title: title.clone(),
-                    body: body.clone(),
-                    kind: kind.clone(),
-                    milestone: milestone.clone(),
-                    priority: priority.clone(),
-                    assignees: assignees.clone(),
-                    labels: labels.clone(),
-                    parent_key: parent_key.clone(),
-                    attributes: attrs,
-                    expected_version: expected_version.clone(),
+                    title: draft.title,
+                    body: draft.body,
+                    kind: draft.kind,
+                    milestone: draft.milestone,
+                    priority: draft.priority,
+                    assignees: draft.assignees,
+                    labels: draft.labels,
+                    parent_key: draft.parent_key,
+                    attributes: coerced_attrs,
+                    expected_version: draft.expected_version,
                 },
             })
         }
@@ -879,21 +929,31 @@ fn resolve_plan_op_for_batch(
             transition_attributes,
             comment,
             expected_version,
-        } => Ok(ResolvedPlanOp::TransitionItem {
-            key: item.clone(),
-            request: TransitionRequest {
+        } => {
+            let project_hint = item
+                .strip_prefix('$')
+                .and_then(|r| ref_projects.get(r).map(String::as_str));
+            let draft = TransitionDraft {
                 target: target.clone(),
-                transition_attributes: transition_attributes
-                    .iter()
-                    .map(|(k, v)| (k.clone(), untyped_to_attr(v)))
-                    .collect(),
-                comment: comment.clone(),
+                transition_attributes: transition_attributes.clone(),
+                comment: comment.as_deref().map(|c| expand_refs_in_text(c, refs)),
                 expected_version: expected_version.clone(),
-            },
-        }),
+            };
+            let (_, _, coerced_trans_attrs, _) =
+                item_svc.prepare_update(item, None, Some(&draft), project_hint)?;
+            Ok(ResolvedPlanOp::TransitionItem {
+                key: item.clone(),
+                request: TransitionRequest {
+                    target: draft.target,
+                    transition_attributes: coerced_trans_attrs,
+                    comment: draft.comment,
+                    expected_version: draft.expected_version,
+                },
+            })
+        }
         PlanOp::Comment { item, body } => Ok(ResolvedPlanOp::Comment {
             key: item.clone(),
-            body: body.clone(),
+            body: expand_refs_in_text(body, refs),
         }),
         PlanOp::Link { from, kind, to } => Ok(ResolvedPlanOp::Link {
             from: from.clone(),
@@ -908,15 +968,6 @@ fn resolve_plan_op_for_batch(
     }
 }
 
-fn untyped_to_attr(input: &AttributeInput) -> AttributeValue {
-    match input {
-        AttributeInput::Text(s) => AttributeValue::Text(s.clone()),
-        AttributeInput::Number(n) => AttributeValue::Number(n.clone()),
-        AttributeInput::Bool(b) => AttributeValue::Bool(*b),
-        AttributeInput::List(vs) => AttributeValue::MultiEnum(vs.clone()),
-    }
-}
-
 fn failed_outcome(
     index: usize,
     op: &str,
@@ -926,7 +977,7 @@ fn failed_outcome(
     PlanOpOutcome {
         index,
         op: op.to_string(),
-        status: "failed".to_string(),
+        status: PlanOpStatus::Failed,
         key: None,
         ref_name,
         error: Some(error.into()),
@@ -967,7 +1018,7 @@ fn build_summary(results: &[PlanOpOutcome]) -> PlanSummary {
     let mut by_status: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_op: BTreeMap<String, usize> = BTreeMap::new();
     for r in results {
-        *by_status.entry(r.status.clone()).or_insert(0) += 1;
+        *by_status.entry(r.status.as_str().to_string()).or_insert(0) += 1;
         *by_op.entry(r.op.clone()).or_insert(0) += 1;
     }
     PlanSummary {
@@ -981,31 +1032,16 @@ fn load_resume_journal(
     path: Option<&Path>,
     expected_checksum: &str,
 ) -> DomainResult<(ResumeJournal, bool)> {
-    let Some(path) = path else {
-        return Ok((
-            ResumeJournal {
-                version: PLAN_VERSION,
-                plan_checksum: expected_checksum.to_string(),
-                completed: BTreeSet::new(),
-                refs: BTreeMap::new(),
-                results: Vec::new(),
-            },
-            false,
-        ));
+    let empty_journal = || ResumeJournal {
+        version: PLAN_VERSION,
+        plan_checksum: expected_checksum.to_string(),
+        completed: BTreeSet::new(),
+        refs: BTreeMap::new(),
+        results: Vec::new(),
     };
-
-    if !path.exists() {
-        return Ok((
-            ResumeJournal {
-                version: PLAN_VERSION,
-                plan_checksum: expected_checksum.to_string(),
-                completed: BTreeSet::new(),
-                refs: BTreeMap::new(),
-                results: Vec::new(),
-            },
-            false,
-        ));
-    }
+    let Some(path) = path.filter(|p| p.exists()) else {
+        return Ok((empty_journal(), false));
+    };
 
     let bytes = fs::read(path)?;
     let journal: ResumeJournal = serde_json::from_slice(&bytes)
@@ -1028,6 +1064,232 @@ fn save_resume_journal(path: &Path, journal: &ResumeJournal) -> DomainResult<()>
     let bytes = serde_json::to_vec_pretty(journal)?;
     crate::fsutil::atomic_write(path, &bytes, true)
         .map_err(|err| DomainError::Io(format!("{err:#}")))
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::adapters::cache_fs::InMemoryMetadataCache;
+    use chrono::Utc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tempfile::TempDir;
+
+    struct PlanStubBackend {
+        caps: Capabilities,
+        schema: ProjectSchema,
+        fail_comment_once: AtomicBool,
+    }
+
+    impl Backend for PlanStubBackend {
+        fn capabilities(&self) -> &Capabilities {
+            &self.caps
+        }
+    }
+
+    impl CorePort for PlanStubBackend {
+        fn identity(&self) -> DomainResult<Option<ActorRef>> {
+            Ok(None)
+        }
+        fn web_url(&self, _: Option<&str>) -> DomainResult<String> {
+            Ok("https://stub.local".into())
+        }
+        fn list_projects(&self) -> DomainResult<Vec<Project>> {
+            Ok(vec![])
+        }
+        fn get_project(&self, _: &str) -> DomainResult<Project> {
+            Err(DomainError::NotFound("project".into()))
+        }
+        fn resolve_project_key(&self, id: &str) -> DomainResult<String> {
+            Ok(id.to_uppercase())
+        }
+        fn project_schema(&self, _: &str) -> DomainResult<ProjectSchema> {
+            Ok(self.schema.clone())
+        }
+        fn list_labels(&self, _: Option<&str>) -> DomainResult<Vec<LabelRef>> {
+            Ok(vec![])
+        }
+        fn get_item(&self, _: &str) -> DomainResult<WorkItem> {
+            Err(DomainError::ItemNotFound("x".into()))
+        }
+        fn search_items(&self, _: &QueryInput, _: PageReq) -> DomainResult<Page<WorkItem>> {
+            Ok(Page::from_items(vec![]))
+        }
+        fn count_items(&self, _: &QueryInput) -> DomainResult<Option<u64>> {
+            Ok(None)
+        }
+        fn create_item(&self, cmd: &CreateWorkItem) -> DomainResult<WorkItem> {
+            Ok(WorkItem {
+                id: "1".into(),
+                key: format!("{}-1", cmd.project_key),
+                project: ProjectRef {
+                    id: "p1".into(),
+                    key: cmd.project_key.clone(),
+                    name: Some("Core".into()),
+                },
+                kind: cmd.kind.clone(),
+                milestone: None,
+                title: cmd.title.clone(),
+                body: cmd.body.clone(),
+                body_lossy: false,
+                status: WorkflowStatus {
+                    name: "Open".into(),
+                    stage: StageCategory::Todo,
+                },
+                priority: None,
+                assignees: vec![],
+                labels: vec![],
+                parent_key: None,
+                attributes: cmd.attributes.clone(),
+                url: None,
+                version: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                resolved_at: None,
+            })
+        }
+        fn patch_item(&self, _: &str, _: &WorkItemPatch) -> DomainResult<WorkItem> {
+            Err(DomainError::Unsupported("stub".into()))
+        }
+        fn transition_item(&self, _: &str, _: &TransitionRequest) -> DomainResult<WorkItem> {
+            Err(DomainError::Unsupported("stub".into()))
+        }
+        fn list_comments(&self, _: &str, _: PageReq) -> DomainResult<Page<Comment>> {
+            Ok(Page::from_items(vec![]))
+        }
+        fn add_comment(&self, key: &str, body: &str) -> DomainResult<Comment> {
+            if self.fail_comment_once.swap(false, Ordering::SeqCst) {
+                return Err(DomainError::Http("transient error".into()));
+            }
+            Ok(Comment {
+                id: "c1".into(),
+                author: None,
+                body: format!("{key}:{body}"),
+                created_at: Some(Utc::now()),
+            })
+        }
+    }
+
+    fn test_schema() -> ProjectSchema {
+        ProjectSchema {
+            project_key: "PROJ".into(),
+            is_project_independent: false,
+            exhaustive_fields: true,
+            status_field_name: "Status".into(),
+            states: vec![StatusSchemaDef {
+                name: "Open".into(),
+                aliases: vec![],
+                stage: StageCategory::Todo,
+                ordinal: 0,
+                is_default_for_stage: true,
+                allowed_from: None,
+                required_attributes: vec![],
+            }],
+            priorities: vec![],
+            kinds: vec![],
+            fields: vec![],
+            assignable_users: vec![],
+            server_templates: vec![],
+        }
+    }
+
+    #[test]
+    fn resume_journal_retry_after_failure_never_persists_failed_or_skipped_outcomes() {
+        let dir = TempDir::new().unwrap();
+        let journal_path = dir.path().join("resume.json");
+        let backend = PlanStubBackend {
+            caps: Capabilities::default(),
+            schema: test_schema(),
+            fail_comment_once: AtomicBool::new(true),
+        };
+        let cache = InMemoryMetadataCache::new("stub", "scope");
+        let ctx = AppContext::new(&backend, &cache, "stub", "https://stub.local", "scope");
+        let raw = br#"{
+            "version": 3,
+            "operations": [
+                { "ref": "epic", "op": "create_item", "project": "PROJ", "title": "Epic" },
+                { "op": "comment", "item": "$epic", "body": "See $epic and $$100" }
+            ]
+        }"#;
+
+        let first = ctx
+            .plan()
+            .execute(
+                raw,
+                &PlanExecOpts {
+                    resume_path: Some(journal_path.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!first.success);
+        let saved: ResumeJournal =
+            serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+        assert_eq!(saved.completed.len(), 1);
+        assert_eq!(saved.results.len(), 1);
+        assert_eq!(saved.results[0].status, PlanOpStatus::Created);
+
+        let second = ctx
+            .plan()
+            .execute(
+                raw,
+                &PlanExecOpts {
+                    resume_path: Some(journal_path.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(second.success);
+        assert!(second.resumed);
+        assert_eq!(second.results[0].status, PlanOpStatus::Skipped);
+        assert_eq!(second.results[1].status, PlanOpStatus::Commented);
+
+        let saved_after: ResumeJournal =
+            serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+        assert_eq!(saved_after.results.len(), 2);
+        assert_eq!(saved_after.results[0].status, PlanOpStatus::Created);
+        assert_eq!(saved_after.results[1].status, PlanOpStatus::Commented);
+    }
+
+    #[test]
+    fn dry_run_binds_placeholder_without_dollar_and_validates_target_project() {
+        let backend = PlanStubBackend {
+            caps: Capabilities::default(),
+            schema: test_schema(),
+            fail_comment_once: AtomicBool::new(false),
+        };
+        let cache = InMemoryMetadataCache::new("stub", "scope");
+        let ctx = AppContext::new(&backend, &cache, "stub", "https://stub.local", "scope");
+        let raw = br#"{
+            "version": 3,
+            "operations": [
+                { "ref": "task", "op": "create_item", "project": "PROJ", "title": "Task" },
+                { "op": "patch_item", "item": "$task", "attributes": { "UnknownField": "x" } }
+            ]
+        }"#;
+
+        let out = ctx
+            .plan()
+            .execute(
+                raw,
+                &PlanExecOpts {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            out.refs.get("task").map(String::as_str),
+            Some("<dry-run:task>")
+        );
+        assert!(!out.success);
+        assert!(
+            out.results[1]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("Unknown field 'UnknownField'")
+        );
+    }
 }
 
 #[cfg(all(test, feature = "mock"))]

@@ -344,7 +344,7 @@ fn apply_reads_plan_from_stdin() {
 
     assert_eq!(json["success"], true);
     assert_eq!(json["dry_run"], true);
-    assert_eq!(json["refs"]["parent"], "<dry-run:$parent>");
+    assert_eq!(json["refs"]["parent"], "<dry-run:parent>");
 
     let methods = mock_call_methods(&scenario);
     assert_eq!(method_count(&methods, "create_item"), 0);
@@ -746,7 +746,7 @@ fn apply_dry_run_validates_planned_item_without_fetching_it() {
     assert_eq!(json["success"], true);
     assert_eq!(json["results"][1]["op"], "patch_item");
     assert_eq!(json["results"][1]["status"], "planned");
-    assert_eq!(json["results"][1]["key"], "<dry-run:$parent>");
+    assert_eq!(json["results"][1]["key"], "<dry-run:parent>");
 
     let methods = mock_call_methods(&scenario);
     assert_eq!(method_count(&methods, "get_item"), 0);

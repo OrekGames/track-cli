@@ -36,7 +36,6 @@ pub(crate) fn discover_scenarios(path: &Path) -> Result<Vec<(PathBuf, Scenario)>
 pub(crate) fn evaluate_scenario(
     scenario_dir: &Path,
     min_score: u8,
-    strict: bool,
     format: OutputFormat,
 ) -> Result<()> {
     let scenario_data = Scenario::load_from_dir(scenario_dir)
@@ -55,16 +54,14 @@ pub(crate) fn evaluate_scenario(
     let result = Evaluator::new(scenario_data).evaluate(&calls);
     print_eval_result(&result, format)?;
 
+    if !result.success {
+        return Err(anyhow::anyhow!("Not all expected outcomes were achieved"));
+    }
     if result.score_percent < f64::from(min_score) {
         return Err(anyhow::anyhow!(
             "Score {:.0}% is below minimum required {}%",
             result.score_percent,
             min_score
-        ));
-    }
-    if strict && !result.success {
-        return Err(anyhow::anyhow!(
-            "Not all expected outcomes were achieved (--strict mode)"
         ));
     }
 
@@ -83,7 +80,7 @@ pub(crate) fn evaluate_all_scenarios(
         return Err(anyhow::anyhow!("No scenarios found in {}", path.display()));
     }
 
-    let mut results: Vec<(String, EvaluationResult, bool)> = Vec::new();
+    let mut results: Vec<serde_json::Value> = Vec::new();
     let mut all_passed = true;
 
     for (scenario_path, scenario_data) in &scenarios {
@@ -115,56 +112,68 @@ pub(crate) fn evaluate_all_scenarios(
         if !passed {
             all_passed = false;
         }
-        results.push((scenario_data.scenario.name.clone(), result, passed));
+        results.push(serde_json::json!({
+            "scenario": scenario_data.scenario.name,
+            "passed": passed,
+            "score": result.score,
+            "score_percent": result.score_percent,
+            "total_calls": result.total_calls,
+            "success": result.success,
+        }));
 
         if !passed && fail_fast {
             break;
         }
     }
 
+    print_batch_summary("Evaluation Results", &results, all_passed, format)?;
+
+    if !all_passed {
+        return Err(anyhow::anyhow!("One or more scenarios failed"));
+    }
+    Ok(())
+}
+
+/// Print a batch summary table (or JSON envelope) shared by `evaluate-all` and `run-all`.
+pub(crate) fn print_batch_summary(
+    heading: &str,
+    results: &[serde_json::Value],
+    all_passed: bool,
+    format: OutputFormat,
+) -> Result<()> {
+    let passed_count = results
+        .iter()
+        .filter(|r| r["passed"].as_bool().unwrap_or(false))
+        .count();
     match format {
         OutputFormat::Json => {
-            let summary: Vec<_> = results
-                .iter()
-                .map(|(name, result, passed)| {
-                    serde_json::json!({
-                        "scenario": name,
-                        "passed": passed,
-                        "score": result.score,
-                        "score_percent": result.score_percent,
-                        "total_calls": result.total_calls,
-                        "success": result.success,
-                    })
-                })
-                .collect();
             let output = serde_json::json!({
                 "all_passed": all_passed,
                 "total": results.len(),
-                "passed": results.iter().filter(|(_, _, p)| *p).count(),
-                "failed": results.iter().filter(|(_, _, p)| !*p).count(),
-                "results": summary,
+                "passed": passed_count,
+                "failed": results.len() - passed_count,
+                "results": results,
             });
             println!("{}", serde_json::to_string_pretty(&output)?);
         }
         OutputFormat::Text => {
-            println!("\n{}", "Evaluation Results".white().bold());
+            println!("\n{}", heading.white().bold());
             println!("{}", "=".repeat(60));
-            for (name, result, passed) in &results {
-                let status = if *passed {
-                    "PASS".green()
-                } else {
-                    "FAIL".red()
-                };
+            for entry in results {
+                let passed = entry["passed"].as_bool().unwrap_or(false);
+                let status = if passed { "PASS".green() } else { "FAIL".red() };
+                let name = entry["scenario"].as_str().unwrap_or("?");
+                let score_percent = entry["score_percent"].as_f64().unwrap_or(0.0);
+                let total_calls = entry["total_calls"].as_u64().unwrap_or(0);
                 println!(
                     "  {} {} - {:.0}% ({} calls)",
                     status,
                     name.cyan(),
-                    result.score_percent,
-                    result.total_calls
+                    score_percent,
+                    total_calls
                 );
             }
             println!("{}", "-".repeat(60));
-            let passed_count = results.iter().filter(|(_, _, p)| *p).count();
             let icon = if all_passed {
                 "✓".green().bold()
             } else {
@@ -177,10 +186,6 @@ pub(crate) fn evaluate_all_scenarios(
                 results.len()
             );
         }
-    }
-
-    if !all_passed {
-        return Err(anyhow::anyhow!("One or more scenarios failed"));
     }
     Ok(())
 }
@@ -311,26 +316,12 @@ fn print_eval_result(result: &EvaluationResult, format: OutputFormat) -> Result<
             );
             println!("{}: {:?}", "Efficiency".white().bold(), result.efficiency);
 
-            println!("\n{}:", "Expected Outcomes".white().bold());
-            for outcome in &result.outcomes {
-                let icon = if outcome.achieved {
-                    "✓".green()
-                } else {
-                    "✗".red()
-                };
-                println!("  {} {}", icon, outcome.name);
-                if !outcome.achieved {
-                    println!("    Expected: {}", outcome.expected.dimmed());
-                    println!("    Actual:   {}", outcome.actual.yellow());
-                }
-            }
-
+            print_outcomes_and_suggestions(result);
             if !result.score_breakdown.penalties.is_empty()
                 || !result.score_breakdown.bonuses.is_empty()
             {
                 println!("\n{}:", "Score Breakdown".white().bold());
                 println!("  Base: {}", result.score_breakdown.base);
-
                 for bonus in &result.score_breakdown.bonuses {
                     println!(
                         "  {} {} (x{})",
@@ -348,15 +339,32 @@ fn print_eval_result(result: &EvaluationResult, format: OutputFormat) -> Result<
                     );
                 }
             }
-
-            if !result.suggestions.is_empty() {
-                println!("\n{}:", "Suggestions".white().bold());
-                for suggestion in &result.suggestions {
-                    println!("  • {}", suggestion.yellow());
-                }
-            }
             println!();
         }
     }
     Ok(())
+}
+
+/// Print expected outcomes and suggestions for a single evaluated scenario.
+pub(crate) fn print_outcomes_and_suggestions(result: &EvaluationResult) {
+    println!("\n{}:", "Expected Outcomes".white().bold());
+    for outcome in &result.outcomes {
+        let icon = if outcome.achieved {
+            "✓".green()
+        } else {
+            "✗".red()
+        };
+        println!("  {} {}", icon, outcome.name);
+        if !outcome.achieved {
+            println!("    Expected: {}", outcome.expected.dimmed());
+            println!("    Actual:   {}", outcome.actual.yellow());
+        }
+    }
+
+    if !result.suggestions.is_empty() {
+        println!("\n{}:", "Suggestions".white().bold());
+        for suggestion in &result.suggestions {
+            println!("  • {}", suggestion.yellow());
+        }
+    }
 }

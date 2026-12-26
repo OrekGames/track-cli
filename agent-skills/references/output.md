@@ -68,7 +68,7 @@ With `-o json` or `-o jsonl`, stderr receives one single-line JSON object:
 | 0 | Success (partially applied writes emit `⚠ Warning:` on stderr) | |
 | 1 | Any other failure | `api`, `parse`, `io`, `pagination_stalled`, `error` |
 | 2 | Usage: command line did not parse | (clap's own message) |
-| 3 | Not found | `issue_not_found`, `project_not_found`, `not_found`, `template_not_found`, `unknown_topic` |
+| 3 | Not found | `item_not_found`, `project_not_found`, `not_found`, `template_not_found`, `unknown_topic` |
 | 4 | Not allowed or not configured | `auth`, `permission`, `not_configured`, `token_refused` |
 | 5 | Refused as given: fix the command | `unknown_field`, `invalid_value`, `read_only_field`, `invalid_state`, `invalid_input`, `select_no_match`, `unsupported`, `unsupported_filter`, `conflict` |
 | 6 | Some items of a batch failed | `partial_failure` |
@@ -78,7 +78,7 @@ With `-o json` or `-o jsonl`, stderr receives one single-line JSON object:
 |------|---------|
 | `auth` | Token was rejected |
 | `permission` | Token is valid but lacks permission |
-| `issue_not_found`, `project_not_found`, `not_found` | Resource missing or invisible; `project_not_found` suggests the nearest cached project key |
+| `item_not_found`, `project_not_found`, `not_found` | Resource missing or invisible; `project_not_found` suggests the nearest cached project key |
 | `unknown_field`, `invalid_value`, `read_only_field` | Pre-write schema validation failed; message lists valid names/values |
 | `invalid_state` | Transition requested a status/stage invalid for this project/kind |
 | `template_not_found` | Unknown `-T` template |

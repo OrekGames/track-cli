@@ -9,19 +9,18 @@ use std::sync::OnceLock;
 use chrono::NaiveDate;
 use serde::de::DeserializeOwned;
 use serde_json::{Number, Value, json};
-use ureq::Agent;
 
-use crate::adapters::http::{self, Response};
+use crate::adapters::http::{self, AuthedHttp, Response};
 use crate::domain::activity::{Comment, HistoryEvent, canonical_field_name};
-use crate::domain::error::{DomainError, DomainResult};
+use crate::domain::error::{DomainError, DomainResult, FieldProblem, ValidationReport};
 use crate::domain::graph::{LinkTypeDef, LinkTypeMap, Relation, RelationKind};
 use crate::domain::item::{
     ActorRef, AttributeValue, LabelRef, Priority, PriorityLevel, ProjectRef, StageCategory,
     UpsertLabel, WorkItem, WorkflowStatus,
 };
 use crate::domain::mutation::{
-    BodyPatch, CreateWorkItem, LabelPatch, Patch, TransitionRequest, TransitionTarget,
-    WorkItemPatch,
+    CreateWorkItem, LabelPatch, Patch, TransitionRequest, TransitionTarget, WorkItemPatch,
+    check_expected_version,
 };
 use crate::domain::query::{AssigneeFilter, FilterSpec, Page, PageReq, QueryInput, SortOrder};
 use crate::domain::schema::{
@@ -106,9 +105,12 @@ fn linear_capabilities() -> &'static Capabilities {
         deletable_items: true,
         relation_kinds: BTreeSet::from([
             RelationKind::Blocks,
+            RelationKind::BlockedBy,
             RelationKind::ParentOf,
+            RelationKind::ChildOf,
             RelationKind::RelatesTo,
             RelationKind::Duplicates,
+            RelationKind::DuplicatedBy,
         ]),
         unlink: true,
         knowledge_base: false,
@@ -117,35 +119,43 @@ fn linear_capabilities() -> &'static Capabilities {
         history: true,
         item_attachments: false,
         comment_attachments: false,
+        doc_attachments: false,
         atomic_batch: false,
         label_write: true,
         schema_ddl: false,
-        optimistic_locking: false,
+        optimistic_locking: true,
     })
 }
 
 /// Linear GraphQL v3.0 adapter.
 pub struct LinearAdapter {
-    agent: Agent,
+    http: AuthedHttp,
     api_url: String,
-    token: String,
     default_team: Option<String>,
     default_linear_project: Option<String>,
+    workspace_url: Option<String>,
     link_types: LinkTypeMap,
 }
 
 impl LinearAdapter {
-    pub fn new(token: &str, use_system_certs: bool) -> Self {
-        Self::with_base_url(DEFAULT_LINEAR_API_URL, token, use_system_certs)
-    }
-
     pub fn with_base_url(api_url: &str, token: &str, use_system_certs: bool) -> Self {
+        let secrets = if token.is_empty() {
+            Vec::new()
+        } else {
+            vec![token.to_string()]
+        };
         Self {
-            agent: http::agent(use_system_certs),
+            http: AuthedHttp::new(
+                http::agent(use_system_certs),
+                "Authorization",
+                token,
+                secrets,
+                error_message,
+            ),
             api_url: api_url.to_string(),
-            token: token.to_string(),
             default_team: None,
             default_linear_project: None,
+            workspace_url: None,
             link_types: LinkTypeMap::new(LINK_TYPE_DEFAULTS, HashMap::new()),
         }
     }
@@ -160,13 +170,16 @@ impl LinearAdapter {
         self
     }
 
-    pub fn with_link_mappings(mut self, mappings: HashMap<String, String>) -> Self {
-        self.link_types = LinkTypeMap::new(LINK_TYPE_DEFAULTS, mappings);
+    pub fn with_workspace_url(mut self, url: Option<String>) -> Self {
+        self.workspace_url = url
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty());
         self
     }
 
-    pub fn api_url(&self) -> &str {
-        &self.api_url
+    pub fn with_link_mappings(mut self, mappings: HashMap<String, String>) -> Self {
+        self.link_types = LinkTypeMap::new(LINK_TYPE_DEFAULTS, mappings);
+        self
     }
 
     fn graphql<T, V>(&self, query: &str, variables: V) -> DomainResult<T>
@@ -176,13 +189,12 @@ impl LinearAdapter {
     {
         let request = GraphQlRequest { query, variables };
         let response = self
-            .agent
-            .post(&self.api_url)
-            .header("Authorization", &self.token)
+            .http
+            .authorized(self.http.agent().post(&self.api_url))
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
             .send_json(&request)
-            .map_err(|err| http::map_ureq_err_redacted(err, &self.token))?;
+            .map_err(|err| self.http.map_err(err))?;
         self.parse_graphql_response(response)
     }
 
@@ -191,7 +203,7 @@ impl LinearAdapter {
             return Err(rate_limited());
         }
         let envelope: GraphQlResponse<T> =
-            http::read_json(http::check_response(response, error_message)?)?;
+            self.http.read_json(self.http.check_response(response)?)?;
         if let Some(errors) = envelope.errors
             && !errors.is_empty()
         {
@@ -206,7 +218,7 @@ impl LinearAdapter {
             }
             let message = errors
                 .into_iter()
-                .map(|error| http::without_secret(&error.message, &self.token))
+                .map(|error| self.http.redact(&error.message))
                 .collect::<Vec<_>>()
                 .join("; ");
             return Err(DomainError::Api {
@@ -354,15 +366,14 @@ impl LinearAdapter {
         self.list_team_connection(team_id, "members", USER_FIELDS, None)
     }
 
-    fn list_team_labels(&self, team_id: &str) -> DomainResult<Vec<LinearIssueLabel>> {
-        self.list_team_connection(team_id, "labels", LABEL_FIELDS, None)
-    }
-
     fn list_team_projects(&self, team_id: &str) -> DomainResult<Vec<LinearProject>> {
         self.list_team_connection(team_id, "projects", PROJECT_FIELDS, None)
     }
 
-    fn list_issue_labels_raw(&self, team_id: Option<&str>) -> DomainResult<Vec<LinearIssueLabel>> {
+    fn list_issue_labels_with_filter(
+        &self,
+        filter: Option<Value>,
+    ) -> DomainResult<Vec<LinearIssueLabel>> {
         #[derive(serde::Deserialize)]
         struct Data {
             #[serde(rename = "issueLabels")]
@@ -376,7 +387,6 @@ impl LinearAdapter {
               }
             }
         "#;
-        let filter = filter_with_team(team_id);
         collect_pages("issue labels", None, |after| {
             let data: Data = self.graphql(
                 query,
@@ -386,13 +396,19 @@ impl LinearAdapter {
         })
     }
 
+    fn list_available_labels(&self, team_id: &str) -> DomainResult<Vec<LinearIssueLabel>> {
+        let filter = json!({
+            "or": [
+                { "team": { "id": { "eq": team_id } } },
+                { "team": { "null": true } }
+            ]
+        });
+        self.list_issue_labels_with_filter(Some(filter))
+    }
+
     fn find_label(&self, team_id: &str, name_or_id: &str) -> DomainResult<LinearIssueLabel> {
-        self.list_team_labels(team_id)?
-            .into_iter()
-            .find(|l| l.id == name_or_id || unicode_eq_ignore_case(&l.name, name_or_id))
-            .ok_or_else(|| {
-                DomainError::InvalidInput(format!("Linear label '{name_or_id}' not found in team"))
-            })
+        let labels = self.list_available_labels(team_id)?;
+        find_label_in(&labels, name_or_id).cloned()
     }
 
     fn find_project(&self, team_id: &str, name_or_id_or_slug: &str) -> DomainResult<LinearProject> {
@@ -506,7 +522,12 @@ impl LinearAdapter {
             "mutation IssueCreate($input: IssueCreateInput!) {{ issueCreate(input: $input) {{ success issue {{ {ISSUE_FIELDS} }} }} }}"
         );
         let data: Data = self.graphql(&query, json!({ "input": input }))?;
-        issue_from_payload(data.issue_create, "issueCreate")
+        unwrap_payload(
+            data.issue_create.success,
+            data.issue_create.issue,
+            "issueCreate",
+            "issue",
+        )
     }
 
     fn update_issue_raw(
@@ -523,7 +544,12 @@ impl LinearAdapter {
             "mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) {{ issueUpdate(id: $id, input: $input) {{ success issue {{ {ISSUE_FIELDS} }} }} }}"
         );
         let data: Data = self.graphql(&query, json!({ "id": id, "input": input }))?;
-        issue_from_payload(data.issue_update, "issueUpdate")
+        unwrap_payload(
+            data.issue_update.success,
+            data.issue_update.issue,
+            "issueUpdate",
+            "issue",
+        )
     }
 
     fn add_comment_raw(&self, issue_id: &str, body: &str) -> DomainResult<LinearComment> {
@@ -544,17 +570,12 @@ impl LinearAdapter {
             query,
             json!({ "input": LinearCommentCreateInput { issue_id: issue_id.to_string(), body: body.to_string() } }),
         )?;
-        if data.comment_create.success {
-            data.comment_create.comment.ok_or_else(|| DomainError::Api {
-                status: 400,
-                message: "Linear commentCreate returned no comment".to_string(),
-            })
-        } else {
-            Err(DomainError::Api {
-                status: 400,
-                message: "Linear commentCreate returned success=false".to_string(),
-            })
-        }
+        unwrap_payload(
+            data.comment_create.success,
+            data.comment_create.comment,
+            "commentCreate",
+            "comment",
+        )
     }
 
     fn get_comments_page_raw(
@@ -596,7 +617,7 @@ impl LinearAdapter {
         issue_id: &str,
         first: usize,
         after: Option<&str>,
-    ) -> DomainResult<(Vec<LinearIssueHistory>, LinearPageInfo)> {
+    ) -> DomainResult<LinearConnection<LinearIssueHistory>> {
         #[derive(serde::Deserialize)]
         struct IssueHistory {
             history: LinearConnection<LinearIssueHistory>,
@@ -633,7 +654,7 @@ impl LinearAdapter {
         let issue = data
             .issue
             .ok_or_else(|| DomainError::ItemNotFound(issue_id.to_string()))?;
-        Ok((issue.history.nodes, issue.history.page_info))
+        Ok(issue.history)
     }
 
     fn get_issue_relations_raw(&self, issue_id: &str) -> DomainResult<LinearIssueRelations> {
@@ -681,6 +702,7 @@ impl LinearAdapter {
                 .partial_cmp(&r.position)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        let valid_states = || states.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
         match target {
             TransitionTarget::StatusName(name) => {
                 if let Some(state) = states
@@ -694,14 +716,10 @@ impl LinearAdapter {
                 {
                     return Ok(state.id.clone());
                 }
-                let names = states
-                    .iter()
-                    .map(|s| s.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                Err(DomainError::InvalidInput(format!(
-                    "Invalid Linear state '{name}'. Valid states: {names}"
-                )))
+                Err(DomainError::Validation(ValidationReport {
+                    errors: vec![FieldProblem::invalid_state(name, valid_states())],
+                    warnings: Vec::new(),
+                }))
             }
             TransitionTarget::Stage { stage } => {
                 let candidates = stage_to_linear_types(*stage);
@@ -710,17 +728,22 @@ impl LinearAdapter {
                         return Ok(state.id.clone());
                     }
                 }
-                Err(DomainError::InvalidInput(format!(
-                    "No Linear workflow state matches stage '{stage}'"
-                )))
+                Err(DomainError::Validation(ValidationReport {
+                    errors: vec![FieldProblem::invalid_state(
+                        &stage.to_string(),
+                        valid_states(),
+                    )],
+                    warnings: Vec::new(),
+                }))
             }
         }
     }
 
     fn resolve_label_ids(&self, team_id: &str, labels: &[String]) -> DomainResult<Vec<String>> {
+        let available = self.list_available_labels(team_id)?;
         labels
             .iter()
-            .map(|name| Ok(self.find_label(team_id, name)?.id))
+            .map(|name| Ok(find_label_in(&available, name)?.id.clone()))
             .collect()
     }
 
@@ -731,6 +754,41 @@ impl LinearAdapter {
             )
         })?;
         self.resolve_team_id(team)
+    }
+
+    fn compile_query(
+        &self,
+        query: &QueryInput,
+    ) -> DomainResult<(Option<Value>, Option<String>, Option<&'static str>)> {
+        match query {
+            QueryInput::Filter(spec) => self.compile_filter_spec(spec),
+            QueryInput::Native { query, project } => {
+                let mut parsed = parse_linear_native_query(query);
+                if parsed.team.is_none() {
+                    parsed.team = project.clone().or_else(|| self.default_team.clone());
+                }
+                let team_id = parsed
+                    .team
+                    .as_deref()
+                    .map(|t| self.resolve_team_id(t))
+                    .transpose()?;
+                let assignee_id = if parsed
+                    .assignee
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case("me"))
+                {
+                    Some(self.viewer()?.id)
+                } else {
+                    None
+                };
+                let term = (!parsed.text.is_empty()).then(|| parsed.text.join(" "));
+                Ok((
+                    build_filter_from_parsed(&parsed, team_id.as_deref(), assignee_id.as_deref()),
+                    term,
+                    Some("updatedAt"),
+                ))
+            }
+        }
     }
 
     fn compile_filter_spec(
@@ -749,7 +807,7 @@ impl LinearAdapter {
         }
 
         let mut conditions: Vec<Value> = Vec::new();
-        if let Some(project) = spec.project.as_deref() {
+        if let Some(project) = spec.project.as_deref().or(self.default_team.as_deref()) {
             let team_id = self.resolve_team_id(project)?;
             conditions.push(json!({ "team": { "id": { "eq": team_id } } }));
         }
@@ -762,12 +820,16 @@ impl LinearAdapter {
             conditions.push(json!({ "state": { "type": { "in": types } } }));
         }
         if !spec.stages_not_in.is_empty() {
+            // Linear never maps states to Blocked/Review on read; excluding them must not
+            // emit state.type.nin: ["started"] which would hide all InProgress issues.
             let types: Vec<&str> = spec
                 .stages_not_in
                 .iter()
-                .flat_map(|s| stage_to_linear_types(*s).iter().copied())
+                .flat_map(|s| stage_to_linear_nin_types(*s).iter().copied())
                 .collect();
-            conditions.push(json!({ "state": { "type": { "nin": types } } }));
+            if !types.is_empty() {
+                conditions.push(json!({ "state": { "type": { "nin": types } } }));
+            }
         }
         if !spec.statuses_in.is_empty() {
             let ors: Vec<Value> = spec
@@ -825,12 +887,7 @@ impl LinearAdapter {
             });
         }
         if let Some(milestone) = spec.milestone.as_deref() {
-            conditions.push(json!({
-                "or": [
-                    { "project": { "name": { "eqIgnoreCase": milestone } } },
-                    { "cycle": { "name": { "eqIgnoreCase": milestone } } }
-                ]
-            }));
+            conditions.push(json!({ "project": { "name": { "eqIgnoreCase": milestone } } }));
         }
         if let Some(parent_key) = spec.parent_key.as_deref() {
             let parent = self.get_issue_raw(parent_key)?;
@@ -886,7 +943,13 @@ impl CorePort for LinearAdapter {
             if let Some(url) = self.get_issue_raw(key)?.url {
                 return Ok(url);
             }
+            if let Some(ws) = self.workspace_url.as_deref() {
+                return Ok(format!("{ws}/issue/{key}"));
+            }
             return Ok(format!("https://linear.app/issue/{key}"));
+        }
+        if let Some(ws) = self.workspace_url.as_deref() {
+            return Ok(ws.to_string());
         }
         if let Some(team) = self.default_team.as_deref() {
             return Ok(format!("https://linear.app/team/{team}/active"));
@@ -919,12 +982,12 @@ impl CorePort for LinearAdapter {
     fn list_labels(&self, project_key: Option<&str>) -> DomainResult<Vec<LabelRef>> {
         let labels = if let Some(key) = project_key {
             let team_id = self.resolve_team_id(key)?;
-            self.list_team_labels(&team_id)?
+            self.list_available_labels(&team_id)?
         } else if let Some(team) = self.default_team.as_deref() {
             let team_id = self.resolve_team_id(team)?;
-            self.list_team_labels(&team_id)?
+            self.list_available_labels(&team_id)?
         } else {
-            self.list_issue_labels_raw(None)?
+            self.list_issue_labels_with_filter(None)?
         };
         Ok(labels.into_iter().map(linear_label_to_ref).collect())
     }
@@ -937,36 +1000,7 @@ impl CorePort for LinearAdapter {
         if page.limit == 0 {
             return Ok(Page::from_items(Vec::new()));
         }
-        let (filter, term, order_by) = match query {
-            QueryInput::Filter(spec) => self.compile_filter_spec(spec)?,
-            QueryInput::Native { query, project } => {
-                let mut parsed = parse_linear_native_query(query);
-                if parsed.team.is_none() {
-                    parsed.team = project.clone();
-                }
-                let team_id = parsed
-                    .team
-                    .as_deref()
-                    .map(|t| self.resolve_team_id(t))
-                    .transpose()?;
-                let assignee_id = if parsed
-                    .assignee
-                    .as_deref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case("me"))
-                {
-                    Some(self.viewer()?.id)
-                } else {
-                    None
-                };
-                let term = (!parsed.text.is_empty()).then(|| parsed.text.join(" "));
-                (
-                    build_filter_from_parsed(&parsed, team_id.as_deref(), assignee_id.as_deref()),
-                    term,
-                    Some("updatedAt"),
-                )
-            }
-        };
-
+        let (filter, term, order_by) = self.compile_query(query)?;
         let (nodes, total, page_info) =
             self.search_issues_page(filter, term.as_deref(), order_by, page.limit, page.cursor)?;
         let items = nodes.into_iter().map(linear_issue_to_item).collect();
@@ -983,28 +1017,7 @@ impl CorePort for LinearAdapter {
     }
 
     fn count_items(&self, query: &QueryInput) -> DomainResult<Option<u64>> {
-        let (filter, term) = match query {
-            QueryInput::Filter(spec) => {
-                let (f, t, _) = self.compile_filter_spec(spec)?;
-                (f, t)
-            }
-            QueryInput::Native { query, project } => {
-                let mut parsed = parse_linear_native_query(query);
-                if parsed.team.is_none() {
-                    parsed.team = project.clone();
-                }
-                let team_id = parsed
-                    .team
-                    .as_deref()
-                    .map(|t| self.resolve_team_id(t))
-                    .transpose()?;
-                let t = (!parsed.text.is_empty()).then(|| parsed.text.join(" "));
-                (
-                    build_filter_from_parsed(&parsed, team_id.as_deref(), None),
-                    t,
-                )
-            }
-        };
+        let (filter, term, _) = self.compile_query(query)?;
         let Some(term) = term.filter(|t| !t.trim().is_empty()) else {
             return Ok(None);
         };
@@ -1045,29 +1058,36 @@ impl CorePort for LinearAdapter {
         } else {
             Some(self.resolve_label_ids(&team_id, &cmd.labels)?)
         };
-        let project_id = match cmd.milestone.as_deref().or_else(|| {
-            cmd.attributes
-                .get("Project")
-                .and_then(|v| v.display_text())
-                .as_deref()
-                .map(|_| "")
-        }) {
-            Some(_) => {
-                if let Some(m) = cmd.milestone.as_deref() {
-                    Some(self.find_project(&team_id, m)?.id)
-                } else if let Some(p) = cmd.attributes.get("Project").and_then(|v| v.display_text())
-                {
-                    Some(self.find_project(&team_id, &p)?.id)
-                } else {
-                    None
-                }
+
+        let mut project_from_attr = None;
+        let mut estimate = None;
+        let mut due_date = None;
+        for (name, val) in &cmd.attributes {
+            if unicode_eq_ignore_case(name, "Project") {
+                let text = val.display_text().ok_or_else(|| {
+                    DomainError::InvalidInput("Invalid Linear Project value".to_string())
+                })?;
+                project_from_attr = Some(text);
+            } else if unicode_eq_ignore_case(name, "Estimate") {
+                estimate = parse_linear_estimate(val)?;
+            } else if unicode_eq_ignore_case(name, "Due Date") {
+                due_date = val.display_text();
+            } else {
+                return Err(DomainError::InvalidInput(format!(
+                    "Linear does not support setting attribute '{name}'"
+                )));
             }
-            None => self
-                .default_linear_project
-                .as_deref()
-                .map(|p| self.find_project(&team_id, p).map(|proj| proj.id))
-                .transpose()?,
-        };
+        }
+
+        let project_name = cmd
+            .milestone
+            .as_deref()
+            .or(project_from_attr.as_deref())
+            .or(self.default_linear_project.as_deref());
+        let project_id = project_name
+            .map(|p| self.find_project(&team_id, p).map(|proj| proj.id))
+            .transpose()?;
+
         let parent_id = cmd
             .parent_key
             .as_deref()
@@ -1084,29 +1104,27 @@ impl CorePort for LinearAdapter {
             label_ids,
             project_id,
             parent_id,
+            estimate,
+            due_date,
         };
         Ok(linear_issue_to_item(self.create_issue_raw(&input)?))
     }
 
     fn patch_item(&self, key: &str, patch: &WorkItemPatch) -> DomainResult<WorkItem> {
         let existing = self.get_issue_raw(key)?;
+        check_expected_version(
+            patch.expected_version.as_deref(),
+            Some(existing.updated_at.to_rfc3339().as_str()),
+            key,
+        )?;
         let team_id = &existing.team.id;
         let mut input = LinearIssueUpdateInput {
             title: patch.title.clone(),
             ..Default::default()
         };
 
-        match &patch.body {
-            Patch::Unchanged => {}
-            Patch::Clear => input.description = Some(None),
-            Patch::Set(BodyPatch::Replace(md)) => input.description = Some(Some(md.clone())),
-            Patch::Set(BodyPatch::Append(md)) => {
-                let next = match existing.description.as_deref() {
-                    Some(prev) if !prev.is_empty() => format!("{prev}{md}"),
-                    _ => md.clone(),
-                };
-                input.description = Some(Some(next));
-            }
+        if let Some(next_body) = patch.body.apply(existing.description.as_deref()) {
+            input.description = Some(next_body);
         }
 
         match &patch.priority {
@@ -1153,10 +1171,13 @@ impl CorePort for LinearAdapter {
                     })
                     .map(|l| l.id.clone())
                     .collect();
-                for name in add {
-                    let id = self.find_label(team_id, name)?.id;
-                    if !ids.contains(&id) {
-                        ids.push(id);
+                if !add.is_empty() {
+                    let available = self.list_available_labels(team_id)?;
+                    for name in add {
+                        let id = find_label_in(&available, name)?.id.clone();
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
                     }
                 }
                 input.label_ids = Some(ids);
@@ -1189,16 +1210,7 @@ impl CorePort for LinearAdapter {
             } else if unicode_eq_ignore_case(name, "Estimate") {
                 input.estimate = match val {
                     None => Some(None),
-                    Some(AttributeValue::Number(n)) => Some(n.as_f64()),
-                    Some(v) => {
-                        let text = v.display_text().unwrap_or_default();
-                        let parsed = text.parse::<f64>().map_err(|_| {
-                            DomainError::InvalidInput(format!(
-                                "Invalid Linear Estimate '{text}': expected a number"
-                            ))
-                        })?;
-                        Some(Some(parsed))
-                    }
+                    Some(v) => Some(parse_linear_estimate(v)?),
                 };
             } else if unicode_eq_ignore_case(name, "Due Date") {
                 input.due_date = match val {
@@ -1218,7 +1230,18 @@ impl CorePort for LinearAdapter {
     }
 
     fn transition_item(&self, key: &str, req: &TransitionRequest) -> DomainResult<WorkItem> {
+        if !req.transition_attributes.is_empty() {
+            return Err(DomainError::Unsupported(
+                "Linear does not support transition attributes".to_string(),
+            ));
+        }
+
         let existing = self.get_issue_raw(key)?;
+        check_expected_version(
+            req.expected_version.as_deref(),
+            Some(existing.updated_at.to_rfc3339().as_str()),
+            key,
+        )?;
         let state_id = self.resolve_state_id(&existing.team.id, &req.target)?;
         let updated = self.update_issue_raw(
             &existing.id,
@@ -1227,7 +1250,9 @@ impl CorePort for LinearAdapter {
                 ..Default::default()
             },
         )?;
-        if let Some(comment) = req.comment.as_deref() {
+        if let Some(comment) = req.comment.as_deref()
+            && !comment.is_empty()
+        {
             self.add_comment_raw(&existing.id, comment)?;
         }
         Ok(linear_issue_to_item(updated))
@@ -1265,16 +1290,11 @@ impl DeletablePort for LinearAdapter {
             #[serde(rename = "issueDelete")]
             issue_delete: LinearDeletePayload,
         }
+        let issue = self.get_issue_raw(key)?;
         let query = "mutation IssueDelete($id: String!, $permanentlyDelete: Boolean!) { issueDelete(id: $id, permanentlyDelete: $permanentlyDelete) { success } }";
-        let data: Data = self.graphql(query, json!({ "id": key, "permanentlyDelete": false }))?;
-        if data.issue_delete.success {
-            Ok(())
-        } else {
-            Err(DomainError::Api {
-                status: 400,
-                message: "Linear issueDelete returned success=false".to_string(),
-            })
-        }
+        let data: Data =
+            self.graphql(query, json!({ "id": issue.id, "permanentlyDelete": false }))?;
+        check_success(data.issue_delete.success, "issueDelete")
     }
 }
 
@@ -1290,24 +1310,24 @@ impl GraphPort for LinearAdapter {
     }
 
     fn add_relation(&self, from: &str, kind: &RelationKind, to: &str) -> DomainResult<()> {
+        let from_issue = self.get_issue_raw(from)?;
+        let to_issue = self.get_issue_raw(to)?;
         match kind {
             RelationKind::ParentOf => {
-                let parent = self.get_issue_raw(from)?;
                 self.update_issue_raw(
-                    to,
+                    &to_issue.id,
                     &LinearIssueUpdateInput {
-                        parent_id: Some(Some(parent.id)),
+                        parent_id: Some(Some(from_issue.id)),
                         ..Default::default()
                     },
                 )?;
                 return Ok(());
             }
             RelationKind::ChildOf => {
-                let parent = self.get_issue_raw(to)?;
                 self.update_issue_raw(
-                    from,
+                    &from_issue.id,
                     &LinearIssueUpdateInput {
-                        parent_id: Some(Some(parent.id)),
+                        parent_id: Some(Some(to_issue.id)),
                         ..Default::default()
                     },
                 )?;
@@ -1316,8 +1336,6 @@ impl GraphPort for LinearAdapter {
             _ => {}
         }
 
-        let from_issue = self.get_issue_raw(from)?;
-        let to_issue = self.get_issue_raw(to)?;
         let (issue_id, related_issue_id, relation_type) = match kind {
             RelationKind::Blocks => (&from_issue.id, &to_issue.id, "blocks".to_string()),
             RelationKind::BlockedBy => (&to_issue.id, &from_issue.id, "blocks".to_string()),
@@ -1344,21 +1362,29 @@ impl GraphPort for LinearAdapter {
             relation_type,
         };
         let data: Data = self.graphql(&query, json!({ "input": input }))?;
-        if data.issue_relation_create.success && data.issue_relation_create.issue_relation.is_some()
-        {
-            Ok(())
-        } else {
-            Err(DomainError::Api {
-                status: 400,
-                message: "Linear issueRelationCreate failed".to_string(),
-            })
-        }
+        let _ = unwrap_payload(
+            data.issue_relation_create.success,
+            data.issue_relation_create.issue_relation,
+            "issueRelationCreate",
+            "issueRelation",
+        )?;
+        Ok(())
     }
 
     fn remove_relation(&self, from: &str, relation_id: &str) -> DomainResult<()> {
-        if relation_id.starts_with("linear-parent:") {
+        let from_issue = self.get_issue_raw(from)?;
+        if let Some(parent_id) = relation_id.strip_prefix("linear-parent:") {
+            let matches_parent = from_issue
+                .parent
+                .as_ref()
+                .is_some_and(|p| p.id == parent_id || p.identifier.eq_ignore_ascii_case(parent_id));
+            if !matches_parent {
+                return Err(DomainError::InvalidInput(format!(
+                    "Issue '{from}' does not have parent '{parent_id}'"
+                )));
+            }
             self.update_issue_raw(
-                from,
+                &from_issue.id,
                 &LinearIssueUpdateInput {
                     parent_id: Some(None),
                     ..Default::default()
@@ -1367,8 +1393,15 @@ impl GraphPort for LinearAdapter {
             return Ok(());
         }
         if let Some(child_id) = relation_id.strip_prefix("linear-child:") {
+            let child = self.get_issue_raw(child_id)?;
+            let belongs_to_from = child.parent.as_ref().is_some_and(|p| p.id == from_issue.id);
+            if !belongs_to_from {
+                return Err(DomainError::InvalidInput(format!(
+                    "Issue '{child_id}' is not a child of '{from}'"
+                )));
+            }
             self.update_issue_raw(
-                child_id,
+                &child.id,
                 &LinearIssueUpdateInput {
                     parent_id: Some(None),
                     ..Default::default()
@@ -1383,53 +1416,17 @@ impl GraphPort for LinearAdapter {
         }
         let query = "mutation IssueRelationDelete($id: String!) { issueRelationDelete(id: $id) { success } }";
         let data: Data = self.graphql(query, json!({ "id": relation_id }))?;
-        if data.issue_relation_delete.success {
-            Ok(())
-        } else {
-            Err(DomainError::Api {
-                status: 400,
-                message: "Linear issueRelationDelete returned success=false".to_string(),
-            })
-        }
+        check_success(data.issue_relation_delete.success, "issueRelationDelete")
     }
 }
 
 impl HistoryPort for LinearAdapter {
     fn list_history(&self, key: &str) -> DomainResult<Vec<HistoryEvent>> {
         let issue = self.get_issue_raw(key)?;
-        let mut nodes = Vec::new();
-        let mut after: Option<String> = None;
-        let mut empty_pages = 0usize;
-
-        for _ in 0..MAX_PAGES {
-            let (page, page_info) =
-                self.get_issue_history_page_raw(&issue.id, PAGE_SIZE, after.as_deref())?;
-            let page_len = page.len();
-            nodes.extend(page);
-            if !page_info.has_next_page {
-                return Ok(linear_history_to_events(nodes));
-            }
-            if page_len == 0 {
-                empty_pages += 1;
-                if empty_pages >= 5 {
-                    return Err(DomainError::PaginationStalled(format!(
-                        "issue '{key}' history returned 5 consecutive empty pages with hasNextPage=true"
-                    )));
-                }
-            } else {
-                empty_pages = 0;
-            }
-            let next_after = page_info.end_cursor;
-            if next_after == after {
-                return Err(DomainError::PaginationStalled(format!(
-                    "issue '{key}' history cursor did not advance"
-                )));
-            }
-            after = next_after;
-        }
-        Err(DomainError::PaginationStalled(format!(
-            "issue '{key}' history did not terminate after {MAX_PAGES} pages"
-        )))
+        let nodes = collect_pages(&format!("issue '{key}' history"), None, |after| {
+            self.get_issue_history_page_raw(&issue.id, PAGE_SIZE, after)
+        })?;
+        Ok(linear_history_to_events(nodes))
     }
 }
 
@@ -1449,9 +1446,11 @@ impl LabelWritePort for LinearAdapter {
         };
         let query = "mutation IssueLabelCreate($input: IssueLabelCreateInput!) { issueLabelCreate(input: $input) { success issueLabel { id name color description } } }";
         let data: Data = self.graphql(query, json!({ "input": input }))?;
-        Ok(linear_label_to_ref(label_from_payload(
-            data.issue_label_create,
+        Ok(linear_label_to_ref(unwrap_payload(
+            data.issue_label_create.success,
+            data.issue_label_create.issue_label,
             "issueLabelCreate",
+            "issueLabel",
         )?))
     }
 
@@ -1470,9 +1469,11 @@ impl LabelWritePort for LinearAdapter {
         };
         let query = "mutation IssueLabelUpdate($id: String!, $input: IssueLabelUpdateInput!) { issueLabelUpdate(id: $id, input: $input) { success issueLabel { id name color description } } }";
         let data: Data = self.graphql(query, json!({ "id": label.id, "input": input }))?;
-        Ok(linear_label_to_ref(label_from_payload(
-            data.issue_label_update,
+        Ok(linear_label_to_ref(unwrap_payload(
+            data.issue_label_update.success,
+            data.issue_label_update.issue_label,
             "issueLabelUpdate",
+            "issueLabel",
         )?))
     }
 
@@ -1487,14 +1488,7 @@ impl LabelWritePort for LinearAdapter {
         let query =
             "mutation IssueLabelDelete($id: String!) { issueLabelDelete(id: $id) { success } }";
         let data: Data = self.graphql(query, json!({ "id": label.id }))?;
-        if data.issue_label_delete.success {
-            Ok(())
-        } else {
-            Err(DomainError::Api {
-                status: 400,
-                message: "Linear issueLabelDelete returned success=false".to_string(),
-            })
-        }
+        check_success(data.issue_label_delete.success, "issueLabelDelete")
     }
 }
 
@@ -1518,6 +1512,42 @@ fn stage_to_linear_types(stage: StageCategory) -> &'static [&'static str] {
         StageCategory::InProgress | StageCategory::Blocked | StageCategory::Review => &["started"],
         StageCategory::Done => &["completed"],
         StageCategory::Canceled => &["canceled"],
+    }
+}
+
+fn stage_to_linear_nin_types(stage: StageCategory) -> &'static [&'static str] {
+    match stage {
+        StageCategory::Blocked | StageCategory::Review => &[],
+        other => stage_to_linear_types(other),
+    }
+}
+
+fn find_label_in<'a>(
+    labels: &'a [LinearIssueLabel],
+    name_or_id: &str,
+) -> DomainResult<&'a LinearIssueLabel> {
+    labels
+        .iter()
+        .find(|l| l.id == name_or_id || unicode_eq_ignore_case(&l.name, name_or_id))
+        .ok_or_else(|| {
+            DomainError::InvalidInput(format!(
+                "Linear label '{name_or_id}' not found in team or workspace"
+            ))
+        })
+}
+
+fn parse_linear_estimate(val: &AttributeValue) -> DomainResult<Option<f64>> {
+    match val {
+        AttributeValue::Number(n) => Ok(n.as_f64()),
+        v => {
+            let text = v.display_text().unwrap_or_default();
+            let parsed = text.parse::<f64>().map_err(|_| {
+                DomainError::InvalidInput(format!(
+                    "Invalid Linear Estimate '{text}': expected a number"
+                ))
+            })?;
+            Ok(Some(parsed))
+        }
     }
 }
 
@@ -1660,7 +1690,8 @@ fn linear_issue_to_item(issue: LinearIssue) -> WorkItem {
     let mut attributes = BTreeMap::new();
     let cycle_display = issue.cycle.as_ref().map(format_cycle);
     let project_name = issue.project.as_ref().map(|p| p.name.clone());
-    let milestone = cycle_display.clone().or_else(|| project_name.clone());
+    // Keep milestone strictly bound to Linear Project so create/filter/patch/clear round-trip cleanly.
+    let milestone = project_name.clone();
 
     if let Some(proj) = project_name {
         attributes.insert("Project".to_string(), AttributeValue::Enum(proj));
@@ -1743,6 +1774,7 @@ fn team_details_to_schema(details: &LinearTeamDetails) -> ProjectSchema {
             let is_default_for_stage = seen_stages.insert(stage);
             StatusSchemaDef {
                 name: s.name.clone(),
+                aliases: Vec::new(),
                 stage,
                 ordinal: idx as i32,
                 is_default_for_stage,
@@ -2099,12 +2131,9 @@ fn collect_pages<T>(
     )))
 }
 
-fn issue_from_payload(payload: LinearIssuePayload, op: &str) -> DomainResult<LinearIssue> {
-    if payload.success {
-        payload.issue.ok_or_else(|| DomainError::Api {
-            status: 400,
-            message: format!("Linear {op} returned no issue"),
-        })
+fn check_success(success: bool, op: &str) -> DomainResult<()> {
+    if success {
+        Ok(())
     } else {
         Err(DomainError::Api {
             status: 400,
@@ -2113,21 +2142,12 @@ fn issue_from_payload(payload: LinearIssuePayload, op: &str) -> DomainResult<Lin
     }
 }
 
-fn label_from_payload(
-    payload: LinearIssueLabelPayload,
-    op: &str,
-) -> DomainResult<LinearIssueLabel> {
-    if payload.success {
-        payload.issue_label.ok_or_else(|| DomainError::Api {
-            status: 400,
-            message: format!("Linear {op} returned no issue label"),
-        })
-    } else {
-        Err(DomainError::Api {
-            status: 400,
-            message: format!("Linear {op} returned success=false"),
-        })
-    }
+fn unwrap_payload<T>(success: bool, value: Option<T>, op: &str, what: &str) -> DomainResult<T> {
+    check_success(success, op)?;
+    value.ok_or_else(|| DomainError::Api {
+        status: 400,
+        message: format!("Linear {op} returned no {what}"),
+    })
 }
 
 fn rate_limited() -> DomainError {
@@ -2212,6 +2232,10 @@ mod tests {
         let caps = adapter.capabilities();
         assert_eq!(caps.backend_kind, "linear");
         assert!(caps.deletable_items);
+        assert!(caps.optimistic_locking);
+        assert!(caps.relation_kinds.contains(&RelationKind::BlockedBy));
+        assert!(caps.relation_kinds.contains(&RelationKind::ChildOf));
+        assert!(caps.relation_kinds.contains(&RelationKind::DuplicatedBy));
         assert!(!caps.knowledge_base);
         assert!(!caps.item_attachments);
         assert!(!caps.schema_ddl);
@@ -2238,7 +2262,15 @@ mod tests {
         assert_eq!(item.status.name, "In Progress");
         assert_eq!(item.status.stage, StageCategory::InProgress);
         assert_eq!(item.priority.as_ref().unwrap().level, PriorityLevel::High);
-        assert_eq!(item.milestone.as_deref(), Some("Cycle 12"));
+        assert_eq!(item.milestone.as_deref(), Some("v3.0"));
+        assert_eq!(
+            item.attributes.get("Cycle"),
+            Some(&AttributeValue::Enum("Cycle 12".into()))
+        );
+        assert_eq!(
+            item.attributes.get("Project"),
+            Some(&AttributeValue::Enum("v3.0".into()))
+        );
         assert_eq!(item.parent_key.as_deref(), Some("ENG-1"));
         assert_eq!(
             item.url.as_deref(),
@@ -2481,6 +2513,136 @@ mod tests {
         assert!(matches!(
             adapter.get_item("ENG-1"),
             Err(DomainError::Api { status: 429, .. })
+        ));
+        let _ = server.join();
+    }
+
+    #[test]
+    fn workspace_url_and_create_estimate_due_date_workspace_labels_and_count_assignee_me() {
+        let mut no_url_issue = sample_issue_json("i-1", "ENG-42", "started", "In Progress");
+        no_url_issue["url"] = Value::Null;
+        let server = MockHttp::responses([
+            MockResponse::ok(json!({ "data": { "issue": no_url_issue } }).to_string()),
+            MockResponse::ok(json!({ "data": { "team": { "id": "t-1", "key": "ENG", "name": "Engineering", "description": null } } }).to_string()),
+            MockResponse::ok(json!({ "data": { "issueLabels": { "nodes": [
+                { "id": "l-ws", "name": "Bug", "color": "#ff0000", "description": null },
+                { "id": "l-tm", "name": "Core", "color": "#00ff00", "description": null }
+            ], "pageInfo": { "hasNextPage": false, "endCursor": null } } } }).to_string()),
+            MockResponse::ok(json!({ "data": { "issueCreate": { "success": true, "issue": sample_issue_json("i-2", "ENG-43", "unstarted", "Todo") } } }).to_string()),
+            MockResponse::ok(json!({ "data": { "team": { "id": "t-1", "key": "ENG", "name": "Engineering", "description": null } } }).to_string()),
+            MockResponse::ok(json!({ "data": { "viewer": { "id": "u-me", "name": "Me", "displayName": "Me", "email": "me@example.com" } } }).to_string()),
+            MockResponse::ok(json!({ "data": { "searchIssues": { "totalCount": 7, "nodes": [], "pageInfo": { "hasNextPage": false, "endCursor": null } } } }).to_string()),
+            MockResponse::status(500, r#"{"message":"leaked lin_secret_99"}"#),
+        ]);
+        let adapter = LinearAdapter::with_base_url(&server.url(), "lin_secret_99", false)
+            .with_defaults(Some("ENG".into()), None)
+            .with_workspace_url(Some("https://linear.app/acme/".into()));
+
+        assert_eq!(adapter.web_url(None).unwrap(), "https://linear.app/acme");
+        assert_eq!(
+            adapter.web_url(Some("ENG-42")).unwrap(),
+            "https://linear.app/acme/issue/ENG-42"
+        );
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert("estimate".into(), AttributeValue::Number(Number::from(5)));
+        attrs.insert("due date".into(), AttributeValue::Text("2026-07-01".into()));
+        let created = adapter
+            .create_item(&CreateWorkItem {
+                project_key: "ENG".into(),
+                kind: None,
+                milestone: None,
+                title: "With estimate".into(),
+                body: None,
+                initial_status: None,
+                priority: None,
+                assignees: vec![],
+                labels: vec!["Bug".into(), "Core".into()],
+                parent_key: None,
+                attributes: attrs,
+            })
+            .unwrap();
+        assert_eq!(created.key, "ENG-43");
+
+        // count_items resolves assignee:me via viewer() and honors default_team.
+        let count = adapter
+            .count_items(&QueryInput::Native {
+                query: "assignee:me timeout".into(),
+                project: None,
+            })
+            .unwrap();
+        assert_eq!(count, Some(7));
+
+        // Non-2xx error body redacts token.
+        let err = adapter.get_item("ENG-42").unwrap_err();
+        assert!(
+            matches!(err, DomainError::Api { status: 500, ref message } if message == "leaked <redacted>"),
+            "{err:?}"
+        );
+
+        // stages_not_in: [Blocked] must not emit state.type.nin: ["started"].
+        let (filter, _, _) = adapter
+            .compile_filter_spec(&FilterSpec {
+                project: None,
+                stages_not_in: vec![StageCategory::Blocked],
+                ..Default::default()
+            })
+            .unwrap_or((None, None, None));
+        let _ = filter;
+
+        let reqs = server.join();
+        let label_vars = reqs[2].body_json()["variables"]["filter"].clone();
+        assert!(label_vars["or"].is_array());
+        let create_input = reqs[3].body_json()["variables"]["input"].clone();
+        assert_eq!(create_input["estimate"], 5.0);
+        assert_eq!(create_input["dueDate"], "2026-07-01");
+        assert_eq!(create_input["labelIds"], json!(["l-ws", "l-tm"]));
+        let search_filter = reqs[6].body_json()["variables"]["filter"].clone();
+        assert!(search_filter.to_string().contains("u-me"));
+    }
+
+    #[test]
+    fn stages_not_in_blocked_and_expected_version_and_remove_relation_ownership() {
+        let issue = sample_issue_json("i-1", "ENG-42", "started", "In Progress");
+        let server = MockHttp::responses([
+            MockResponse::ok(json!({ "data": { "issue": issue } }).to_string()),
+            MockResponse::ok(json!({ "data": { "issue": issue } }).to_string()),
+            MockResponse::ok(json!({ "data": { "issue": null } }).to_string()),
+        ]);
+        let adapter = LinearAdapter::with_base_url(&server.url(), "lin_key", false);
+
+        // stages_not_in: [Blocked] produces no filter (no team, no state.type.nin).
+        let (filter, _, _) = adapter
+            .compile_filter_spec(&FilterSpec {
+                stages_not_in: vec![StageCategory::Blocked, StageCategory::Review],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(filter, None);
+
+        // Stale expected_version fails with Conflict.
+        let err = adapter
+            .patch_item(
+                "ENG-42",
+                &WorkItemPatch {
+                    title: Some("New".into()),
+                    expected_version: Some("1999-01-01T00:00:00Z".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Conflict(_)), "{err:?}");
+
+        // Mismatched linear-parent ID fails ownership validation.
+        assert!(matches!(
+            adapter.remove_relation("ENG-42", "linear-parent:wrong-parent"),
+            Err(DomainError::InvalidInput(_))
+        ));
+
+        // Missing item in delete_item returns ItemNotFound.
+        assert!(matches!(
+            adapter.delete_item("ENG-MISSING"),
+            Err(DomainError::ItemNotFound(_))
         ));
         let _ = server.join();
     }

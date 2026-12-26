@@ -46,6 +46,18 @@ impl CustomFieldType {
     }
 }
 
+impl std::str::FromStr for CustomFieldType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| {
+            format!(
+                "unknown custom field type '{s}'; expected one of: enum, multi-enum, state, text, date, integer, float, period"
+            )
+        })
+    }
+}
+
 /// Type of value bundle backing enum/state/owned/version/build custom fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,6 +79,18 @@ impl BundleType {
             "build" => Some(Self::Build),
             _ => None,
         }
+    }
+}
+
+impl std::str::FromStr for BundleType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| {
+            format!(
+                "unknown bundle type '{s}'; expected one of: enum, state, owned-field, version, build"
+            )
+        })
     }
 }
 
@@ -172,5 +196,16 @@ mod tests {
             Some(BundleType::OwnedField)
         );
         assert_eq!(BundleType::parse("bogus"), None);
+
+        assert_eq!(
+            "int".parse::<CustomFieldType>().unwrap(),
+            CustomFieldType::Integer
+        );
+        assert!("bogus".parse::<CustomFieldType>().is_err());
+        assert_eq!(
+            "owned-field".parse::<BundleType>().unwrap(),
+            BundleType::OwnedField
+        );
+        assert!("bogus".parse::<BundleType>().is_err());
     }
 }

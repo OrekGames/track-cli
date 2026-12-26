@@ -133,7 +133,8 @@ fn capabilities_and_optional_ports_have_zero_stubs() {
     assert_eq!(caps.backend_kind, "github");
     assert!(!caps.deletable_items);
     assert!(caps.relation_kinds.contains(&RelationKind::ParentOf));
-    assert_eq!(caps.relation_kinds.len(), 1);
+    assert!(caps.relation_kinds.contains(&RelationKind::ChildOf));
+    assert_eq!(caps.relation_kinds.len(), 2);
     assert!(caps.unlink);
     assert!(caps.knowledge_base);
     assert!(caps.knowledge_hierarchy);
@@ -141,16 +142,18 @@ fn capabilities_and_optional_ports_have_zero_stubs() {
     assert!(caps.history);
     assert!(!caps.item_attachments);
     assert!(!caps.comment_attachments);
+    assert!(caps.doc_attachments);
     assert!(!caps.atomic_batch);
     assert!(caps.label_write);
     assert!(!caps.schema_ddl);
-    assert!(!caps.optimistic_locking);
+    assert!(caps.optimistic_locking);
 
     assert!(adapter.as_deletable().is_none());
     assert!(adapter.as_graph().is_some());
     assert!(adapter.as_knowledge().is_some());
     assert!(adapter.as_history().is_some());
     assert!(adapter.as_attachments().is_none());
+    assert!(adapter.as_doc_attachments().is_some());
     assert!(adapter.as_batch().is_none());
     assert!(adapter.as_label_write().is_some());
     assert!(adapter.as_schema_admin().is_none());
@@ -165,11 +168,25 @@ fn project_schema_is_static_and_project_independent() {
     assert!(schema.is_project_independent);
     assert!(schema.exhaustive_fields);
     assert_eq!(schema.status_field_name, "Status");
-    assert_eq!(schema.states.len(), 2);
+    assert_eq!(schema.states.len(), 3);
     assert_eq!(schema.states[0].name, "open");
     assert_eq!(schema.states[0].stage, StageCategory::Todo);
+    assert_eq!(
+        schema.states[0].aliases,
+        vec!["reopen", "reopened", "in progress"]
+    );
     assert_eq!(schema.states[1].name, "closed");
     assert_eq!(schema.states[1].stage, StageCategory::Done);
+    assert_eq!(
+        schema.states[1].aliases,
+        vec!["close", "done", "completed", "resolved"]
+    );
+    assert_eq!(schema.states[2].name, "not_planned");
+    assert_eq!(schema.states[2].stage, StageCategory::Canceled);
+    assert_eq!(
+        schema.states[2].aliases,
+        vec!["canceled", "cancelled", "wontfix"]
+    );
 }
 
 // ============================================================================
@@ -601,10 +618,11 @@ fn create_item_with_parent_and_initial_closed_status() {
 }
 
 #[test]
-fn patch_item_returns_patch_body_without_refetch_on_simple_update() {
-    let server = MockHttp::once(MockResponse::ok(
-        mock_github_issue(42, "New title").to_string(),
-    ));
+fn patch_item_checks_existing_issue_before_patching() {
+    let server = MockHttp::responses([
+        MockResponse::ok(mock_github_issue(42, "Old title").to_string()),
+        MockResponse::ok(mock_github_issue(42, "New title").to_string()),
+    ]);
     let adapter = adapter_for(&server);
     let patch = WorkItemPatch {
         title: Some("New title".into()),
@@ -614,10 +632,11 @@ fn patch_item_returns_patch_body_without_refetch_on_simple_update() {
     assert_eq!(updated.title, "New title");
 
     let reqs = server.join();
-    assert_eq!(reqs.len(), 1);
-    assert_eq!(reqs[0].method, "PATCH");
-    assert_eq!(reqs[0].path(), "/repos/owner/repo/issues/42");
-    assert_eq!(reqs[0].body_json(), json!({"title": "New title"}));
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].method, "GET");
+    assert_eq!(reqs[1].method, "PATCH");
+    assert_eq!(reqs[1].path(), "/repos/owner/repo/issues/42");
+    assert_eq!(reqs[1].body_json(), json!({"title": "New title"}));
 }
 
 #[test]
@@ -656,6 +675,7 @@ fn transition_item_handles_stage_status_name_and_optional_comment() {
     canceled["state_reason"] = json!("not_planned");
 
     let server = MockHttp::responses([
+        MockResponse::ok(mock_github_issue(42, "Canceled issue").to_string()),
         MockResponse::ok(canceled.to_string()),
         MockResponse::status(201, mock_github_comment(99).to_string()),
     ]);
@@ -674,15 +694,16 @@ fn transition_item_handles_stage_status_name_and_optional_comment() {
     assert_eq!(item.status.stage, StageCategory::Canceled);
 
     let reqs = server.join();
-    assert_eq!(reqs[0].method, "PATCH");
-    assert_eq!(reqs[0].path(), "/repos/owner/repo/issues/42");
+    assert_eq!(reqs[0].method, "GET");
+    assert_eq!(reqs[1].method, "PATCH");
+    assert_eq!(reqs[1].path(), "/repos/owner/repo/issues/42");
     assert_eq!(
-        reqs[0].body_json(),
+        reqs[1].body_json(),
         json!({"state": "closed", "state_reason": "not_planned"})
     );
-    assert_eq!(reqs[1].method, "POST");
-    assert_eq!(reqs[1].path(), "/repos/owner/repo/issues/42/comments");
-    assert_eq!(reqs[1].body_json(), json!({"body": "Closing as duplicate"}));
+    assert_eq!(reqs[2].method, "POST");
+    assert_eq!(reqs[2].path(), "/repos/owner/repo/issues/42/comments");
+    assert_eq!(reqs[2].body_json(), json!({"body": "Closing as duplicate"}));
 }
 
 #[test]
@@ -1384,11 +1405,11 @@ fn base_url_trailing_slash_milestone_lookup_and_error_body_edge_cases() {
         (422, "Validation Failed".into())
     );
 
-    // 404 on get_item stays Api(404)
-    assert_eq!(
-        api_error(adapter.get_item("99999").unwrap_err()),
-        (404, "Not Found".into())
-    );
+    // 404 on get_item maps uniformly to ItemNotFound
+    assert!(matches!(
+        adapter.get_item("99999"),
+        Err(DomainError::ItemNotFound(ref key)) if key == "99999"
+    ));
 
     // Unknown attributes on patch_item fail validation before any HTTP call
     let mut bad_attrs = BTreeMap::new();
@@ -1408,4 +1429,241 @@ fn base_url_trailing_slash_milestone_lookup_and_error_body_edge_cases() {
     assert_eq!(reqs[0].path(), "/repos/owner/repo/issues/42");
     assert_eq!(reqs[1].path(), "/repos/owner/repo/milestones");
     assert_eq!(reqs[2].body_json()["milestone"], 7);
+}
+
+#[test]
+fn cross_repo_key_rejection_project_key_create_and_search_repository_url() {
+    let adapter =
+        GitHubAdapter::with_base_url("https://api.github.com", "owner", "repo", "tok", false);
+    for bad_key in ["other/repo#42", "garbage#42", "a/b/c#42"] {
+        assert!(
+            matches!(adapter.get_item(bad_key), Err(DomainError::InvalidInput(_))),
+            "expected InvalidInput for {bad_key}"
+        );
+        assert!(
+            matches!(
+                adapter.patch_item(bad_key, &WorkItemPatch::default()),
+                Err(DomainError::InvalidInput(_))
+            ),
+            "expected InvalidInput for patch {bad_key}"
+        );
+    }
+
+    // create_item honors cmd.project_key, search_items derives repo from repository_url.
+    let mut other_issue = mock_github_issue(7, "Other repo issue");
+    other_issue["repository_url"] = json!("https://api.github.com/repos/other/lib");
+    let server = MockHttp::responses([
+        MockResponse::status(201, other_issue.to_string()),
+        MockResponse::ok(
+            json!({
+                "total_count": 1,
+                "incomplete_results": false,
+                "items": [other_issue]
+            })
+            .to_string(),
+        ),
+    ]);
+    let adapter = adapter_for(&server);
+    let created = adapter
+        .create_item(&CreateWorkItem {
+            project_key: "other/lib".into(),
+            kind: None,
+            milestone: None,
+            title: "Other repo issue".into(),
+            body: None,
+            initial_status: None,
+            priority: None,
+            assignees: vec![],
+            labels: vec![],
+            parent_key: None,
+            attributes: BTreeMap::new(),
+        })
+        .unwrap();
+    assert_eq!(created.key, "other/lib#7");
+
+    let page = adapter
+        .search_items(
+            &QueryInput::Filter(Box::new(FilterSpec {
+                project: Some("other/lib".into()),
+                ..Default::default()
+            })),
+            PageReq::new(10),
+        )
+        .unwrap();
+    assert_eq!(page.items[0].key, "other/lib#7");
+    let reqs = server.join();
+    assert_eq!(reqs[0].path(), "/repos/other/lib/issues");
+}
+
+#[test]
+fn not_planned_to_done_clears_reason_and_enforces_expected_version_and_pr_guard() {
+    let mut not_planned = mock_github_issue(42, "Old canceled");
+    not_planned["state"] = json!("closed");
+    not_planned["state_reason"] = json!("not_planned");
+    let mut done = mock_github_issue(42, "Now done");
+    done["state"] = json!("closed");
+    done["state_reason"] = json!("completed");
+
+    let server = MockHttp::responses([
+        MockResponse::ok(not_planned.to_string()).with_header("ETag", r#"W/"v1""#),
+        MockResponse::ok(done.to_string()).with_header("ETag", r#"W/"v2""#),
+        MockResponse::ok(done.to_string()).with_header("ETag", r#"W/"v2""#),
+        MockResponse::ok(mock_github_pr(99, "PR").to_string()),
+        MockResponse::ok(mock_github_pr(99, "PR").to_string()),
+    ]);
+    let adapter = adapter_for(&server);
+    let transitioned = adapter
+        .transition_item(
+            "42",
+            &TransitionRequest {
+                target: TransitionTarget::StatusName("done".into()),
+                transition_attributes: BTreeMap::new(),
+                comment: None,
+                expected_version: Some(r#"W/"v1""#.into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(transitioned.status.stage, StageCategory::Done);
+
+    // Stale expected_version fails with Conflict before PATCH.
+    let err = adapter
+        .patch_item(
+            "42",
+            &WorkItemPatch {
+                title: Some("Nope".into()),
+                expected_version: Some(r#"W/"v1""#.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, DomainError::Conflict(_)), "{err:?}");
+
+    // PRs rejected on both patch_item and transition_item before PATCH.
+    assert!(matches!(
+        adapter.patch_item(
+            "99",
+            &WorkItemPatch {
+                title: Some("x".into()),
+                ..Default::default()
+            }
+        ),
+        Err(DomainError::ItemNotFound(_))
+    ));
+    assert!(matches!(
+        adapter.transition_item(
+            "99",
+            &TransitionRequest {
+                target: TransitionTarget::Stage {
+                    stage: StageCategory::Done
+                },
+                transition_attributes: BTreeMap::new(),
+                comment: None,
+                expected_version: None,
+            }
+        ),
+        Err(DomainError::ItemNotFound(_))
+    ));
+
+    // Non-empty transition_attributes rejected cleanly.
+    let mut attrs = BTreeMap::new();
+    attrs.insert("Resolution".into(), AttributeValue::Text("Done".into()));
+    assert!(matches!(
+        adapter.transition_item(
+            "42",
+            &TransitionRequest {
+                target: TransitionTarget::StatusName("done".into()),
+                transition_attributes: attrs,
+                comment: None,
+                expected_version: None,
+            }
+        ),
+        Err(DomainError::Unsupported(_))
+    ));
+
+    let reqs = server.join();
+    assert_eq!(
+        reqs[1].body_json(),
+        json!({"state": "closed", "state_reason": "completed"})
+    );
+}
+
+#[test]
+fn quote_github_term_text_neutralization_done_stage_and_user_scope() {
+    use super::convert::quote_github_term;
+    assert_eq!(quote_github_term(r#"a\b"c"#), r#""a\\b\"c""#);
+    assert_eq!(quote_github_term("bug,urgent"), r#""bug,urgent""#);
+    assert_eq!(quote_github_term("-wip"), r#""-wip""#);
+
+    let done = compile_query(
+        &QueryInput::Filter(Box::new(FilterSpec {
+            stages_in: vec![StageCategory::Done],
+            text: Some("repo:other/r is:pr".into()),
+            ..Default::default()
+        })),
+        "owner",
+        "repo",
+    )
+    .unwrap();
+    assert_eq!(
+        done.q.as_deref(),
+        Some(r#"repo:owner/repo is:issue is:closed -reason:"not planned" "repo:other/r is:pr""#)
+    );
+
+    let user_scoped = compile_query(
+        &QueryInput::Native {
+            query: "USER:octocat is:open".into(),
+            project: None,
+        },
+        "owner",
+        "repo",
+    )
+    .unwrap();
+    assert_eq!(
+        user_scoped.q.as_deref(),
+        Some("USER:octocat is:open is:issue")
+    );
+}
+
+#[test]
+fn remove_relation_resolves_bare_issue_number_fallback_and_doc_attachments_work() {
+    let server = MockHttp::responses([
+        MockResponse::status(404, json!({"message": "Not Found"}).to_string()),
+        MockResponse::ok(mock_github_issue(42, "Child").to_string()),
+        MockResponse::status(200, "{}"),
+    ]);
+    let adapter = adapter_for(&server);
+    adapter.remove_relation("10", "42").unwrap();
+    let reqs = server.join();
+    assert_eq!(reqs[0].body_json(), json!({"sub_issue_id": 42}));
+    assert_eq!(reqs[1].path(), "/repos/owner/repo/issues/42");
+    assert_eq!(reqs[2].body_json(), json!({"sub_issue_id": 1042}));
+
+    // DocAttachmentPort delegates to GitHubWiki.
+    let temp = TempDir::new().unwrap();
+    let cache = init_test_wiki(&temp);
+    let src = temp.path().join("spec.txt");
+    fs::write(&src, b"spec bytes").unwrap();
+    let wiki = GitHubWiki::new_with_cache_dir("owner", "repo", "tok", cache);
+    let adapter = GitHubAdapter::new("owner", "repo", "tok", false).with_wiki(wiki);
+    let port = adapter.as_doc_attachments().expect("doc_attachments port");
+    let uploaded = port
+        .upload_doc_attachments(
+            "owner/repo#Home",
+            &crate::domain::AttachmentUpload {
+                files: vec![crate::domain::AttachmentUploadFile {
+                    path: src,
+                    name: Some("spec.txt".into()),
+                    mime_type: Some("text/plain".into()),
+                }],
+                comment: None,
+                silent: false,
+                minor_edit: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(uploaded.len(), 1);
+    assert_eq!(uploaded[0].name, "spec.txt");
+    let listed = port.list_doc_attachments("Home").unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "spec.txt");
 }

@@ -12,8 +12,8 @@ Fetch GitLab issue #1 in project myproject, add a comment saying "Starting work"
 default_project = "myproject"
 
 [expected_outcomes]
-issue_fetched = { method_called = "get_item", issue = "#1" }
-comment_added = { method_called = "add_comment", issue = "#1", contains = "Starting" }
+issue_fetched = { method_called = "get_item", issue = "1" }
+comment_added = { method_called = "add_comment", issue = "1", contains = "Starting" }
 issues_searched = { method_called = "search_items" }
 labels_listed = { method_called = "list_labels" }
 

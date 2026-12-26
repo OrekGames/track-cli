@@ -477,7 +477,7 @@ fn gitlab_probe_status_errors_keep_their_text() {
             "Not Found",
             r#"{"message":"404 Project Not Found"}"#,
             format!(
-                "Error: Failed to validate GitLab project '{FIXTURE_PROJECT}': API error (404): 404 Project Not Found"
+                "Error: Failed to validate GitLab project '{FIXTURE_PROJECT}': Project not found: {FIXTURE_PROJECT}"
             ),
         ),
     ];

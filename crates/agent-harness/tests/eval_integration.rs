@@ -242,11 +242,13 @@ fn test_evaluate_empty_log_and_full_v3_workflow() {
     assert!(!strict_fail.status.success());
     assert!(String::from_utf8_lossy(&strict_fail.stderr).contains("Not all expected outcomes"));
 
+    // Incomplete workflow fails even without --strict (regardless of --min-score).
     let low_min = track_agent()
         .args(["evaluate", scenario.to_str().unwrap(), "--min-score", "0"])
         .output()
         .unwrap();
-    assert!(low_min.status.success());
+    assert!(!low_min.status.success());
+    assert!(String::from_utf8_lossy(&low_min.stderr).contains("Not all expected outcomes"));
 
     // Complete v3.0 workflow
     track::mock::log_cli_command(
@@ -297,7 +299,11 @@ fn test_evaluate_all_skips_empty_logs_and_scores_populated_ones() {
     track::mock::log_cli_command(
         &populated,
         "transition_item",
-        &[("key", "DEMO-1"), ("target", "in_progress")],
+        &[
+            ("key", "DEMO-1"),
+            ("target", "In Progress"),
+            ("stage", "in_progress"),
+        ],
     );
 
     let out = track_agent()

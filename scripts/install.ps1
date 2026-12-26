@@ -230,7 +230,7 @@ try {
     Write-Step "  track --version"
     Write-Step ""
     Write-Step "Optional agent skills:"
-    Write-Step "  track init --skills"
+    Write-Step "  track agent install"
 } finally {
     Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue
 }

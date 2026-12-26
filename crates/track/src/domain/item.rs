@@ -118,6 +118,20 @@ impl PriorityLevel {
             Self::None => "none",
         }
     }
+
+    /// Infer a canonical [`PriorityLevel`] from a backend priority display name.
+    pub fn infer_from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "highest" | "blocker" | "critical" | "urgent" | "p0" | "show-stopper" => {
+                Some(Self::Urgent)
+            }
+            "high" | "major" | "p1" => Some(Self::High),
+            "medium" | "normal" | "p2" => Some(Self::Normal),
+            "low" | "minor" | "p3" => Some(Self::Low),
+            "lowest" | "trivial" | "none" | "p4" => Some(Self::None),
+            _ => Option::None,
+        }
+    }
 }
 
 impl fmt::Display for PriorityLevel {
@@ -434,5 +448,30 @@ mod tests {
             let json = serde_json::to_string(&stage).unwrap();
             assert_eq!(serde_json::from_str::<StageCategory>(&json).unwrap(), stage);
         }
+    }
+
+    #[test]
+    fn priority_level_infer_from_name_covers_trackers() {
+        assert_eq!(
+            PriorityLevel::infer_from_name("Show-stopper"),
+            Some(PriorityLevel::Urgent)
+        );
+        assert_eq!(
+            PriorityLevel::infer_from_name(" P1 "),
+            Some(PriorityLevel::High)
+        );
+        assert_eq!(
+            PriorityLevel::infer_from_name("Medium"),
+            Some(PriorityLevel::Normal)
+        );
+        assert_eq!(
+            PriorityLevel::infer_from_name("Minor"),
+            Some(PriorityLevel::Low)
+        );
+        assert_eq!(
+            PriorityLevel::infer_from_name("Trivial"),
+            Some(PriorityLevel::None)
+        );
+        assert_eq!(PriorityLevel::infer_from_name("Custom"), None);
     }
 }

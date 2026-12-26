@@ -1,16 +1,18 @@
 //! Knowledge base document (`track article` / `track doc`) handlers over
-//! optional `KnowledgePort` and `AttachmentPort`.
+//! optional `KnowledgePort` and `DocAttachmentPort`.
 
 use anyhow::{Context, Result, anyhow};
 use colored::Colorize;
 use serde::Serialize;
 
-use crate::adapters::http::{fetch_capped, get_max_results};
+use crate::adapters::http::get_max_results;
 use crate::app::AppContext;
 use crate::cli::{
     ArticleAttachArgs, ArticleCommands, ArticleCommentArgs, ArticleCreateArgs, ArticleUpdateArgs,
 };
-use crate::domain::{BodyPatch, CreateDoc, DocPatch, Document, LabelPatch, PageReq, Patch};
+use crate::domain::{
+    BodyPatch, CreateDoc, DocPatch, Document, LabelPatch, PageReq, Patch, fetch_cursor_pages,
+};
 use crate::errors::CliError;
 use crate::output::{Fetched, PageTotal, Presenter};
 
@@ -19,9 +21,7 @@ pub fn handle_article(
     action: &ArticleCommands,
     presenter: &Presenter<'_>,
 ) -> Result<()> {
-    let kb = ctx.backend.as_knowledge().ok_or_else(|| {
-        CliError::unsupported("Knowledge base", &ctx.backend.capabilities().backend_kind)
-    })?;
+    let kb = ctx.require_knowledge()?;
 
     match action {
         ArticleCommands::Get { id } => {
@@ -38,23 +38,12 @@ pub fn handle_article(
             all,
         } => {
             let (docs, next_cursor, total, fetched) = if *all {
-                let capped = fetch_capped(get_max_results(), |max| {
-                    let mut out = Vec::new();
-                    let mut cur: Option<String> = None;
-                    while out.len() < max {
-                        let need = max - out.len();
-                        let page = kb.list_docs(
-                            project.as_deref(),
-                            PageReq::new(need.min(100)).with_cursor(cur),
-                        )?;
-                        let empty = page.items.is_empty();
-                        out.extend(page.items);
-                        match page.next_cursor {
-                            Some(next) if !empty => cur = Some(next),
-                            _ => break,
-                        }
-                    }
-                    Ok(out)
+                let capped = fetch_cursor_pages(get_max_results(), |cur, need| {
+                    let page = kb.list_docs(
+                        project.as_deref(),
+                        PageReq::new(need.min(100)).with_cursor(cur.map(str::to_string)),
+                    )?;
+                    Ok((page.items, page.next_cursor))
                 })
                 .context("Failed to list documents")?;
                 presenter.progress(&format!("Fetched {} documents", capped.items.len()));
@@ -95,21 +84,12 @@ pub fn handle_article(
             all,
         } => {
             let (docs, next_cursor, total, fetched) = if *all {
-                let capped = fetch_capped(get_max_results(), |max| {
-                    let mut out = Vec::new();
-                    let mut cur: Option<String> = None;
-                    while out.len() < max {
-                        let need = max - out.len();
-                        let page =
-                            kb.search_docs(query, PageReq::new(need.min(100)).with_cursor(cur))?;
-                        let empty = page.items.is_empty();
-                        out.extend(page.items);
-                        match page.next_cursor {
-                            Some(next) if !empty => cur = Some(next),
-                            _ => break,
-                        }
-                    }
-                    Ok(out)
+                let capped = fetch_cursor_pages(get_max_results(), |cur, need| {
+                    let page = kb.search_docs(
+                        query,
+                        PageReq::new(need.min(100)).with_cursor(cur.map(str::to_string)),
+                    )?;
+                    Ok((page.items, page.next_cursor))
                 })
                 .with_context(|| format!("Failed to search documents with query '{query}'"))?;
                 presenter.progress(&format!("Fetched {} documents", capped.items.len()));
@@ -181,12 +161,7 @@ pub fn handle_article(
             presenter.render_item(&doc)
         }
         ArticleCommands::Attachments { id } => {
-            let attachments_port = ctx.backend.as_attachments().ok_or_else(|| {
-                CliError::unsupported(
-                    "Document attachments",
-                    &ctx.backend.capabilities().backend_kind,
-                )
-            })?;
+            let attachments_port = ctx.require_doc_attachments()?;
             let list = attachments_port
                 .list_doc_attachments(id)
                 .with_context(|| format!("Failed to list attachments for document '{id}'"))?;
@@ -202,35 +177,37 @@ pub fn handle_article(
                 )
                 .into());
             }
-            let (comments, fetched) = if *all {
-                let capped = fetch_capped(get_max_results(), |max| {
-                    let mut out = Vec::new();
-                    let mut cur: Option<String> = None;
-                    while out.len() < max {
-                        let need = max - out.len();
-                        let page =
-                            kb.list_doc_comments(id, PageReq::new(need.min(100)).with_cursor(cur))?;
-                        let empty = page.items.is_empty();
-                        out.extend(page.items);
-                        match page.next_cursor {
-                            Some(next) if !empty => cur = Some(next),
-                            _ => break,
-                        }
-                    }
-                    Ok(out)
+            let (comments, next_cursor, total, fetched) = if *all {
+                let capped = fetch_cursor_pages(get_max_results(), |cur, need| {
+                    let page = kb.list_doc_comments(
+                        id,
+                        PageReq::new(need.min(100)).with_cursor(cur.map(str::to_string)),
+                    )?;
+                    Ok((page.items, page.next_cursor))
                 })
                 .with_context(|| format!("Failed to fetch comments for document '{id}'"))?;
                 let fetched = Fetched::from_all(Some(&capped));
-                (capped.items, fetched)
+                (capped.items, None, None, fetched)
             } else {
                 let page = kb
                     .list_doc_comments(id, PageReq::new(*limit))
                     .with_context(|| format!("Failed to fetch comments for document '{id}'"))?;
-                (page.items, Fetched::Page)
+                (page.items, page.next_cursor, page.total, Fetched::Page)
             };
             let shown = comments.len();
             presenter.render_list(&comments)?;
-            presenter.render_cap_notice(shown, fetched);
+            if *all {
+                presenter.render_cap_notice(shown, fetched);
+            } else {
+                presenter.render_page_hint(
+                    shown,
+                    *limit,
+                    0,
+                    next_cursor.as_deref(),
+                    total.map(PageTotal::Live),
+                    fetched,
+                );
+            }
             Ok(())
         }
     }
@@ -268,11 +245,24 @@ fn handle_update(
     args: &ArticleUpdateArgs,
     presenter: &Presenter<'_>,
 ) -> Result<()> {
+    let has_body_flag = args.append_body.is_some()
+        || args.body.is_some()
+        || args.body_file.is_some()
+        || args.content_file.is_some();
+    if args.title.is_none() && !has_body_flag && args.labels.is_empty() {
+        return Err(CliError::new(
+            crate::errors::CliCode::InvalidInput,
+            "No updates specified: provide at least one of --title, --body, --body-file, --append-body, or --label",
+        )
+        .into());
+    }
+
     let body = if let Some(append) = args.append_body.as_deref() {
         Patch::Set(BodyPatch::Append(append.to_string()))
     } else {
         let file = args.body_file.as_deref().or(args.content_file.as_deref());
         match super::resolve_body(args.body.as_deref(), file)? {
+            Some(md) if md.is_empty() => Patch::Clear,
             Some(md) => Patch::Set(BodyPatch::Replace(md)),
             None => Patch::Unchanged,
         }
@@ -336,12 +326,7 @@ fn handle_attach(
     args: &ArticleAttachArgs,
     presenter: &Presenter<'_>,
 ) -> Result<()> {
-    let attachments_port = ctx.backend.as_attachments().ok_or_else(|| {
-        CliError::unsupported(
-            "Document attachments",
-            &ctx.backend.capabilities().backend_kind,
-        )
-    })?;
+    let attachments_port = ctx.require_doc_attachments()?;
     let upload = super::attachments::build_attachment_upload(
         &args.paths,
         args.name.as_deref(),

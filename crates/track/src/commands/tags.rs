@@ -6,7 +6,6 @@ use anyhow::{Context, Result};
 use crate::app::AppContext;
 use crate::cli::TagCommands;
 use crate::domain::UpsertLabel;
-use crate::errors::CliError;
 use crate::output::Presenter;
 
 pub fn handle_tags(
@@ -24,9 +23,7 @@ pub fn handle_tags(
                 .backend
                 .list_labels(project_key.as_deref())
                 .context("Failed to list labels")?;
-            for label in &labels {
-                ctx.lookup().record_label(label);
-            }
+            ctx.lookup().record_labels(&labels);
             presenter.render_list(&labels)
         }
         TagCommands::Create {
@@ -35,9 +32,7 @@ pub fn handle_tags(
             description,
             body_file,
         } => {
-            let writer = ctx.backend.as_label_write().ok_or_else(|| {
-                CliError::unsupported("Label creation", &ctx.backend.capabilities().backend_kind)
-            })?;
+            let writer = ctx.require_label_write()?;
             let resolved_desc = super::resolve_body(description.as_deref(), body_file.as_deref())?;
             let cmd = UpsertLabel {
                 name: name.clone(),
@@ -51,9 +46,7 @@ pub fn handle_tags(
             presenter.render_item(&created)
         }
         TagCommands::Delete { name } => {
-            let writer = ctx.backend.as_label_write().ok_or_else(|| {
-                CliError::unsupported("Label deletion", &ctx.backend.capabilities().backend_kind)
-            })?;
+            let writer = ctx.require_label_write()?;
             writer
                 .delete_label(name)
                 .context("Failed to delete label")?;
@@ -75,9 +68,7 @@ pub fn handle_tags(
             description,
             body_file,
         } => {
-            let writer = ctx.backend.as_label_write().ok_or_else(|| {
-                CliError::unsupported("Label updates", &ctx.backend.capabilities().backend_kind)
-            })?;
+            let writer = ctx.require_label_write()?;
             let resolved_desc = super::resolve_body(description.as_deref(), body_file.as_deref())?;
             let cmd = UpsertLabel {
                 name: new_name.as_deref().unwrap_or(name).to_string(),

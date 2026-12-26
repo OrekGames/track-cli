@@ -237,10 +237,6 @@ pub fn render_prime_text(ctx: &PrimeContext) -> String {
         out.push_str(&format!("warning: {warning}\n"));
     }
 
-    if ctx.projects.is_empty() {
-        return out;
-    }
-
     if ctx.projects.len() > 1 {
         let keys: Vec<String> = ctx
             .projects
@@ -315,6 +311,12 @@ pub fn render_prime_text(ctx: &PrimeContext) -> String {
                 field.value_type
             ));
         }
+        if proj.truncated_values > 0 {
+            out.push_str(&format!(
+                "  (+{} more field values omitted; pass --max-values to expand)\n",
+                proj.truncated_values
+            ));
+        }
         if !proj.assignable_users.is_empty() {
             let users: Vec<String> = proj
                 .assignable_users
@@ -344,6 +346,15 @@ pub fn render_prime_text(ctx: &PrimeContext) -> String {
         } else {
             out.push_str(&format!("labels: {}\n", labels.join(", ")));
         }
+    }
+
+    if !ctx.link_types.is_empty() {
+        let names: Vec<String> = ctx
+            .link_types
+            .iter()
+            .map(|lt| clean(&lt.name, MAX_VALUE_CHARS))
+            .collect();
+        out.push_str(&format!("link types: {}\n", names.join(", ")));
     }
 
     if !ctx.templates.is_empty() {

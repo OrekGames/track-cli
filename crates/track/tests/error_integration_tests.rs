@@ -168,8 +168,15 @@ fn json_error_format_is_one_object_on_stderr() {
 #[test]
 fn batch_failures_carry_a_code_per_issue() {
     let dir = temp_dir();
+    let scenario = copy_scenario(&dir, "error-recovery");
+    let manifest_path = scenario.join("manifest.toml");
+    let existing = std::fs::read_to_string(&manifest_path).unwrap();
+    let patched = format!(
+        "[[responses]]\nmethod = \"delete_item\"\nstatus = 200\nfile = \"get_issue_DEMO-1.json\"\n[responses.args]\nkey = \"DEMO-1\"\n\n{existing}"
+    );
+    std::fs::write(&manifest_path, patched).unwrap();
 
-    let output = track_mock(&dir, "error-recovery")
+    let output = common::track_mock_demo(&dir, &scenario)
         .args(["-o", "json", "issue", "delete", "DEMO-1,DEMO-999"])
         .output()
         .unwrap();

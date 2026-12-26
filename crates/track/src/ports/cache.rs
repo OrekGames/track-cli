@@ -59,13 +59,11 @@ impl CacheSnapshot {
     }
 }
 
-/// Cached per-project schema paired with fetch timestamp and template hit counts.
+/// Cached per-project schema paired with fetch timestamp.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedSchemaEntry {
     pub fetched_at: DateTime<Utc>,
     pub schema: ProjectSchema,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub template_counts: BTreeMap<String, u64>,
 }
 
 /// Cached mapping from a user-supplied project identifier to a resolved backend project key/ID.

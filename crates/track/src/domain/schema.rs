@@ -34,6 +34,8 @@ pub enum FieldValueType {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusSchemaDef {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     pub stage: StageCategory,
     pub ordinal: i32,
     /// Disambiguates `track i start` (`InProgress`) and `track i done` (`Done`)
@@ -147,34 +149,56 @@ impl ProjectSchema {
             })
     }
 
-    /// Look up a status definition by name for `(project, kind)` (Unicode case-insensitive).
+    /// Look up a status definition by name or alias for `(project, kind)` (Unicode case-insensitive).
     pub fn find_status(&self, name: &str, kind: Option<&str>) -> Option<&StatusSchemaDef> {
-        self.states_for_kind(kind)
+        let states = self.states_for_kind(kind);
+        states
             .iter()
             .find(|s| unicode_eq_ignore_case(&s.name, name))
+            .or_else(|| {
+                states.iter().find(|s| {
+                    s.aliases
+                        .iter()
+                        .any(|alias| unicode_eq_ignore_case(alias, name))
+                })
+            })
     }
 
     /// Pick the default status for a canonical [`StageCategory`] in `(project, kind)`.
     ///
     /// Prefers a status marked `is_default_for_stage`, falling back to the lowest-ordinal
-    /// status matching `stage`.
+    /// status matching `stage`. On project-independent schemas (e.g. GitHub/GitLab),
+    /// `Canceled` may fall back to `Done`. Non-terminal stages fall back to the
+    /// default/lowest non-terminal status when no `InProgress` status exists only
+    /// for `InProgress` or project-independent schemas.
     pub fn default_status_for_stage(
         &self,
         stage: StageCategory,
         kind: Option<&str>,
     ) -> Option<&StatusSchemaDef> {
         let states = self.states_for_kind(kind);
-        states
-            .iter()
-            .find(|s| s.stage == stage && s.is_default_for_stage)
+        let pick = |wanted: StageCategory| {
+            states
+                .iter()
+                .find(|s| s.stage == wanted && s.is_default_for_stage)
+                .or_else(|| {
+                    states
+                        .iter()
+                        .filter(|s| s.stage == wanted)
+                        .min_by_key(|s| s.ordinal)
+                })
+        };
+        pick(stage)
             .or_else(|| {
-                states
-                    .iter()
-                    .filter(|s| s.stage == stage)
-                    .min_by_key(|s| s.ordinal)
+                if stage == StageCategory::Canceled && self.is_project_independent {
+                    pick(StageCategory::Done)
+                } else {
+                    None
+                }
             })
             .or_else(|| {
                 if !stage.is_terminal()
+                    && (stage == StageCategory::InProgress || self.is_project_independent)
                     && !states.iter().any(|s| s.stage == StageCategory::InProgress)
                 {
                     states
@@ -218,6 +242,7 @@ mod tests {
             states: vec![
                 StatusSchemaDef {
                     name: "Open".into(),
+                    aliases: vec!["To Do".into()],
                     stage: StageCategory::Todo,
                     ordinal: 0,
                     is_default_for_stage: true,
@@ -226,6 +251,7 @@ mod tests {
                 },
                 StatusSchemaDef {
                     name: "In Dev".into(),
+                    aliases: vec![],
                     stage: StageCategory::InProgress,
                     ordinal: 1,
                     is_default_for_stage: false,
@@ -234,6 +260,7 @@ mod tests {
                 },
                 StatusSchemaDef {
                     name: "Active".into(),
+                    aliases: vec![],
                     stage: StageCategory::InProgress,
                     ordinal: 2,
                     is_default_for_stage: true,
@@ -242,6 +269,7 @@ mod tests {
                 },
                 StatusSchemaDef {
                     name: "Done".into(),
+                    aliases: vec![],
                     stage: StageCategory::Done,
                     ordinal: 3,
                     is_default_for_stage: true,
@@ -254,6 +282,7 @@ mod tests {
                 name: "Epic".into(),
                 states_override: Some(vec![StatusSchemaDef {
                     name: "Draft".into(),
+                    aliases: vec![],
                     stage: StageCategory::Todo,
                     ordinal: 0,
                     is_default_for_stage: true,
@@ -292,5 +321,83 @@ mod tests {
 
         let field = schema.find_field("component", None).unwrap();
         assert_eq!(field.name, "Components");
+
+        let status = schema.find_status("to do", None).unwrap();
+        assert_eq!(status.name, "Open");
+
+        // Project-specific schema must NOT fall back Canceled -> Done.
+        assert!(
+            schema
+                .default_status_for_stage(StageCategory::Canceled, None)
+                .is_none()
+        );
+
+        // Project-independent schema allows Canceled -> Done and non-terminal -> Open.
+        let simple = ProjectSchema {
+            project_key: "owner/repo".into(),
+            is_project_independent: true,
+            exhaustive_fields: true,
+            status_field_name: "Status".into(),
+            states: vec![
+                StatusSchemaDef {
+                    name: "open".into(),
+                    aliases: vec![],
+                    stage: StageCategory::Todo,
+                    ordinal: 0,
+                    is_default_for_stage: true,
+                    allowed_from: None,
+                    required_attributes: vec![],
+                },
+                StatusSchemaDef {
+                    name: "closed".into(),
+                    aliases: vec![],
+                    stage: StageCategory::Done,
+                    ordinal: 1,
+                    is_default_for_stage: true,
+                    allowed_from: None,
+                    required_attributes: vec![],
+                },
+            ],
+            priorities: vec![],
+            kinds: vec![],
+            fields: vec![],
+            assignable_users: vec![],
+            server_templates: vec![],
+        };
+        assert_eq!(
+            simple
+                .default_status_for_stage(StageCategory::Canceled, None)
+                .unwrap()
+                .name,
+            "closed"
+        );
+        assert_eq!(
+            simple
+                .default_status_for_stage(StageCategory::Blocked, None)
+                .unwrap()
+                .name,
+            "open"
+        );
+
+        // Project-specific schema without InProgress allows InProgress fallback, NOT Blocked.
+        let mut proj_two_state = simple.clone();
+        proj_two_state.is_project_independent = false;
+        assert_eq!(
+            proj_two_state
+                .default_status_for_stage(StageCategory::InProgress, None)
+                .unwrap()
+                .name,
+            "open"
+        );
+        assert!(
+            proj_two_state
+                .default_status_for_stage(StageCategory::Blocked, None)
+                .is_none()
+        );
+        assert!(
+            proj_two_state
+                .default_status_for_stage(StageCategory::Canceled, None)
+                .is_none()
+        );
     }
 }

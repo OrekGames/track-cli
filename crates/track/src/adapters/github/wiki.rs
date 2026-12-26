@@ -7,21 +7,20 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 
 use super::web_base_url;
-use crate::adapters::http::without_secret;
+use crate::adapters::http::without_secrets;
 use crate::domain::{
-    AttachmentUpload, AttachmentUploadFile, DomainError, DomainResult, contains_ignore_case,
+    AttachmentUpload, AttachmentUploadFile, DomainError, DomainResult, ManagedAttachmentEntry,
+    ManagedAttachments, base64_encode, contains_ignore_case,
 };
 
 const ATTACHMENT_ROOT: &str = ".track-attachments";
-const ATTACHMENT_BLOCK_START: &str = "<!-- track:attachments:start -->";
-const ATTACHMENT_BLOCK_END: &str = "<!-- track:attachments:end -->";
 
 /// Every wiki failure surfaces as `API error (500): Wiki error: ...`.
 fn wiki_error(message: impl std::fmt::Display) -> DomainError {
@@ -31,11 +30,12 @@ fn wiki_error(message: impl std::fmt::Display) -> DomainError {
     }
 }
 
-/// Minimal 2-field YAML front matter (`title` + `tags`) for wiki pages.
+/// YAML front matter (`title`, `tags`, and preserved unknown lines) for wiki pages.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct FrontMatter {
     title: Option<String>,
     tags: Vec<String>,
+    extra: Vec<String>,
 }
 
 /// Represents a wiki page stored as a Markdown file in the wiki git repository.
@@ -51,6 +51,8 @@ pub struct WikiPage {
     pub parent: Option<String>,
     /// Tags from front matter.
     pub tags: Vec<String>,
+    /// Unknown YAML front matter lines preserved verbatim across rewrites.
+    pub(crate) extra_frontmatter: Vec<String>,
     /// Creation timestamp (earliest commit touching the page).
     pub created: DateTime<Utc>,
     /// Last update timestamp (latest commit touching the page).
@@ -83,14 +85,52 @@ pub struct WikiAttachment {
     pub markdown: String,
 }
 
-/// Validate a slug to prevent path traversal attacks.
+fn has_windows_drive_prefix(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Validate a slug to prevent path traversal and access to reserved wiki paths.
+///
+/// Permits benign double dots inside a filename (e.g. `"v1..v2"`), while
+/// rejecting empty slugs, NULs, backslashes, drive prefixes, `.`, `..`, root
+/// prefixes, `.git`, `.track-attachments`, and `_`-prefixed special pages.
 pub(crate) fn validate_slug(slug: &str) -> DomainResult<()> {
     if slug.is_empty()
-        || slug.contains("..")
         || slug.starts_with('/')
         || slug.starts_with('\\')
+        || slug.contains('\\')
         || slug.contains('\0')
+        || has_windows_drive_prefix(slug)
     {
+        return Err(wiki_error(format!("Invalid slug: '{slug}'")));
+    }
+
+    let mut saw_normal = false;
+    for component in Path::new(slug).components() {
+        match component {
+            Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_)
+            | Component::CurDir => {
+                return Err(wiki_error(format!("Invalid slug: '{slug}'")));
+            }
+            Component::Normal(part) => {
+                let s = part.to_string_lossy();
+                if s.is_empty()
+                    || s == ".git"
+                    || s == ATTACHMENT_ROOT
+                    || s.starts_with('_')
+                    || has_windows_drive_prefix(&s)
+                {
+                    return Err(wiki_error(format!("Invalid slug: '{slug}'")));
+                }
+                saw_normal = true;
+            }
+        }
+    }
+
+    if !saw_normal {
         return Err(wiki_error(format!("Invalid slug: '{slug}'")));
     }
     Ok(())
@@ -215,9 +255,19 @@ impl GitHubWiki {
         let b64 = if is_http && !self.token.is_empty() {
             let b64 = base64_encode(format!("{}:x-oauth-basic", self.token).as_bytes());
             let origin = self.git_base_url.trim_end_matches('/');
-            cmd.env("GIT_CONFIG_COUNT", "1")
-                .env("GIT_CONFIG_KEY_0", format!("http.{origin}/.extraHeader"))
-                .env("GIT_CONFIG_VALUE_0", format!("Authorization: Basic {b64}"));
+            let base_count = std::env::var("GIT_CONFIG_COUNT")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            cmd.env("GIT_CONFIG_COUNT", (base_count + 1).to_string())
+                .env(
+                    format!("GIT_CONFIG_KEY_{base_count}"),
+                    format!("http.{origin}/.extraHeader"),
+                )
+                .env(
+                    format!("GIT_CONFIG_VALUE_{base_count}"),
+                    format!("Authorization: Basic {b64}"),
+                );
             Some(b64)
         } else {
             None
@@ -228,10 +278,9 @@ impl GitHubWiki {
 
     /// Redact both raw token and base64 credential from captured git output.
     fn redact(&self, text: &str, b64: Option<&str>) -> String {
-        let step1 = without_secret(text, &self.token);
         match b64 {
-            Some(secret) => without_secret(&step1, secret),
-            None => step1,
+            Some(secret) => without_secrets(text, &[&self.token, secret]),
+            None => without_secrets(text, &[&self.token]),
         }
     }
 
@@ -298,7 +347,7 @@ impl GitHubWiki {
         Ok(())
     }
 
-    /// Clone the wiki repository (`master` branch).
+    /// Clone the wiki repository (`master` branch, falling back to plain clone for empty repos).
     fn clone_wiki(&self) -> DomainResult<()> {
         self.clear_cache();
         if let Some(parent) = self.cache_dir.parent() {
@@ -308,7 +357,7 @@ impl GitHubWiki {
 
         let url = self.wiki_url();
         let dir = self.cache_dir.to_string_lossy();
-        self.run_git(&[
+        let result = self.run_git(&[
             "clone",
             "--branch",
             "master",
@@ -316,12 +365,25 @@ impl GitHubWiki {
             "--",
             &url,
             &dir,
-        ])
-        .map_err(|e| {
-            wiki_error(format!(
-                "Failed to clone wiki (wiki may not exist or may be disabled): {e}"
-            ))
-        })?;
+        ]);
+        if let Err(err) = result {
+            let lower = err.to_ascii_lowercase();
+            let missing_master = lower.contains("remote branch master not found")
+                || lower.contains("couldn't find remote ref master")
+                || lower.contains("did not match any file");
+            if missing_master {
+                let _ = fs::remove_dir_all(&self.cache_dir);
+                self.run_git(&["clone", "--", &url, &dir]).map_err(|e| {
+                    wiki_error(format!(
+                        "Failed to clone wiki (wiki may not exist or may be disabled): {e}"
+                    ))
+                })?;
+                return Ok(());
+            }
+            return Err(wiki_error(format!(
+                "Failed to clone wiki (wiki may not exist or may be disabled): {err}"
+            )));
+        }
 
         Ok(())
     }
@@ -330,8 +392,19 @@ impl GitHubWiki {
     fn fetch_and_merge(&self) -> DomainResult<()> {
         self.clear_cache();
 
-        self.run_git_in_cache(&["fetch", "origin", "master"])
-            .map_err(|e| wiki_error(format!("Failed to fetch: {e}")))?;
+        if let Err(fetch_err) = self.run_git_in_cache(&["fetch", "origin", "master"]) {
+            let lower = fetch_err.to_ascii_lowercase();
+            let remote_empty = lower.contains("couldn't find remote ref master")
+                || lower.contains("remote branch master not found");
+            if remote_empty
+                && self
+                    .run_git_in_cache(&["rev-parse", "--verify", "HEAD"])
+                    .is_err()
+            {
+                return Ok(());
+            }
+            return Err(wiki_error(format!("Failed to fetch: {fetch_err}")));
+        }
 
         if let Err(merge_err) = self.run_git_in_cache(&["merge", "--ff-only", "FETCH_HEAD"]) {
             let is_ancestor = self
@@ -474,6 +547,7 @@ impl GitHubWiki {
             content,
             parent,
             tags: front_matter.tags,
+            extra_frontmatter: front_matter.extra,
             created,
             updated,
             author,
@@ -574,7 +648,7 @@ impl GitHubWiki {
                 .map_err(|e| wiki_error(format!("Failed to create directory: {e}")))?;
         }
 
-        let markdown = generate_markdown_with_frontmatter(title, content, &tags);
+        let markdown = generate_markdown_with_frontmatter(slug, title, content, &tags, &[]);
 
         fs::write(&page_path, markdown)
             .map_err(|e| wiki_error(format!("Failed to write file: {e}")))?;
@@ -608,7 +682,13 @@ impl GitHubWiki {
         let new_content = content.unwrap_or(&existing.content);
         let new_tags = tags.unwrap_or(existing.tags);
 
-        let markdown = generate_markdown_with_frontmatter(new_title, new_content, &new_tags);
+        let markdown = generate_markdown_with_frontmatter(
+            slug,
+            new_title,
+            new_content,
+            &new_tags,
+            &existing.extra_frontmatter,
+        );
 
         fs::write(&page_path, markdown)
             .map_err(|e| wiki_error(format!("Failed to write file: {e}")))?;
@@ -642,21 +722,21 @@ impl GitHubWiki {
     /// List attachments from the managed markdown block on a page.
     pub fn list_attachments(&self, slug: &str) -> DomainResult<Vec<WikiAttachment>> {
         let page = self.get_page(slug)?;
-        Ok(parse_attachment_block(&page.content)
+        Ok(ManagedAttachments::parse(&page.content)
             .into_iter()
-            .map(|(name, path)| {
-                let disk_path = self.cache_dir.join(&path);
+            .map(|entry| {
+                let disk_path = self.cache_dir.join(&entry.url);
                 let size = disk_path
                     .metadata()
                     .map(|metadata| metadata.len() as i64)
                     .unwrap_or(0);
                 WikiAttachment {
-                    mime_type: guess_mime_type(&path),
-                    markdown: format!("[{name}]({path})"),
-                    name,
-                    path: path.clone(),
+                    mime_type: guess_mime_type(&entry.url),
+                    markdown: entry.markdown,
+                    name: entry.name,
+                    path: entry.url.clone(),
                     size,
-                    url: Some(path),
+                    url: Some(entry.url),
                 }
             })
             .collect())
@@ -683,7 +763,7 @@ impl GitHubWiki {
         }
 
         let page = self.read_page(&page_path)?;
-        let mut existing = parse_attachment_block(&page.content);
+        let mut existing = ManagedAttachments::parse(&page.content);
         let mut uploaded = Vec::new();
         let mut changed_paths = Vec::new();
 
@@ -702,15 +782,16 @@ impl GitHubWiki {
                 .map_err(|e| wiki_error(format!("Failed to copy attachment: {e}")))?;
 
             let path = normalize_git_path(&relative_path);
-            existing.retain(|(_, existing_path)| existing_path != &path);
-            existing.push((name.clone(), path.clone()));
+            let entry = ManagedAttachmentEntry::link(&name, &path);
+            existing.retain(|e| e.url != path);
+            let markdown = entry.markdown.clone();
+            existing.push(entry);
 
             let size = destination
                 .metadata()
                 .map(|metadata| metadata.len() as i64)
                 .unwrap_or(0);
             let mime_type = file.mime_type.clone().or_else(|| guess_mime_type(&path));
-            let markdown = format!("[{name}]({path})");
 
             uploaded.push(WikiAttachment {
                 name,
@@ -723,9 +804,14 @@ impl GitHubWiki {
             changed_paths.push(destination);
         }
 
-        let updated_content = replace_attachment_block(&page.content, &existing);
-        let markdown =
-            generate_markdown_with_frontmatter(&page.title, &updated_content, &page.tags);
+        let updated_content = ManagedAttachments::replace(&page.content, &existing);
+        let markdown = generate_markdown_with_frontmatter(
+            slug,
+            &page.title,
+            &updated_content,
+            &page.tags,
+            &page.extra_frontmatter,
+        );
         fs::write(&page_path, markdown)
             .map_err(|e| wiki_error(format!("Failed to update page: {e}")))?;
         changed_paths.push(page_path);
@@ -788,9 +874,10 @@ impl GitHubWiki {
 
     /// Stage, commit, and push `paths` to `origin/master`.
     ///
-    /// If `git push` fails, runs a best-effort `git reset --mixed HEAD~1` so the
-    /// local cache never retains an unpushed commit that would wedge later
-    /// `fetch_and_merge` fast-forwards.
+    /// Skips committing when the working tree has no staged changes. If `git push`
+    /// fails, rolls back with `git reset --hard HEAD~1` + `git clean -fd -- <paths>`
+    /// (and resets `*initialized = false` if `cache_dir` must be deleted on an
+    /// initial-commit failure) so local cache never diverges or keeps unpublished files.
     fn commit_and_push(&self, message: &str, paths: &[&Path]) -> DomainResult<()> {
         self.clear_cache();
 
@@ -812,6 +899,13 @@ impl GitHubWiki {
         self.run_git_in_cache(&add_args)
             .map_err(|e| wiki_error(format!("Failed to stage files: {e}")))?;
 
+        let status = self
+            .run_git_in_cache(&["status", "--porcelain"])
+            .map_err(|e| wiki_error(format!("Failed to inspect git status: {e}")))?;
+        if status.trim().is_empty() {
+            return Ok(());
+        }
+
         self.run_git_in_cache(&[
             "-c",
             "user.name=track-cli",
@@ -827,11 +921,23 @@ impl GitHubWiki {
 
         if let Err(push_err) = self.run_git_in_cache(&["push", "origin", "HEAD:refs/heads/master"])
         {
-            if self
-                .run_git_in_cache(&["reset", "--mixed", "HEAD~1"])
-                .is_err()
-            {
+            let reset_ok = self
+                .run_git_in_cache(&["reset", "--hard", "HEAD~1"])
+                .is_ok();
+            if reset_ok {
+                let mut clean_args = Vec::with_capacity(rel_paths.len() + 3);
+                clean_args.push("clean");
+                clean_args.push("-fd");
+                clean_args.push("--");
+                for rel in &rel_paths {
+                    clean_args.push(rel.as_str());
+                }
+                let _ = self.run_git_in_cache(&clean_args);
+            } else {
                 let _ = fs::remove_dir_all(&self.cache_dir);
+                if let Ok(mut initialized) = self.initialized.lock() {
+                    *initialized = false;
+                }
             }
             return Err(wiki_error(format!("Failed to push to master: {push_err}")));
         }
@@ -855,42 +961,52 @@ impl GitHubWiki {
             .filter(|page| page.parent.as_deref() == Some(parent_slug))
             .collect())
     }
+
+    /// Fast local check for direct `.md` child pages without spawning `git log`.
+    pub(crate) fn has_child_pages(&self, parent_slug: &str) -> DomainResult<bool> {
+        validate_slug(parent_slug)?;
+        self.ensure_initialized()?;
+
+        let dir = self.cache_dir.join(parent_slug);
+        if !dir.is_dir() {
+            return Ok(false);
+        }
+        let entries =
+            fs::read_dir(dir).map_err(|e| wiki_error(format!("Failed to read directory: {e}")))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| wiki_error(format!("Failed to read directory entry: {e}")))?;
+            let path = entry.path();
+            if self.should_skip_path(&path) {
+                continue;
+            }
+            let file_type = entry
+                .file_type()
+                .map_err(|e| wiki_error(format!("Failed to inspect file type: {e}")))?;
+            if file_type.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 // ============================================================================
-// Pure-Rust Helpers: Path Normalization, Base64, Frontmatter, Slugify
+// Pure-Rust Helpers: Path Normalization, Frontmatter, Slugify
 // ============================================================================
 
 fn normalize_git_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// Standard RFC 4648 base64 encoder (zero external deps).
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
+fn default_stem_title(slug: &str) -> String {
+    Path::new(slug)
+        .file_stem()
+        .map(|s| s.to_string_lossy().replace('-', " "))
+        .unwrap_or_else(|| slug.to_string())
 }
 
-/// Parse `--- ... ---` YAML frontmatter supporting `title` and `tags`.
+/// Parse `--- ... ---` YAML frontmatter supporting `title`, `tags`, and preserving unknown keys.
 fn parse_markdown_with_frontmatter(content: &str) -> (FrontMatter, String) {
     let lines: Vec<&str> = content.lines().collect();
 
@@ -914,20 +1030,38 @@ fn parse_markdown_with_frontmatter(content: &str) -> (FrontMatter, String) {
 fn parse_frontmatter_lines(lines: &[&str]) -> Option<FrontMatter> {
     let mut fm = FrontMatter::default();
     let mut in_tags = false;
+    let mut in_extra = false;
 
     for raw in lines {
         let trimmed = raw.trim();
+        let is_indented = raw.starts_with([' ', '\t']);
+
         if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(item) = trimmed.strip_prefix("- ") {
-            if !in_tags {
-                return None;
+            if in_extra {
+                fm.extra.push((*raw).to_string());
             }
-            fm.tags.push(unquote_yaml_scalar(item.trim()));
             continue;
         }
+
+        if let Some(item) = trimmed.strip_prefix("- ") {
+            if in_tags {
+                fm.tags.push(unquote_yaml_scalar(item.trim()));
+                continue;
+            }
+            if in_extra {
+                fm.extra.push((*raw).to_string());
+                continue;
+            }
+            return None;
+        }
+
+        if is_indented && in_extra {
+            fm.extra.push((*raw).to_string());
+            continue;
+        }
+
         in_tags = false;
+        in_extra = false;
         let (key, val) = trimmed.split_once(':')?;
         let val = val.trim();
         match key.trim() {
@@ -941,21 +1075,74 @@ fn parse_frontmatter_lines(lines: &[&str]) -> Option<FrontMatter> {
                     in_tags = true;
                 } else if let Some(inner) = val.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
                 {
-                    for item in inner.split(',') {
-                        let item = item.trim();
+                    for item in split_yaml_inline_list(inner) {
                         if !item.is_empty() {
-                            fm.tags.push(unquote_yaml_scalar(item));
+                            fm.tags.push(unquote_yaml_scalar(&item));
                         }
                     }
                 } else {
-                    return None;
+                    fm.extra.push((*raw).to_string());
+                    in_extra = true;
                 }
             }
-            _ => return None,
+            _ => {
+                fm.extra.push((*raw).to_string());
+                in_extra = true;
+            }
         }
     }
 
     Some(fm)
+}
+
+fn split_yaml_inline_list(inner: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = inner.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('"') => {
+                current.push(c);
+                if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                } else if c == '"' {
+                    quote = None;
+                }
+            }
+            Some('\'') => {
+                current.push(c);
+                if c == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        current.push(chars.next().unwrap());
+                    } else {
+                        quote = None;
+                    }
+                }
+            }
+            None => match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    current.push(c);
+                }
+                ',' => {
+                    items.push(current.trim().to_string());
+                    current.clear();
+                }
+                _ => current.push(c),
+            },
+            Some(_) => unreachable!(),
+        }
+    }
+
+    let tail = current.trim();
+    if !tail.is_empty() {
+        items.push(tail.to_string());
+    }
+    items
 }
 
 fn unquote_yaml_scalar(s: &str) -> String {
@@ -992,6 +1179,7 @@ fn format_yaml_scalar(s: &str) -> String {
     let needs_quotes = s.is_empty()
         || s.starts_with(' ')
         || s.ends_with(' ')
+        || s.ends_with(':')
         || s.starts_with([
             '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%',
             '@', '`',
@@ -1021,18 +1209,34 @@ fn format_yaml_scalar(s: &str) -> String {
     out
 }
 
-/// Generate markdown, omitting YAML front matter when `tags` is empty.
-fn generate_markdown_with_frontmatter(title: &str, content: &str, tags: &[String]) -> String {
-    if tags.is_empty() {
+/// Generate markdown with YAML front matter whenever tags, extra keys, or a
+/// non-default title (differing from the slug's stem title) are present.
+fn generate_markdown_with_frontmatter(
+    slug: &str,
+    title: &str,
+    content: &str,
+    tags: &[String],
+    extra: &[String],
+) -> String {
+    let has_custom_title = title != default_stem_title(slug);
+    if tags.is_empty() && extra.is_empty() && !has_custom_title {
         return content.to_string();
     }
 
-    let mut yaml = format!("title: {}\ntags:", format_yaml_scalar(title));
-    for tag in tags {
-        yaml.push_str("\n- ");
-        yaml.push_str(&format_yaml_scalar(tag));
+    let mut yaml_lines = Vec::new();
+    if has_custom_title || !tags.is_empty() {
+        yaml_lines.push(format!("title: {}", format_yaml_scalar(title)));
     }
-    format!("---\n{yaml}\n---\n\n{content}")
+    if !tags.is_empty() {
+        let mut tags_block = "tags:".to_string();
+        for tag in tags {
+            tags_block.push_str("\n- ");
+            tags_block.push_str(&format_yaml_scalar(tag));
+        }
+        yaml_lines.push(tags_block);
+    }
+    yaml_lines.extend(extra.iter().cloned());
+    format!("---\n{}\n---\n\n{content}", yaml_lines.join("\n"))
 }
 
 /// Generate a deterministic, URL-safe, all-ASCII slug from arbitrary Unicode text.
@@ -1162,81 +1366,6 @@ fn attachment_file_name(file: &AttachmentUploadFile) -> DomainResult<String> {
 
 fn attachment_relative_path(slug: &str, name: &str) -> PathBuf {
     Path::new(ATTACHMENT_ROOT).join(slug).join(name)
-}
-
-fn parse_attachment_block(content: &str) -> Vec<(String, String)> {
-    let mut attachments = Vec::new();
-    let mut in_block = false;
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed == ATTACHMENT_BLOCK_START {
-            in_block = true;
-            continue;
-        }
-        if trimmed == ATTACHMENT_BLOCK_END {
-            break;
-        }
-        if !in_block || !trimmed.starts_with("- [") {
-            continue;
-        }
-
-        if let Some((name, path)) = parse_markdown_link_line(trimmed) {
-            attachments.push((name, path));
-        }
-    }
-
-    attachments
-}
-
-fn parse_markdown_link_line(line: &str) -> Option<(String, String)> {
-    let rest = line.strip_prefix("- [")?;
-    let (name, rest) = rest.split_once("](")?;
-    let path = rest.strip_suffix(')')?;
-    Some((name.to_string(), path.to_string()))
-}
-
-fn replace_attachment_block(content: &str, attachments: &[(String, String)]) -> String {
-    let mut output = Vec::new();
-    let mut in_block = false;
-    let mut replaced = false;
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed == ATTACHMENT_BLOCK_START {
-            if !replaced {
-                push_attachment_block(&mut output, attachments);
-                replaced = true;
-            }
-            in_block = true;
-            continue;
-        }
-        if trimmed == ATTACHMENT_BLOCK_END {
-            in_block = false;
-            continue;
-        }
-        if !in_block {
-            output.push(line.to_string());
-        }
-    }
-
-    if !replaced {
-        if !output.is_empty() && output.last().is_some_and(|line| !line.is_empty()) {
-            output.push(String::new());
-        }
-        push_attachment_block(&mut output, attachments);
-    }
-
-    output.join("\n")
-}
-
-fn push_attachment_block(output: &mut Vec<String>, attachments: &[(String, String)]) {
-    output.push(ATTACHMENT_BLOCK_START.to_string());
-    output.push("## Attachments".to_string());
-    for (name, path) in attachments {
-        output.push(format!("- [{name}]({path})"));
-    }
-    output.push(ATTACHMENT_BLOCK_END.to_string());
 }
 
 fn guess_mime_type(path: &str) -> Option<String> {
@@ -1605,8 +1734,19 @@ mod tests {
             "../../../etc/passwd",
             "foo/../bar",
             "..",
+            ".",
+            "./foo",
             "/etc/passwd",
             "\\windows\\system32",
+            "foo\\bar",
+            "C:foo",
+            "C:/foo",
+            ".git",
+            ".git/config",
+            ".git/hooks/post-commit",
+            ".track-attachments/foo",
+            "_Sidebar",
+            "dir/_Footer",
             "",
             "foo\0bar",
         ] {
@@ -1616,7 +1756,7 @@ mod tests {
             );
         }
 
-        for good in ["Home", "Tutorials/Getting-Started", "my-page"] {
+        for good in ["Home", "Tutorials/Getting-Started", "my-page", "v1..v2"] {
             assert!(validate_slug(good).is_ok(), "expected valid slug: {good:?}");
         }
     }
@@ -1627,6 +1767,7 @@ mod tests {
         let (wiki, _) = setup_wiki(&temp);
 
         assert!(wiki.get_page("../../../etc/passwd").is_err());
+        assert!(wiki.get_page(".git/config").is_err());
     }
 
     #[test]
@@ -1679,14 +1820,36 @@ mod tests {
     #[test]
     fn frontmatter_quotes_special_yaml_characters_round_trip() {
         let md = generate_markdown_with_frontmatter(
+            "guide-setup",
             "Guide: Setup & \"Config\"",
             "Body text",
             &["tag:one".to_string(), "a # b".to_string()],
+            &[],
         );
         let (fm, body) = parse_markdown_with_frontmatter(&md);
         assert_eq!(fm.title.as_deref(), Some("Guide: Setup & \"Config\""));
         assert_eq!(fm.tags, vec!["tag:one", "a # b"]);
         assert_eq!(body, "Body text");
+
+        // Tagless page with custom title emits frontmatter and preserves trailing colon.
+        let tagless =
+            generate_markdown_with_frontmatter("api-v2", "API v2.0: Auth:", "Docs", &[], &[]);
+        assert!(tagless.starts_with("---\n"));
+        assert!(tagless.contains(r#"title: "API v2.0: Auth:""#));
+        let (fm2, body2) = parse_markdown_with_frontmatter(&tagless);
+        assert_eq!(fm2.title.as_deref(), Some("API v2.0: Auth:"));
+        assert_eq!(body2, "Docs");
+
+        // Unknown keys and inline quoted tags containing commas survive round-trip.
+        let raw = "---\ntitle: Custom\nauthor: alice\nmeta:\n  nested: true\ntags: [\"a, b\", 'c, d', plain]\n---\n\nHello";
+        let (fm3, body3) = parse_markdown_with_frontmatter(raw);
+        assert_eq!(fm3.title.as_deref(), Some("Custom"));
+        assert_eq!(fm3.tags, vec!["a, b", "c, d", "plain"]);
+        assert_eq!(fm3.extra, vec!["author: alice", "meta:", "  nested: true"]);
+        assert_eq!(body3, "Hello");
+        let rewritten =
+            generate_markdown_with_frontmatter("custom", "Custom", &body3, &fm3.tags, &fm3.extra);
+        assert!(rewritten.contains("author: alice\nmeta:\n  nested: true"));
     }
 
     #[test]
@@ -1838,9 +2001,13 @@ mod tests {
             "got: {err}"
         );
 
-        // Local HEAD must be rolled back so future fetch_and_merge never wedges.
+        // Local HEAD must be rolled back and untracked unpublished file removed.
         let head_after = run_test_git(Some(&cache_dir), &["rev-parse", "HEAD"]);
         assert_eq!(head_after, head_before);
+        assert!(
+            !cache_dir.join("Unpublished.md").exists(),
+            "rollback must clean untracked Unpublished.md"
+        );
     }
 
     #[test]
@@ -1923,5 +2090,61 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_ne!(b, c);
+    }
+
+    #[test]
+    fn tagless_custom_title_noop_commit_and_has_child_pages() {
+        let temp = TempDir::new().expect("tempdir");
+        let (wiki, cache_dir) = setup_wiki(&temp);
+
+        let created = wiki
+            .create_page("api-v2-auth", "API v2.0: Auth", "Docs", Vec::new())
+            .expect("create tagless custom title page");
+        assert_eq!(created.title, "API v2.0: Auth");
+        assert_eq!(
+            wiki.get_page("api-v2-auth").unwrap().title,
+            "API v2.0: Auth"
+        );
+
+        // Idempotent update with identical bytes must skip git commit instead of failing.
+        let head_before = run_test_git(Some(&cache_dir), &["rev-parse", "HEAD"]);
+        let updated = wiki
+            .update_page("api-v2-auth", Some("API v2.0: Auth"), Some("Docs"), None)
+            .expect("idempotent update succeeds");
+        assert_eq!(updated.title, "API v2.0: Auth");
+        let head_after = run_test_git(Some(&cache_dir), &["rev-parse", "HEAD"]);
+        assert_eq!(head_after, head_before);
+
+        assert!(wiki.has_child_pages("Tutorials").unwrap());
+        assert!(!wiki.has_child_pages("Home").unwrap());
+    }
+
+    #[test]
+    fn clone_and_create_on_empty_wiki_repo() {
+        let temp = TempDir::new().expect("tempdir");
+        let bare_path = temp.path().join("empty.git");
+        let cache_dir = temp.path().join("empty-cache");
+        run_test_git(
+            None,
+            &[
+                "init",
+                "--bare",
+                "--initial-branch=master",
+                bare_path.to_str().unwrap(),
+            ],
+        );
+
+        let wiki = GitHubWiki::new_with_remote_url(
+            bare_path.to_str().unwrap(),
+            "owner",
+            "repo",
+            "tok",
+            cache_dir,
+        );
+        assert!(wiki.list_pages().unwrap().is_empty());
+        let created = wiki
+            .create_page("Home", "Home", "First page", Vec::new())
+            .expect("create initial page on empty wiki");
+        assert_eq!(created.content, "First page");
     }
 }

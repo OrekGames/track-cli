@@ -158,12 +158,6 @@ impl std::fmt::Display for Backend {
     }
 }
 
-#[derive(ValueEnum, Clone, Debug, Copy, PartialEq, Eq)]
-pub enum OutputFormat {
-    Text,
-    Json,
-}
-
 /// CLI output format. Maps directly onto [`crate::output::RenderMode`].
 #[derive(ValueEnum, Clone, Debug, Copy, Default, PartialEq, Eq)]
 pub enum CliFormat {
@@ -179,13 +173,6 @@ pub enum CliFormat {
 }
 
 impl CliFormat {
-    pub fn output(self) -> OutputFormat {
-        match self {
-            Self::Text | Self::Agent => OutputFormat::Text,
-            Self::Json | Self::Jsonl => OutputFormat::Json,
-        }
-    }
-
     pub fn render_mode(self) -> crate::output::RenderMode {
         match self {
             Self::Text => crate::output::RenderMode::Text,
@@ -193,10 +180,6 @@ impl CliFormat {
             Self::Json => crate::output::RenderMode::Json,
             Self::Jsonl => crate::output::RenderMode::Jsonl,
         }
-    }
-
-    pub fn is_jsonl(self) -> bool {
-        matches!(self, Self::Jsonl)
     }
 
     pub fn is_agent(self) -> bool {
@@ -233,18 +216,6 @@ pub struct ValidationArgs {
     /// Skip pre-write field validation and send fields as given.
     #[arg(long)]
     pub no_validate: bool,
-}
-
-impl ValidationArgs {
-    pub fn mode_override(self) -> Option<bool> {
-        if self.no_validate {
-            Some(false)
-        } else if self.validate {
-            Some(true)
-        } else {
-            None
-        }
-    }
 }
 
 // ============================================================================
@@ -886,6 +857,33 @@ impl IssueSearchArgs {
             || !self.labels.is_empty()
             || self.milestone.is_some()
             || self.text.is_some()
+    }
+}
+
+impl From<&IssueSearchArgs> for crate::domain::FilterSpec {
+    fn from(args: &IssueSearchArgs) -> Self {
+        use crate::domain::AssigneeFilter;
+        let assignee = args.assignee.as_deref().map(|a| {
+            if a.eq_ignore_ascii_case("me") {
+                AssigneeFilter::Me
+            } else if a.eq_ignore_ascii_case("unassigned") || a.eq_ignore_ascii_case("none") {
+                AssigneeFilter::Unassigned
+            } else {
+                AssigneeFilter::User(a.to_string())
+            }
+        });
+        Self {
+            project: args.project.clone(),
+            stages_in: args.stage.clone(),
+            statuses_in: args.status.clone(),
+            priorities_in: args.priority.clone(),
+            kinds_in: args.kind.clone(),
+            assignee,
+            labels_all: args.labels.clone(),
+            milestone: args.milestone.clone(),
+            text: args.text.clone(),
+            ..Default::default()
+        }
     }
 }
 

@@ -2,9 +2,9 @@
 //!
 //! Every tracker backend implements [`CorePort`] + [`Backend`] and opts into
 //! optional capability ports (`DeletablePort`, `GraphPort`, `KnowledgePort`,
-//! `HistoryPort`, `AttachmentPort`, `BatchPort`, `LabelWritePort`,
-//! `SchemaAdminPort`) only when the backend genuinely supports them—zero
-//! stubbed `unsupported()` methods.
+//! `HistoryPort`, `AttachmentPort`, `DocAttachmentPort`, `BatchPort`,
+//! `LabelWritePort`, `SchemaAdminPort`) only when the backend genuinely
+//! supports them—zero stubbed `unsupported()` methods.
 
 pub mod cache;
 
@@ -49,6 +49,8 @@ pub struct Capabilities {
     pub history: bool,
     pub item_attachments: bool,
     pub comment_attachments: bool,
+    #[serde(default)]
+    pub doc_attachments: bool,
     pub atomic_batch: bool,
     pub label_write: bool,
     pub schema_ddl: bool,
@@ -75,6 +77,9 @@ pub trait Backend: CorePort + Send + Sync {
         None
     }
     fn as_attachments(&self) -> Option<&dyn AttachmentPort> {
+        None
+    }
+    fn as_doc_attachments(&self) -> Option<&dyn DocAttachmentPort> {
         None
     }
     fn as_batch(&self) -> Option<&dyn BatchPort> {
@@ -144,7 +149,7 @@ pub trait HistoryPort: Send + Sync {
     fn list_history(&self, key: &str) -> DomainResult<Vec<HistoryEvent>>;
 }
 
-/// File attachments on work items, comments, and documents.
+/// File attachments on work items and comments.
 pub trait AttachmentPort: Send + Sync {
     fn list_item_attachments(&self, key: &str) -> DomainResult<Vec<Attachment>>;
     fn upload_item_attachments(
@@ -158,6 +163,10 @@ pub trait AttachmentPort: Send + Sync {
         body: &str,
         upload: &AttachmentUpload,
     ) -> DomainResult<Comment>;
+}
+
+/// File attachments on knowledge base / wiki documents.
+pub trait DocAttachmentPort: Send + Sync {
     fn list_doc_attachments(&self, doc_key: &str) -> DomainResult<Vec<Attachment>>;
     fn upload_doc_attachments(
         &self,
@@ -239,6 +248,7 @@ mod tests {
             &'a dyn KnowledgePort,
             &'a dyn HistoryPort,
             &'a dyn AttachmentPort,
+            &'a dyn DocAttachmentPort,
             &'a dyn BatchPort,
             &'a dyn LabelWritePort,
             &'a dyn SchemaAdminPort,

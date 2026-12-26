@@ -4,6 +4,7 @@ use anyhow::Result;
 use colored::Colorize;
 
 use crate::app::AppContext;
+use crate::errors::{CliCode, CliError};
 use crate::output::Presenter;
 
 /// Open a work item or the tracker dashboard in the default browser using
@@ -34,15 +35,12 @@ pub fn handle_open(
 
     if opened {
         if let Some(item_key) = id {
-            presenter.render_text(&format!(
-                "Opening {} in browser...\n",
-                item_key.cyan().bold()
-            ))?;
+            presenter.render_text(&format!("Opening {} in browser...", item_key.cyan().bold()))?;
         } else {
-            presenter.render_text("Opening dashboard in browser...\n")?;
+            presenter.render_text("Opening dashboard in browser...")?;
         }
     } else {
-        presenter.render_text(&format!("Could not open browser. URL: {}\n", url.cyan()))?;
+        presenter.render_text(&format!("Could not open browser. URL: {}", url.cyan()))?;
     }
     Ok(())
 }
@@ -57,18 +55,41 @@ pub fn is_issue_id(s: &str) -> bool {
         && parts[1].chars().all(|c| c.is_ascii_digit())
 }
 
-/// Extract the work item key from a `track PROJ-123 [--full]` shortcut, or
-/// return an error for an unrecognized subcommand.
-pub fn shortcut_issue_id(args: &[String]) -> Result<&str> {
-    match args.first() {
-        Some(id) if is_issue_id(id) => Ok(id),
-        Some(cmd) => Err(anyhow::anyhow!(
-            "unrecognized subcommand '{cmd}'. Run 'track --help' for usage."
-        )),
-        None => Err(anyhow::anyhow!(
-            "unrecognized subcommand. Run 'track --help' for usage."
-        )),
+fn parse_issue_shortcut(args: &[String]) -> Result<(&str, bool)> {
+    let key = match args.first() {
+        Some(id) if is_issue_id(id) => id.as_str(),
+        Some(cmd) => {
+            return Err(anyhow::anyhow!(
+                "unrecognized subcommand '{cmd}'. Run 'track --help' for usage."
+            ));
+        }
+        None => {
+            return Err(anyhow::anyhow!(
+                "unrecognized subcommand. Run 'track --help' for usage."
+            ));
+        }
+    };
+    let mut full = false;
+    for arg in &args[1..] {
+        if arg == "--full" {
+            full = true;
+        } else {
+            return Err(CliError::new(
+                CliCode::InvalidInput,
+                format!(
+                    "Unexpected argument '{arg}' in work item shortcut. Usage: track {key} [--full]"
+                ),
+            )
+            .into());
+        }
     }
+    Ok((key, full))
+}
+
+/// Extract the work item key from a `track PROJ-123 [--full]` shortcut, or
+/// return an error for an unrecognized subcommand or trailing flag.
+pub fn shortcut_issue_id(args: &[String]) -> Result<&str> {
+    parse_issue_shortcut(args).map(|(key, _)| key)
 }
 
 /// `track PROJ-123 [--full]` shorthand for `track issue get PROJ-123 [--full]`.
@@ -77,18 +98,8 @@ pub fn handle_issue_shortcut(
     args: &[String],
     presenter: &Presenter<'_>,
 ) -> Result<()> {
-    let key = shortcut_issue_id(args)?;
-    let full = args.iter().any(|a| a == "--full");
-    let view = ctx.items().get(key, full, 100)?;
-    if presenter.is_json() {
-        if full {
-            presenter.render_json(&view)
-        } else {
-            presenter.render_json(&view.item)
-        }
-    } else {
-        presenter.render_item(&view.item)
-    }
+    let (key, full) = parse_issue_shortcut(args)?;
+    super::issue::handle_get(ctx, key, full, presenter)
 }
 
 #[cfg(test)]
@@ -109,5 +120,15 @@ mod tests {
         assert!(!is_issue_id("PROJ-abc"));
         assert!(!is_issue_id("PR@J-123"));
         assert!(!is_issue_id(""));
+    }
+
+    #[test]
+    fn shortcut_rejects_unknown_trailing_flags() {
+        let ok = vec!["PROJ-12".to_string(), "--full".to_string()];
+        assert_eq!(parse_issue_shortcut(&ok).unwrap(), ("PROJ-12", true));
+
+        let bad = vec!["PROJ-12".to_string(), "--bogus".to_string()];
+        let err = parse_issue_shortcut(&bad).unwrap_err();
+        assert_eq!(crate::errors::code_of(&err), "invalid_input");
     }
 }

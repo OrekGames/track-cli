@@ -264,7 +264,11 @@ fn update_gitignore_if_present(config_path: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(gitignore_path))
 }
 
-pub fn handle_init(args: &InitArgs, presenter: &Presenter<'_>) -> Result<()> {
+pub fn handle_init(
+    args: &InitArgs,
+    use_system_certs: bool,
+    presenter: &Presenter<'_>,
+) -> Result<()> {
     let url = args.url.as_deref();
     let token = args.token.as_deref();
     let project = args.project.as_deref();
@@ -325,7 +329,7 @@ pub fn handle_init(args: &InitArgs, presenter: &Presenter<'_>) -> Result<()> {
                 )
             })?;
             let (owner, repo) = parse_github_project(proj)?;
-            let adapter = GitHubAdapter::with_base_url(url, &owner, &repo, token, false);
+            let adapter = GitHubAdapter::with_base_url(url, &owner, &repo, token, use_system_certs);
             adapter
                 .get_project(&format!("{owner}/{repo}"))
                 .map_err(|err| github_init_probe_error(url, proj, token, err))?;
@@ -337,7 +341,7 @@ pub fn handle_init(args: &InitArgs, presenter: &Presenter<'_>) -> Result<()> {
                     "GitLab init requires --project <PROJECT_ID_OR_PATH>. No config was written."
                 )
             })?;
-            let adapter = GitLabAdapter::new(url, token, None, false);
+            let adapter = GitLabAdapter::new(url, token, None, use_system_certs);
             let gitlab_project = adapter.get_project(proj).map_err(|e| {
                 anyhow::anyhow!(
                     "Failed to validate GitLab project '{proj}': {}\nCheck your URL, token, and project. No config was written.",
@@ -359,7 +363,7 @@ pub fn handle_init(args: &InitArgs, presenter: &Presenter<'_>) -> Result<()> {
             Some(proj) => {
                 let api_url = std::env::var("LINEAR_API_URL")
                     .unwrap_or_else(|_| DEFAULT_LINEAR_API_URL.to_string());
-                let adapter = LinearAdapter::with_base_url(&api_url, token, false);
+                let adapter = LinearAdapter::with_base_url(&api_url, token, use_system_certs);
                 let projects = adapter.list_projects().map_err(|e| {
                     anyhow::anyhow!(
                         "Failed to connect to Linear or list teams: {}\nCheck your token and LINEAR_API_URL. No config was written.",
@@ -389,7 +393,8 @@ pub fn handle_init(args: &InitArgs, presenter: &Presenter<'_>) -> Result<()> {
             Some(proj) => {
                 let projects = match backend {
                     Backend::YouTrack => {
-                        let adapter = YouTrackAdapter::new(url, token);
+                        let adapter =
+                            YouTrackAdapter::new(url, token).with_system_certs(use_system_certs);
                         adapter.list_projects().map_err(|e| {
                             anyhow::anyhow!(
                                 "Failed to connect to server or list projects: {}\nCheck your URL and token. No config was written.",
@@ -399,7 +404,8 @@ pub fn handle_init(args: &InitArgs, presenter: &Presenter<'_>) -> Result<()> {
                     }
                     Backend::Jira => {
                         let adapter =
-                            JiraAdapter::new(url, effective_email.as_deref().unwrap(), token);
+                            JiraAdapter::new(url, effective_email.as_deref().unwrap(), token)
+                                .with_system_certs(use_system_certs);
                         adapter.list_projects().map_err(|e| {
                             anyhow::anyhow!(
                                 "Failed to connect to server or list projects: {}\nCheck your URL, email, and token. No config was written.",

@@ -18,16 +18,16 @@ project = "*"
 
 [[responses]]
 method = "get_item"
-file = "get_issue_generic.json"
-[responses.args]
-key = "*"
-
-[[responses]]
-method = "get_item"
 file = "error_404.json"
 status = 404
 [responses.args]
 key = "DEMO-10"
+
+[[responses]]
+method = "get_item"
+file = "get_issue_generic.json"
+[responses.args]
+key = "*"
 
 [[responses]]
 method = "delete_item"

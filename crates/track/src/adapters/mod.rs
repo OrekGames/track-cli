@@ -2,28 +2,28 @@
 //!
 //! Shared infrastructure lives in [`tls`], [`http`], and [`cache_fs`].
 
-pub mod cache_fs;
-pub mod http;
+pub(crate) mod cache_fs;
+pub(crate) mod http;
 pub mod tls;
 
-pub mod github;
-pub mod gitlab;
-pub mod jira;
-pub mod linear;
-pub mod youtrack;
+pub(crate) mod github;
+pub(crate) mod gitlab;
+pub(crate) mod jira;
+pub(crate) mod linear;
+pub(crate) mod youtrack;
 
 #[cfg(feature = "mock")]
 pub mod mock;
 
-#[cfg(test)]
-pub(crate) mod test_http;
+#[cfg(any(test, feature = "mock"))]
+pub mod test_http;
 
-pub use cache_fs::{FsMetadataCache, InMemoryMetadataCache, resolve_cache_root};
-pub use github::GitHubAdapter;
-pub use gitlab::GitLabAdapter;
-pub use jira::JiraAdapter;
-pub use linear::{DEFAULT_LINEAR_API_URL, LinearAdapter};
-pub use youtrack::YouTrackAdapter;
+pub(crate) use cache_fs::{FsMetadataCache, resolve_cache_root};
+pub(crate) use github::GitHubAdapter;
+pub(crate) use gitlab::GitLabAdapter;
+pub(crate) use jira::JiraAdapter;
+pub(crate) use linear::{DEFAULT_LINEAR_API_URL, LinearAdapter};
+pub(crate) use youtrack::YouTrackAdapter;
 
 #[cfg(feature = "mock")]
 pub use mock::MockBackend;

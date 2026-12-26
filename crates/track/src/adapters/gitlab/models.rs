@@ -69,6 +69,12 @@ pub(crate) struct CreateGitLabIssue {
     pub milestone_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issue_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidential: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -80,11 +86,21 @@ pub(crate) struct UpdateGitLabIssue {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub labels: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub add_labels: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remove_labels: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub state_event: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignee_ids: Option<Vec<u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub milestone_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight: Option<Option<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due_date: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidential: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]

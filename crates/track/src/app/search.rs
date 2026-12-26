@@ -2,10 +2,10 @@
 //! validation, and cursor/offset/capped pagination.
 
 use super::AppContext;
-use crate::adapters::http::{RawPage, fetch_cursor_pages, fetch_window};
 use crate::domain::*;
 use crate::ports::*;
 use chrono::{Duration, Utc};
+use std::collections::HashSet;
 
 /// Pagination strategy requested by a search or inspect caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +30,41 @@ pub struct SearchResultPage {
 /// Universal portable `FilterSpec` built-in templates (lowest precedence).
 pub fn builtin_templates() -> Vec<WorkflowQueryDef> {
     SearchService::builtin_templates()
+}
+
+/// Merge query templates in precedence order with Unicode case-insensitive
+/// deduplication across and within every tier:
+/// 1. Repo/user `[workflow_pack]`
+/// 2. Cached `ProjectSchema.server_templates` for `project`
+/// 3. Universal canonical `FilterSpec` built-ins
+pub(crate) fn merge_templates(
+    pack: Option<&[WorkflowQueryDef]>,
+    snap: Option<&CacheSnapshot>,
+    project: Option<&str>,
+) -> Vec<WorkflowQueryDef> {
+    let mut merged: Vec<WorkflowQueryDef> = Vec::new();
+    let mut push_unique = |defs: &[WorkflowQueryDef]| {
+        for def in defs {
+            if !merged
+                .iter()
+                .any(|existing| unicode_eq_ignore_case(&existing.name, &def.name))
+            {
+                merged.push(def.clone());
+            }
+        }
+    };
+
+    if let Some(pack) = pack {
+        push_unique(pack);
+    }
+    if let Some(snap) = snap
+        && let Some(proj) = project
+        && let Some(entry) = snap.find_schema(proj)
+    {
+        push_unique(&entry.schema.server_templates);
+    }
+    push_unique(&builtin_templates());
+    merged
 }
 
 /// Stateless search and workflow-template service.
@@ -105,32 +140,20 @@ impl<'a> SearchService<'a> {
     /// 2. Cached `ProjectSchema.server_templates` for `project`
     /// 3. Universal canonical `FilterSpec` built-ins
     pub fn list_templates(&self, project: Option<&str>) -> Vec<WorkflowQueryDef> {
-        let mut merged: Vec<WorkflowQueryDef> = Vec::new();
-        let mut push_unique = |defs: Vec<WorkflowQueryDef>| {
-            for def in defs {
-                if !merged
-                    .iter()
-                    .any(|existing| unicode_eq_ignore_case(&existing.name, &def.name))
-                {
-                    merged.push(def);
-                }
-            }
-        };
-
-        if let Some(ref pack) = self.ctx.workflow_pack {
-            push_unique(pack.clone());
-        }
-
         let target_project = project.or(self.ctx.default_project.as_deref());
-        if let Ok(SnapshotLoad::Usable(snap)) = self.ctx.cache.load_snapshot()
-            && let Some(proj) = target_project
-            && let Some(entry) = snap.find_schema(proj)
-        {
-            push_unique(entry.schema.server_templates.clone());
-        }
-
-        push_unique(Self::builtin_templates());
-        merged
+        let snap = if self.ctx.use_cache {
+            match self.ctx.cache.load_snapshot() {
+                Ok(SnapshotLoad::Usable(s)) => Some(s),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        merge_templates(
+            self.ctx.workflow_pack.as_deref(),
+            snap.as_ref(),
+            target_project,
+        )
     }
 
     /// Resolve a CLI/service search specification into a [`QueryInput`].
@@ -142,8 +165,10 @@ impl<'a> SearchService<'a> {
         project: Option<&str>,
     ) -> DomainResult<QueryInput> {
         let effective_project = project
+            .or_else(|| filter_flags.as_ref().and_then(|s| s.project.as_deref()))
             .or(self.ctx.default_project.as_deref())
             .map(str::to_string);
+        let raw_text = raw.map(str::trim).filter(|s| !s.is_empty());
 
         if let Some(tpl_name) = template {
             let templates = self.list_templates(effective_project.as_deref());
@@ -154,18 +179,20 @@ impl<'a> SearchService<'a> {
                     DomainError::NotFound(format!("Unknown query template '{tpl_name}'"))
                 })?;
 
-            return Ok(attach_project_and_adapt(
+            let adapted = attach_project_and_adapt(
                 found.query,
                 effective_project,
                 &self.ctx.backend.capabilities().filter,
-            ));
+            )?;
+
+            return merge_template_overrides(tpl_name, adapted, raw_text, filter_flags);
         }
 
         if let Some(mut spec) = filter_flags {
             if spec.project.is_none() {
                 spec.project = effective_project;
             }
-            if let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty())
+            if let Some(text) = raw_text
                 && spec.text.is_none()
             {
                 spec.text = Some(text.to_string());
@@ -173,7 +200,7 @@ impl<'a> SearchService<'a> {
             return Ok(QueryInput::Filter(Box::new(spec)));
         }
 
-        if let Some(raw_query) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(raw_query) = raw_text {
             return Ok(QueryInput::Native {
                 query: raw_query.to_string(),
                 project: effective_project,
@@ -229,8 +256,9 @@ impl<'a> SearchService<'a> {
                 }
 
                 let mut cursor: Option<String> = None;
+                let mut seen_cursors: HashSet<String> = HashSet::new();
                 let mut total: Option<u64> = None;
-                let items = fetch_window(limit, skip, |need| {
+                let window = fetch_window(limit, skip, |need| {
                     let page = self.ctx.backend.search_items(
                         query,
                         PageReq::new(need.min(100)).with_cursor(cursor.clone()),
@@ -238,17 +266,26 @@ impl<'a> SearchService<'a> {
                     if total.is_none() {
                         total = page.total;
                     }
-                    cursor = page.next_cursor.clone();
                     let last = page.next_cursor.is_none() || page.items.is_empty();
+                    if let Some(ref next) = page.next_cursor
+                        && !last
+                        && !seen_cursors.insert(next.clone())
+                    {
+                        return Err(DomainError::PaginationStalled(format!(
+                            "cursor '{next}' repeated; backend pagination may be broken"
+                        )));
+                    }
+                    cursor = page.next_cursor;
                     Ok(RawPage {
                         items: page.items,
                         last,
                     })
                 })?;
+                let next_cursor = if window.truncated_tail { None } else { cursor };
 
                 Ok(SearchResultPage {
-                    items,
-                    next_cursor: cursor,
+                    items: window.items,
+                    next_cursor,
                     total,
                     capped_at: None,
                 })
@@ -347,13 +384,13 @@ pub fn validate_filter_against_caps(spec: &FilterSpec, caps: &FilterCaps) -> Dom
 }
 
 /// Attach a default project to a template query and adapt built-in `bugs` from
-/// `kinds_in: ["Bug"]` to `labels_any: ["bug"]` on backends without `kinds` support
+/// `kinds_in: ["Bug"]` to `labels_all: ["bug"]` on backends without `kinds` support
 /// (such as GitHub or Linear).
 fn attach_project_and_adapt(
     query: QueryInput,
     project: Option<String>,
     caps: &FilterCaps,
-) -> QueryInput {
+) -> DomainResult<QueryInput> {
     match query {
         QueryInput::Filter(mut spec) => {
             if spec.project.is_none() {
@@ -361,38 +398,349 @@ fn attach_project_and_adapt(
             }
             if !caps.kinds && caps.labels && spec.kinds_in == ["Bug"] {
                 spec.kinds_in.clear();
-                spec.labels_any.push("bug".into());
+                spec.labels_all.push("bug".into());
             }
-            QueryInput::Filter(spec)
+            Ok(QueryInput::Filter(spec))
         }
         QueryInput::Native {
             query: raw,
             project: existing,
         } => {
             let eff_project = existing.or(project);
-            let expanded = expand_project_placeholder(&raw, eff_project.as_deref());
-            QueryInput::Native {
+            let expanded = expand_project_placeholder(&raw, eff_project.as_deref())?;
+            Ok(QueryInput::Native {
                 query: expanded,
                 project: eff_project,
-            }
+            })
         }
     }
 }
 
-fn expand_project_placeholder(raw: &str, project: Option<&str>) -> String {
+fn merge_template_overrides(
+    tpl_name: &str,
+    base: QueryInput,
+    raw_text: Option<&str>,
+    filter_flags: Option<FilterSpec>,
+) -> DomainResult<QueryInput> {
+    let extra_filters = filter_flags.filter(|s| !s.is_empty());
+    if raw_text.is_none() && extra_filters.is_none() {
+        return Ok(base);
+    }
+
+    match base {
+        QueryInput::Native { .. } => Err(DomainError::InvalidInput(format!(
+            "Template '{tpl_name}' uses a native query and cannot be combined with extra query text or filter flags"
+        ))),
+        QueryInput::Filter(mut spec) => {
+            if let Some(extra) = extra_filters {
+                if let Some(proj) = extra.project {
+                    spec.project = Some(proj);
+                }
+                if !extra.stages_in.is_empty() {
+                    if !spec.stages_not_in.is_empty() {
+                        return Err(DomainError::InvalidInput(format!(
+                            "Cannot combine template '{tpl_name}' (which excludes stages) with --stage"
+                        )));
+                    }
+                    spec.stages_in.extend(extra.stages_in);
+                }
+                if !extra.stages_not_in.is_empty() {
+                    spec.stages_not_in.extend(extra.stages_not_in);
+                }
+                if !extra.statuses_in.is_empty() {
+                    spec.statuses_in.extend(extra.statuses_in);
+                }
+                if !extra.priorities_in.is_empty() {
+                    spec.priorities_in.extend(extra.priorities_in);
+                }
+                if !extra.kinds_in.is_empty() {
+                    spec.kinds_in.extend(extra.kinds_in);
+                }
+                if extra.assignee.is_some() {
+                    spec.assignee = extra.assignee;
+                }
+                if !extra.labels_all.is_empty() {
+                    spec.labels_all.extend(extra.labels_all);
+                }
+                if !extra.labels_any.is_empty() {
+                    spec.labels_any.extend(extra.labels_any);
+                }
+                if extra.milestone.is_some() {
+                    spec.milestone = extra.milestone;
+                }
+                if extra.parent_key.is_some() {
+                    spec.parent_key = extra.parent_key;
+                }
+                if extra.text.is_some() {
+                    if spec.text.is_some() {
+                        return Err(DomainError::InvalidInput(format!(
+                            "Cannot combine template '{tpl_name}' with a conflicting text filter"
+                        )));
+                    }
+                    spec.text = extra.text;
+                }
+                if extra.updated_since.is_some() {
+                    spec.updated_since = extra.updated_since;
+                }
+                if extra.is_ready.is_some() {
+                    spec.is_ready = extra.is_ready;
+                }
+                if extra.sort.is_some() {
+                    spec.sort = extra.sort;
+                }
+            }
+
+            if let Some(text) = raw_text {
+                if spec.text.is_some() {
+                    return Err(DomainError::InvalidInput(format!(
+                        "Cannot combine template '{tpl_name}' with conflicting query text"
+                    )));
+                }
+                spec.text = Some(text.to_string());
+            }
+
+            Ok(QueryInput::Filter(spec))
+        }
+    }
+}
+
+fn expand_project_placeholder(raw: &str, project: Option<&str>) -> DomainResult<String> {
     if !raw.contains("{PROJECT}") {
-        return raw.to_string();
+        return Ok(raw.to_string());
     }
     match project {
-        Some(proj) => raw.replace("{PROJECT}", proj),
-        None => raw
-            .replace("project: {PROJECT}", "")
-            .replace("project = {PROJECT} AND ", "")
-            .replace("project = {PROJECT}", "")
-            .replace("{PROJECT}", "")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" "),
+        Some(proj) => Ok(raw.replace("{PROJECT}", proj)),
+        None => Err(DomainError::InvalidInput(
+            "Query template contains '{PROJECT}' placeholder, but no project was specified (pass -p or set default_project)"
+                .to_string(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::adapters::cache_fs::InMemoryMetadataCache;
+    use std::sync::Mutex;
+
+    struct PagingStubBackend {
+        caps: Capabilities,
+        pages: Mutex<Vec<Page<WorkItem>>>,
+    }
+
+    impl Backend for PagingStubBackend {
+        fn capabilities(&self) -> &Capabilities {
+            &self.caps
+        }
+    }
+
+    impl CorePort for PagingStubBackend {
+        fn identity(&self) -> DomainResult<Option<ActorRef>> {
+            Ok(None)
+        }
+        fn web_url(&self, _: Option<&str>) -> DomainResult<String> {
+            Ok("https://stub.local".into())
+        }
+        fn list_projects(&self) -> DomainResult<Vec<Project>> {
+            Ok(vec![])
+        }
+        fn get_project(&self, _: &str) -> DomainResult<Project> {
+            Err(DomainError::NotFound("project".into()))
+        }
+        fn resolve_project_key(&self, id: &str) -> DomainResult<String> {
+            Ok(id.to_string())
+        }
+        fn project_schema(&self, _: &str) -> DomainResult<ProjectSchema> {
+            Err(DomainError::Unsupported("stub".into()))
+        }
+        fn list_labels(&self, _: Option<&str>) -> DomainResult<Vec<LabelRef>> {
+            Ok(vec![])
+        }
+        fn get_item(&self, _: &str) -> DomainResult<WorkItem> {
+            Err(DomainError::ItemNotFound("x".into()))
+        }
+        fn search_items(&self, _: &QueryInput, _: PageReq) -> DomainResult<Page<WorkItem>> {
+            let mut guard = self.pages.lock().unwrap();
+            if guard.is_empty() {
+                Ok(Page::from_items(vec![]))
+            } else {
+                Ok(guard.remove(0))
+            }
+        }
+        fn count_items(&self, _: &QueryInput) -> DomainResult<Option<u64>> {
+            Ok(None)
+        }
+        fn create_item(&self, _: &CreateWorkItem) -> DomainResult<WorkItem> {
+            Err(DomainError::Unsupported("stub".into()))
+        }
+        fn patch_item(&self, _: &str, _: &WorkItemPatch) -> DomainResult<WorkItem> {
+            Err(DomainError::Unsupported("stub".into()))
+        }
+        fn transition_item(&self, _: &str, _: &TransitionRequest) -> DomainResult<WorkItem> {
+            Err(DomainError::Unsupported("stub".into()))
+        }
+        fn list_comments(&self, _: &str, _: PageReq) -> DomainResult<Page<Comment>> {
+            Ok(Page::from_items(vec![]))
+        }
+        fn add_comment(&self, _: &str, _: &str) -> DomainResult<Comment> {
+            Err(DomainError::Unsupported("stub".into()))
+        }
+    }
+
+    fn stub_item(key: &str) -> WorkItem {
+        WorkItem {
+            id: key.into(),
+            key: key.into(),
+            project: ProjectRef {
+                id: "p1".into(),
+                key: "PROJ".into(),
+                name: Some("Core".into()),
+            },
+            kind: Some("Task".into()),
+            milestone: None,
+            title: key.into(),
+            body: None,
+            body_lossy: false,
+            status: WorkflowStatus {
+                name: "Open".into(),
+                stage: StageCategory::Todo,
+            },
+            priority: None,
+            assignees: vec![],
+            labels: vec![],
+            parent_key: None,
+            attributes: Default::default(),
+            url: None,
+            version: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            resolved_at: None,
+        }
+    }
+
+    #[test]
+    fn expand_project_placeholder_errors_without_project() {
+        assert_eq!(
+            expand_project_placeholder("project = {PROJECT}", Some("ENG")).unwrap(),
+            "project = ENG"
+        );
+        assert!(matches!(
+            expand_project_placeholder("project = {PROJECT}", None),
+            Err(DomainError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn search_offset_clears_cursor_on_truncated_tail_and_detects_repeated_cursor() {
+        let caps = Capabilities::default();
+        let backend_trunc = PagingStubBackend {
+            caps: caps.clone(),
+            pages: Mutex::new(vec![Page {
+                items: vec![stub_item("P-1"), stub_item("P-2"), stub_item("P-3")],
+                next_cursor: Some("c2".into()),
+                total: None,
+            }]),
+        };
+        let cache = InMemoryMetadataCache::new("stub", "scope");
+        let ctx_trunc = AppContext::new(
+            &backend_trunc,
+            &cache,
+            "stub",
+            "https://stub.local",
+            "scope",
+        );
+        let page = ctx_trunc
+            .search()
+            .search(
+                &QueryInput::Native {
+                    query: "q".into(),
+                    project: None,
+                },
+                PagingMode::Offset { limit: 1, skip: 1 },
+            )
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].key, "P-2");
+        assert_eq!(page.next_cursor, None);
+
+        let backend_loop = PagingStubBackend {
+            caps,
+            pages: Mutex::new(vec![
+                Page {
+                    items: vec![stub_item("P-1")],
+                    next_cursor: Some("same".into()),
+                    total: None,
+                },
+                Page {
+                    items: vec![stub_item("P-2")],
+                    next_cursor: Some("same".into()),
+                    total: None,
+                },
+            ]),
+        };
+        let ctx_loop =
+            AppContext::new(&backend_loop, &cache, "stub", "https://stub.local", "scope");
+        assert!(matches!(
+            ctx_loop.search().search(
+                &QueryInput::Native {
+                    query: "q".into(),
+                    project: None,
+                },
+                PagingMode::Offset { limit: 2, skip: 1 },
+            ),
+            Err(DomainError::PaginationStalled(_))
+        ));
+    }
+
+    #[test]
+    fn bugs_template_adapts_to_labels_all_and_dedupes_pack_case_insensitively() {
+        let caps = FilterCaps {
+            kinds: false,
+            labels: true,
+            ..Default::default()
+        };
+        let adapted = attach_project_and_adapt(
+            QueryInput::Filter(Box::new(FilterSpec {
+                kinds_in: vec!["Bug".into()],
+                ..Default::default()
+            })),
+            Some("owner/repo".into()),
+            &caps,
+        )
+        .unwrap();
+        match adapted {
+            QueryInput::Filter(spec) => {
+                assert_eq!(spec.labels_all, vec!["bug".to_string()]);
+                assert!(spec.labels_any.is_empty());
+            }
+            _ => panic!("expected Filter"),
+        }
+
+        let pack = vec![
+            WorkflowQueryDef {
+                name: "MyTpl".into(),
+                description: "first".into(),
+                query: QueryInput::Native {
+                    query: "one".into(),
+                    project: None,
+                },
+            },
+            WorkflowQueryDef {
+                name: "mytpl".into(),
+                description: "dup".into(),
+                query: QueryInput::Native {
+                    query: "two".into(),
+                    project: None,
+                },
+            },
+        ];
+        let merged = merge_templates(Some(&pack), None, None);
+        let hits: Vec<_> = merged
+            .iter()
+            .filter(|t| unicode_eq_ignore_case(&t.name, "mytpl"))
+            .collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].description, "first");
     }
 }
 

@@ -132,6 +132,7 @@ pub fn build_backend(backend: Backend, config: &Config) -> Result<Box<dyn Backen
                 .or_else(|| config.default_project.clone());
             let adapter = LinearAdapter::with_base_url(api_url, token, use_system_certs)
                 .with_defaults(default_team, config.linear.default_linear_project.clone())
+                .with_workspace_url(config.url.clone())
                 .with_link_mappings(config.linear.link_mappings.clone());
             Ok(Box::new(adapter))
         }
@@ -160,8 +161,13 @@ pub fn cache_scope(backend: Backend, config: &Config) -> String {
 }
 
 /// Construct the 2-file flat JSON filesystem cache for `(backend, config)`.
-pub fn open_cache(backend: Backend, config: &Config) -> FsMetadataCache {
-    let root = resolve_cache_root().unwrap_or_else(|| std::path::PathBuf::from(".tracker-cache"));
+pub fn open_cache(
+    backend: Backend,
+    config: &Config,
+    explicit_config: Option<&Path>,
+) -> FsMetadataCache {
+    let root = resolve_cache_root(explicit_config)
+        .unwrap_or_else(|| std::path::PathBuf::from(".tracker-cache"));
     let scope = cache_scope(backend, config);
     FsMetadataCache::new(root, backend.to_string(), scope)
 }

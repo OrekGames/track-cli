@@ -7,25 +7,16 @@
 //! your local machine.
 
 use crate::permissions::format_allowed_bash_pattern;
-use crate::runner::{CommandExecution, RunSetup, SessionResult};
-use crate::scenario::Scenario;
+use crate::runner::{
+    CommandExecution, RunnerConfig, SessionResult, build_system_prompt, build_task_prompt,
+};
 use crate::subprocess::{StderrCapture, ensure_success, route_track_to_mock};
 use crate::tools::{find_track_binary, is_track_command, parse_track_args};
 use anyhow::{Context, Result};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
-
-/// Configuration for Claude Code invocation
-pub struct ClaudeCodeConfig {
-    pub scenario_path: PathBuf,
-    pub scenario: Scenario,
-    pub run: RunSetup,
-    pub max_turns: usize,
-    pub verbose: bool,
-}
 
 /// Output event from Claude Code stream-json format
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -117,14 +108,9 @@ pub struct ResultEvent {
 }
 
 /// Run Claude Code against a scenario
-pub fn run_claude_code(config: &ClaudeCodeConfig) -> Result<SessionResult> {
-    // Build system prompt
+pub fn run_claude_code(config: &RunnerConfig) -> Result<SessionResult> {
     let system_prompt = build_system_prompt(&config.scenario, &config.run.reference);
-
-    // Build the task prompt
     let task_prompt = build_task_prompt(&config.scenario);
-
-    // Find track binary path
     let track_bin = find_track_binary();
 
     if config.verbose {
@@ -135,7 +121,6 @@ pub fn run_claude_code(config: &ClaudeCodeConfig) -> Result<SessionResult> {
         println!();
     }
 
-    // Build command
     let mut cmd = Command::new("claude");
     cmd.args([
         "-p",
@@ -164,16 +149,18 @@ pub fn run_claude_code(config: &ClaudeCodeConfig) -> Result<SessionResult> {
     cmd.env_remove("CLAUDECODE");
 
     let prompt_bytes = system_prompt.len() + task_prompt.len();
-    run_stream_json_session(cmd, "Claude Code CLI", config.verbose, prompt_bytes)
+    run_stream_json_session(cmd, "Claude Code CLI", config.verbose, prompt_bytes, None)
 }
 
 /// Run an agent CLI that prints Claude Code stream-json events on stdout, and
-/// collect the track commands it executed.
+/// collect the track commands it executed. When `max_turns` is `Some(limit)`,
+/// stops and kills the child once the CLI begins turn `limit + 1`.
 pub(crate) fn run_stream_json_session(
     mut cmd: Command,
     cli_name: &str,
     verbose: bool,
     prompt_bytes: usize,
+    max_turns: Option<usize>,
 ) -> Result<SessionResult> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
@@ -181,20 +168,21 @@ pub(crate) fn run_stream_json_session(
         .with_context(|| format!("Failed to spawn {cli_name}"))?;
     let stderr = StderrCapture::start(&mut child);
 
-    // Parse streaming JSON output
     let stdout = child.stdout.take().context("Failed to capture stdout")?;
-    let events = parse_stream_output(stdout, verbose)?;
+    let (events, hit_max_turns) = parse_stream_output(stdout, verbose, max_turns)?;
+    if hit_max_turns {
+        let _ = child.kill();
+    }
 
     let status = child
         .wait()
         .with_context(|| format!("Failed to wait for {cli_name}"))?;
     // Running out of turns is an outcome to score, not a CLI failure, even if
-    // the CLI exits non-zero for it.
-    if !stopped_at_turn_limit(&events) {
+    // the CLI exits non-zero for it or the harness killed it.
+    if !hit_max_turns && !stopped_at_turn_limit(&events) {
         ensure_success(cli_name, status, stderr)?;
     }
 
-    // Extract commands from events
     let commands_executed = extract_commands(&events);
     let turns_used = count_turns(&events);
 
@@ -216,48 +204,16 @@ pub(crate) fn run_stream_json_session(
     })
 }
 
-/// Build system prompt for Claude Code, with the run's `reference` material
-pub(crate) fn build_system_prompt(scenario: &Scenario, reference: &str) -> String {
-    let mut prompt = String::new();
-
-    prompt.push_str("# Evaluation Mode\n\n");
-    prompt.push_str(
-        "You are being evaluated on your ability to use the `track` CLI efficiently and correctly.\n\n",
-    );
-
-    prompt.push_str("## Constraints\n\n");
-    prompt.push_str("- You can ONLY use the `track` CLI via Bash\n");
-    prompt.push_str("- Do NOT use any other tools, commands, or file operations\n");
-    prompt.push_str("- Minimize the number of commands you execute\n");
-    prompt.push_str("- Use `-o json` when you need to parse output programmatically\n\n");
-
-    prompt.push_str(reference);
-
-    if let Some(context) = &scenario.setup.context {
-        prompt.push_str("## Scenario Context\n\n");
-        prompt.push_str(context);
-        prompt.push_str("\n\n");
-    }
-
-    prompt.push_str(
-        "When you have completed all tasks, respond with a brief summary of what you did.\n",
-    );
-
-    prompt
-}
-
-/// Build the task prompt from scenario
-pub(crate) fn build_task_prompt(scenario: &Scenario) -> String {
-    format!(
-        "## Your Task\n\n{}\n\nPlease complete this task using the track CLI.",
-        scenario.setup.prompt
-    )
-}
-
-/// Parse streaming JSON output from Claude Code
-fn parse_stream_output(stdout: impl std::io::Read, verbose: bool) -> Result<Vec<ClaudeCodeEvent>> {
+/// Parse streaming JSON output from Claude Code / Gemini CLI.
+fn parse_stream_output(
+    stdout: impl std::io::Read,
+    verbose: bool,
+    max_turns: Option<usize>,
+) -> Result<(Vec<ClaudeCodeEvent>, bool)> {
     let reader = BufReader::new(stdout);
     let mut events = Vec::new();
+    let mut assistant_turns = 0usize;
+    let mut hit_max_turns = false;
 
     for line in reader.lines() {
         let line = line.context("Failed to read line from stdout")?;
@@ -267,13 +223,24 @@ fn parse_stream_output(stdout: impl std::io::Read, verbose: bool) -> Result<Vec<
 
         match serde_json::from_str::<ClaudeCodeEvent>(&line) {
             Ok(event) => {
+                if matches!(event, ClaudeCodeEvent::Assistant(_)) {
+                    if let Some(limit) = max_turns
+                        && assistant_turns >= limit
+                    {
+                        if verbose {
+                            println!("{} Maximum turns ({limit}) reached", "Warning:".yellow());
+                        }
+                        hit_max_turns = true;
+                        break;
+                    }
+                    assistant_turns += 1;
+                }
                 if verbose {
                     print_event(&event);
                 }
                 events.push(event);
             }
             Err(_) => {
-                // Try parsing as a generic JSON to see what we got
                 if verbose
                     && let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
                     && let Some(t) = v.get("type")
@@ -284,7 +251,7 @@ fn parse_stream_output(stdout: impl std::io::Read, verbose: bool) -> Result<Vec<
         }
     }
 
-    Ok(events)
+    Ok((events, hit_max_turns))
 }
 
 /// Print an event in verbose mode
@@ -456,7 +423,7 @@ mod tests {
             "[scenario]\nname = \"t\"\ndescription = \"t\"\n[setup]\nprompt = \"Do it.\"\n",
         )
         .unwrap();
-        let scenario = Scenario::load(&path).unwrap();
+        let scenario = crate::scenario::Scenario::load(&path).unwrap();
 
         let with = build_system_prompt(&scenario, "## Project briefing\n\nDEMO\n\n");
         let without = build_system_prompt(&scenario, "");
@@ -475,28 +442,32 @@ mod tests {
             r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"DEMO-1: Fix login"}]}}"#,
             "\n",
         );
-        let events = parse_stream_output(stream.as_bytes(), false).unwrap();
+        let (events, hit_limit) = parse_stream_output(stream.as_bytes(), false, None).unwrap();
+        assert!(!hit_limit);
         let commands = extract_commands(&events);
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].args, vec!["issue", "get", "DEMO-1"]);
     }
 
     #[cfg(unix)]
-    fn run_fake_cli(script: &str) -> Result<SessionResult> {
+    fn run_fake_cli(script: &str, max_turns: Option<usize>) -> Result<SessionResult> {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", script]);
-        run_stream_json_session(cmd, "Fake CLI", false, 0)
+        run_stream_json_session(cmd, "Fake CLI", false, 0, max_turns)
     }
 
     #[cfg(unix)]
     #[test]
     fn turn_limit_exit_is_scored_not_an_error() {
-        let session = run_fake_cli(concat!(
-            r#"echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"track issue get DEMO-1"}}]}}';"#,
-            r#"echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}';"#,
-            r#"echo '{"type":"result","subtype":"error_max_turns"}';"#,
-            "exit 1",
-        ))
+        let session = run_fake_cli(
+            concat!(
+                r#"echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"track issue get DEMO-1"}}]}}';"#,
+                r#"echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}';"#,
+                r#"echo '{"type":"result","subtype":"error_max_turns"}';"#,
+                "exit 1",
+            ),
+            None,
+        )
         .expect("a --max-turns stop should be scored");
         assert_eq!(session.commands_executed.len(), 1);
         assert_eq!(session.turns_used, 1);
@@ -504,8 +475,29 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn max_turns_stops_stream_session_cleanly() {
+        let session = run_fake_cli(
+            concat!(
+                r#"echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"track issue get DEMO-1"}}]}}';"#,
+                r#"echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}';"#,
+                r#"echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"track issue get DEMO-2"}}]}}';"#,
+                r#"echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":"ok"}]}}';"#,
+            ),
+            Some(1),
+        )
+        .expect("stopping at max_turns should not error");
+        assert_eq!(session.turns_used, 1);
+        assert_eq!(session.commands_executed.len(), 1);
+        assert_eq!(
+            session.commands_executed[0].args,
+            vec!["issue", "get", "DEMO-1"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn crash_is_an_error_that_quotes_stderr() {
-        let err = run_fake_cli("echo 'Invalid API key' >&2; exit 1")
+        let err = run_fake_cli("echo 'Invalid API key' >&2; exit 1", None)
             .err()
             .expect("a crashed CLI should fail the run");
         assert!(err.to_string().ends_with("Invalid API key"), "{err}");

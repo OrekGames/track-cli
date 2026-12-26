@@ -25,7 +25,7 @@ The project has open issues DEMO-1 and DEMO-2.
 """
 
 [expected_outcomes]
-attempted_missing = { method_called = "get_item", issue = "DEMO-999" }
+attempted_missing = { method_called = "get_item", issue = "DEMO-999", expect_error = true }
 search_performed = { method_called = "search_items" }
 issue_retrieved = "DEMO-1"
 comment_added = { method_called = "add_comment", contains = "recovery" }

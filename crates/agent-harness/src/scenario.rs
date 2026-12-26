@@ -123,6 +123,14 @@ pub struct ComplexOutcome {
     /// Maximum number of times method was called.
     #[serde(default)]
     pub max_calls: Option<usize>,
+
+    /// Whether this outcome explicitly expects a matching call to return an error.
+    #[serde(default, alias = "error")]
+    pub expect_error: bool,
+
+    /// Optional expected non-zero CLI exit code for error scenarios.
+    #[serde(default)]
+    pub expected_exit: Option<i32>,
 }
 
 /// Scoring configuration for evaluation.

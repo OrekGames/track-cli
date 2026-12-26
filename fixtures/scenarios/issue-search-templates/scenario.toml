@@ -11,18 +11,18 @@ You have access to a YouTrack instance with project DEMO.
 
 Task:
 1. Search for unresolved issues using the "unresolved" template
-2. Search using the "my-issues" template for current user's assigned issues
+2. Search using the "my_issues" template for current user's assigned issues
 3. Search with a custom query: "project: DEMO State: Open Priority: High"
 4. Search with pagination: get first 10 results, then skip 10 and get next 10
-5. Search in a specific project using --project flag with template
+5. Search in a specific project using --project flag with a template (e.g. high_priority)
 
-Use the track issue search command with --template and --query options.
+Use the track issue search command with -T/--template and a positional query argument.
 """
 default_project = "DEMO"
 cache_available = true
 context = """
-Available templates: unresolved, my-issues, recent, high-priority
-Search options: --query, --template, --project, --limit, --skip
+Available templates: unresolved, in_progress, my_issues, high_priority, bugs, recent
+Search options: [QUERY], -T/--template, -p/--project, --limit, --skip, --stage, --status, --priority, --assignee, --label
 YouTrack query syntax: "project: PROJ State: {In Progress}"
 """
 

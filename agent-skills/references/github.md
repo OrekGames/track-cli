@@ -45,6 +45,6 @@ track -b gh i s "is:open memory leak"
 - Use numeric keys (`42`) or `owner/repo#42`, never project-prefixed keys like `PROJ-42`.
 - Bare-ID shortcut (`track PROJ-123`) does not match numeric IDs; use `track -b gh i g 42`.
 - `issue create` requires `-p owner/repo` or `default_project`.
-- Only status and assignee can be set via `--field`; use `--label` (alias `--tag`) for labels and `--milestone` for milestones.
-- Status values map `open` (`todo`) and `closed` (`done`), accepting common aliases (`done`/`resolved`/`completed`, `in progress`/`reopened`).
+- Use `--status`, `--stage`, `--assignee`, `--label` (alias `--tag`), and `--milestone` — not `--field`.
+- Status/stage values map `open` (`todo`), `closed` (`done`), and `not_planned` / `canceled` (`closed` with `state_reason: "not_planned"`), accepting common aliases (`done`/`resolved`/`completed`, `not planned`/`cancelled`/`wontfix`, `in progress`/`reopened`).
 - GitHub wiki sync invokes the system `git` binary with scoped header auth (`GIT_CONFIG_COUNT`) and never embeds tokens in URLs or `.git/config`.

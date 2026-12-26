@@ -3,11 +3,12 @@
 use std::io::Read;
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 
 use crate::app::{AppContext, PlanExecOpts, ValidationMode};
 use crate::cli::ApplyArgs;
-use crate::domain::PlanOutput;
+use crate::domain::{PlanOpStatus, PlanOutput};
+use crate::errors::{AlreadyReported, CliCode, CliError};
 use crate::output::Presenter;
 
 pub fn handle_apply(
@@ -42,7 +43,24 @@ pub fn handle_apply(
             .iter()
             .find_map(|r| r.error.clone())
             .unwrap_or_else(|| "apply failed".to_string());
-        Err(anyhow!("{msg}"))
+        let has_success = output
+            .results
+            .iter()
+            .any(|r| !matches!(r.status, PlanOpStatus::Failed | PlanOpStatus::Skipped));
+        let code = if has_success {
+            CliCode::PartialFailure
+        } else {
+            CliCode::InvalidInput
+        };
+        let err: anyhow::Error = CliError::new(code, msg).into();
+        if presenter.is_json() {
+            return Err(AlreadyReported {
+                exit_code: code.exit_code(),
+                source: err,
+            }
+            .into());
+        }
+        Err(err)
     }
 }
 
@@ -68,11 +86,16 @@ fn render_apply_output(output: &PlanOutput, presenter: &Presenter<'_>) -> Result
     let mut lines = Vec::new();
     let mode = if output.dry_run { "dry-run" } else { "apply" };
     let status = if output.success { "ok" } else { "failed" };
-    let failed = output.summary.by_status.get("failed").copied().unwrap_or(0);
+    let failed = output
+        .summary
+        .by_status
+        .get(PlanOpStatus::Failed.as_str())
+        .copied()
+        .unwrap_or(0);
     let skipped = output
         .summary
         .by_status
-        .get("skipped")
+        .get(PlanOpStatus::Skipped.as_str())
         .copied()
         .unwrap_or(0);
     let succeeded = output.summary.total.saturating_sub(failed + skipped);

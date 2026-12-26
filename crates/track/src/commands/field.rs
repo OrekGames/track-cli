@@ -10,7 +10,6 @@ use crate::domain::{
     AttachFieldToProject, BundleType, CreateBundle, CreateCustomField, CustomFieldDefinition,
     CustomFieldType,
 };
-use crate::errors::CliError;
 use crate::output::Presenter;
 
 pub fn handle_field(
@@ -18,12 +17,7 @@ pub fn handle_field(
     action: &FieldCommands,
     presenter: &Presenter<'_>,
 ) -> Result<()> {
-    let admin = ctx.backend.as_schema_admin().ok_or_else(|| {
-        CliError::unsupported(
-            "Custom field administration",
-            &ctx.backend.capabilities().backend_kind,
-        )
-    })?;
+    let admin = ctx.require_schema_admin()?;
 
     match action {
         FieldCommands::List => {

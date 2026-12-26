@@ -58,4 +58,5 @@ track -b gl i u 42 --assignee ""
 
 - Use numeric keys (`42`) or `#42`; use `track -b gl i g 42` instead of the bare-ID shortcut.
 - `issue create` requires `-p` or `default_project`.
-- Only status and assignee are settable via `--field`; use `--label` (alias `--tag`) for labels and `--milestone` for milestones.
+- Use `--status`, `--stage`, `--assignee`, `--label` (alias `--tag`), and `--milestone` — not `--field`.
+- Status values are `Open` (`todo`, `reopen`) and `Closed` (`done`, `close`); `canceled` stage also closes the issue.

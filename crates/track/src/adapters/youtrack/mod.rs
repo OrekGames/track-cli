@@ -11,14 +11,15 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::time::Duration;
-use ureq::Agent;
+use ureq::unversioned::multipart::Form;
 
 use self::models::*;
-use crate::adapters::http::{self, RawPage, fetch_pages_to_end, map_ureq_err, read_json};
+use crate::adapters::http::{self, AuthedHttp, RawPage, fetch_pages_to_end};
+use crate::domain::query::parse_offset_cursor;
 use crate::domain::*;
 use crate::ports::*;
 
-const DEFAULT_ISSUE_FIELDS: &str = "id,idReadable,summary,description,project(id,name,shortName),customFields(name,$type,value(name,login,isResolved,text,minutes,presentation,color(id))),tags(id,name),created,updated,resolved";
+const DEFAULT_ISSUE_FIELDS: &str = "id,idReadable,summary,description,project(id,name,shortName),customFields(name,$type,value(name,login,isResolved,text,minutes,presentation,color(id))),tags(id,name),created,updated,resolved,parent(issues(idReadable))";
 const DEFAULT_PROJECT_FIELDS: &str = "id,name,shortName,description";
 const DEFAULT_ARTICLE_FIELDS: &str = "id,idReadable,summary,content,project(id,name,shortName),parentArticle(id,idReadable,summary),hasChildren,tags(id,name),created,updated,reporter(login,name)";
 const USER_FIELDS: &str = "id,login,fullName";
@@ -27,8 +28,9 @@ const COMMENT_FIELDS: &str = "id,text,author(login,name),created";
 const ISSUE_ATTACHMENT_FIELDS: &str =
     "id,name,size,mimeType,url,created,author(login,name),comment(id)";
 const ARTICLE_ATTACHMENT_FIELDS: &str = "id,name,size,mimeType,url,created,author(login,name)";
-const CUSTOM_FIELD_FIELDS: &str = "id,name,fieldType(id,presentation)";
+const CUSTOM_FIELD_FIELDS: &str = "id,name,fieldType(id,presentation),instances(id)";
 const BUNDLE_FIELDS: &str = "id,name,$type,values(id,name,description,isResolved,ordinal)";
+const PROJECT_CUSTOM_FIELD_FIELDS: &str = "id,canBeEmpty,emptyFieldText,field(id,name,fieldType(id,presentation)),bundle(id,values(id,name,isResolved,ordinal))";
 
 /// Built-in YouTrack link type names, by canonical name.
 const LINK_TYPE_DEFAULTS: &[(&str, &str)] = &[
@@ -53,24 +55,54 @@ const BUNDLE_TYPES: &[(BundleType, &str, &str)] = &[
     (BundleType::Build, "build", "BuildBundle"),
 ];
 
+fn bearer_auth_secrets(token: &str) -> (String, Vec<String>) {
+    let trimmed = token.trim();
+    let header = format!("Bearer {trimmed}");
+    let mut secrets = Vec::new();
+    if !token.is_empty() {
+        secrets.push(token.to_string());
+    }
+    if !trimmed.is_empty() && trimmed != token {
+        secrets.push(trimmed.to_string());
+    }
+    if !trimmed.is_empty() {
+        secrets.push(header.clone());
+    }
+    (header, secrets)
+}
+
+fn map_item_404(key: &str, err: DomainError) -> DomainError {
+    match err {
+        DomainError::Api { status: 404, .. } => DomainError::ItemNotFound(key.to_string()),
+        other => other,
+    }
+}
+
 /// Hexagonal adapter for JetBrains YouTrack REST API.
 pub struct YouTrackAdapter {
-    agent: Agent,
+    http: AuthedHttp,
     base_url: String,
     auth_header: String,
     link_types: LinkTypeMap,
     capabilities: Capabilities,
-    /// Maps lowercased project shortName -> internal YouTrack database ID (e.g. `"proj"` -> `"0-1"`).
-    project_id_cache: Mutex<HashMap<String, String>>,
+    /// Maps lowercased project shortName -> `(canonical_short_name, internal_id)`.
+    project_id_cache: Mutex<HashMap<String, (String, String)>>,
 }
 
 impl YouTrackAdapter {
     /// Create a new YouTrack adapter authenticated with a permanent Bearer token.
     pub fn new(base_url: &str, token: &str) -> Self {
+        let (auth_header, secrets) = bearer_auth_secrets(token);
         Self {
-            agent: http::agent(false),
+            http: AuthedHttp::new(
+                http::agent(false),
+                "Authorization",
+                auth_header.clone(),
+                secrets,
+                youtrack_error_message,
+            ),
             base_url: base_url.trim_end_matches('/').to_string(),
-            auth_header: format!("Bearer {}", token.trim()),
+            auth_header,
             link_types: LinkTypeMap::new(LINK_TYPE_DEFAULTS, HashMap::new()),
             capabilities: build_capabilities(),
             project_id_cache: Mutex::new(HashMap::new()),
@@ -79,7 +111,13 @@ impl YouTrackAdapter {
 
     /// Configure whether to trust OS / `SSL_CERT_FILE` certificate roots.
     pub fn with_system_certs(mut self, use_system_certs: bool) -> Self {
-        self.agent = http::agent(use_system_certs);
+        self.http = AuthedHttp::new(
+            http::agent(use_system_certs),
+            "Authorization",
+            self.auth_header.clone(),
+            self.http.secrets().to_vec(),
+            youtrack_error_message,
+        );
         self
     }
 
@@ -89,19 +127,14 @@ impl YouTrackAdapter {
         self
     }
 
-    fn check_response(&self, response: http::Response) -> DomainResult<http::Response> {
-        http::check_response(response, youtrack_error_message)
-    }
-
     fn get_json<T: DeserializeOwned>(&self, url: &str) -> DomainResult<T> {
-        let response = self
-            .agent
-            .get(url)
-            .header("Authorization", &self.auth_header)
-            .header("Accept", "application/json")
-            .call()
-            .map_err(map_ureq_err)?;
-        read_json(self.check_response(response)?)
+        let response = self.http.call(
+            self.http
+                .agent()
+                .get(url)
+                .header("Accept", "application/json"),
+        )?;
+        self.http.read_json(response)
     }
 
     fn get_json_opt<T: DeserializeOwned>(&self, url: &str) -> DomainResult<Option<T>> {
@@ -113,30 +146,66 @@ impl YouTrackAdapter {
     }
 
     fn post(&self, url: &str, body: &impl Serialize) -> DomainResult<http::Response> {
-        let response = self
-            .agent
-            .post(url)
-            .header("Authorization", &self.auth_header)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .send_json(body)
-            .map_err(map_ureq_err)?;
-        self.check_response(response)
+        self.http.send_json(
+            self.http
+                .agent()
+                .post(url)
+                .header("Accept", "application/json"),
+            body,
+        )
     }
 
     fn post_json<T: DeserializeOwned>(&self, url: &str, body: &impl Serialize) -> DomainResult<T> {
-        read_json(self.post(url, body)?)
+        let response = self.post(url, body)?;
+        self.http.read_json(response)
     }
 
     fn delete(&self, url: &str) -> DomainResult<()> {
+        self.http.delete(url)
+    }
+
+    fn get_all_pages<T: DeserializeOwned>(
+        &self,
+        what: &str,
+        url_base: &str,
+    ) -> DomainResult<Vec<T>> {
+        const PAGE: usize = 100;
+        let sep = if url_base.contains('?') { '&' } else { '?' };
+        let mut skip = 0;
+        fetch_pages_to_end(what, || {
+            let page: Vec<T> =
+                self.get_json(&format!("{url_base}{sep}$top={PAGE}&$skip={skip}"))?;
+            let len = page.len();
+            skip += len;
+            Ok(RawPage {
+                items: page,
+                last: len < PAGE,
+            })
+        })
+    }
+
+    fn post_built_attachment_form<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        form: Form<'_>,
+        silent: bool,
+    ) -> DomainResult<Vec<T>> {
+        let mut url = url.to_string();
+        if silent {
+            let sep = if url.contains('?') { '&' } else { '?' };
+            url.push_str(&format!("{sep}muteUpdateNotifications=true"));
+        }
         let response = self
-            .agent
-            .delete(url)
-            .header("Authorization", &self.auth_header)
-            .call()
-            .map_err(map_ureq_err)?;
-        self.check_response(response)?;
-        Ok(())
+            .http
+            .authorized(
+                self.http
+                    .agent()
+                    .post(&url)
+                    .header("Accept", "application/json"),
+            )
+            .send(form)
+            .map_err(|err| self.http.map_err(err))?;
+        self.http.read_json(self.http.check_response(response)?)
     }
 
     fn post_attachment_form<T: DeserializeOwned>(
@@ -144,30 +213,48 @@ impl YouTrackAdapter {
         url: &str,
         upload: &AttachmentUpload,
     ) -> DomainResult<Vec<T>> {
-        let mut url = url.to_string();
-        if upload.silent {
-            url.push_str("&muteUpdateNotifications=true");
-        }
         let form = http::file_form("upload", &upload.files)?;
-        let response = self
-            .agent
-            .post(&url)
-            .header("Authorization", &self.auth_header)
-            .header("Accept", "application/json")
-            .send(form)
-            .map_err(map_ureq_err)?;
-        read_json(self.check_response(response)?)
+        self.post_built_attachment_form(url, form, upload.silent)
     }
 
     fn get_raw_issue(&self, key: &str) -> DomainResult<YtIssue> {
+        let enc_key = urlencoding::encode(key);
         self.get_json(&format!(
-            "{}/api/issues/{key}?fields={DEFAULT_ISSUE_FIELDS}",
+            "{}/api/issues/{enc_key}?fields={DEFAULT_ISSUE_FIELDS}",
             self.base_url
         ))
-        .map_err(|err| match err {
-            DomainError::Api { status: 404, .. } => DomainError::ItemNotFound(key.to_string()),
-            other => other,
-        })
+        .map_err(|err| map_item_404(key, err))
+    }
+
+    fn list_raw_tags(&self) -> DomainResult<Vec<YtIssueTag>> {
+        self.get_all_pages(
+            "YouTrack tags",
+            &format!("{}/api/issueTags?fields={TAG_FIELDS}", self.base_url),
+        )
+    }
+
+    fn list_raw_project_fields(
+        &self,
+        project_id: &str,
+    ) -> DomainResult<Vec<YtProjectCustomFieldExt>> {
+        let enc_id = urlencoding::encode(project_id);
+        self.get_all_pages(
+            &format!("project '{project_id}' custom fields"),
+            &format!(
+                "{}/api/admin/projects/{enc_id}/customFields?fields={PROJECT_CUSTOM_FIELD_FIELDS}",
+                self.base_url
+            ),
+        )
+    }
+
+    fn list_raw_projects(&self) -> DomainResult<Vec<YtProject>> {
+        self.get_all_pages(
+            "YouTrack projects",
+            &format!(
+                "{}/api/admin/projects?fields={DEFAULT_PROJECT_FIELDS}",
+                self.base_url
+            ),
+        )
     }
 
     fn apply_command(&self, issue_ids: &[&str], query: &str) -> DomainResult<()> {
@@ -201,24 +288,21 @@ impl YouTrackAdapter {
         Ok(None)
     }
 
-    fn resolve_project_id_internal(&self, identifier: &str) -> DomainResult<String> {
-        if looks_like_youtrack_id(identifier) {
-            return Ok(identifier.to_string());
-        }
+    fn resolve_project_entry(&self, identifier: &str) -> DomainResult<(String, String)> {
         let folded = case_key(identifier);
         {
             let cache = self
                 .project_id_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(id) = cache.get(&folded) {
-                return Ok(id.clone());
+            if let Some(entry) = cache.get(&folded) {
+                return Ok(entry.clone());
+            }
+            if let Some(entry) = cache.values().find(|(_, id)| id == identifier) {
+                return Ok(entry.clone());
             }
         }
-        let projects: Vec<YtProject> = self.get_json(&format!(
-            "{}/api/admin/projects?fields={DEFAULT_PROJECT_FIELDS}",
-            self.base_url
-        ))?;
+        let projects = self.list_raw_projects()?;
         let mut cache = self
             .project_id_cache
             .lock()
@@ -226,12 +310,20 @@ impl YouTrackAdapter {
         let mut found = None;
         for p in projects {
             let k = case_key(&p.short_name);
-            if k == folded || p.id == identifier {
-                found = Some(p.id.clone());
+            let entry = (p.short_name, p.id);
+            if k == folded || entry.1 == identifier {
+                found = Some(entry.clone());
             }
-            cache.insert(k, p.id);
+            cache.insert(k, entry);
         }
         found.ok_or_else(|| DomainError::ProjectNotFound(identifier.to_string()))
+    }
+
+    fn resolve_project_id_internal(&self, identifier: &str) -> DomainResult<String> {
+        if looks_like_youtrack_id(identifier) {
+            return Ok(identifier.to_string());
+        }
+        self.resolve_project_entry(identifier).map(|(_, id)| id)
     }
 
     fn get_current_user(&self) -> DomainResult<YtUser> {
@@ -291,10 +383,15 @@ impl YouTrackAdapter {
     }
 
     fn get_raw_issue_links(&self, issue_id: &str) -> DomainResult<Vec<YtIssueLink>> {
-        self.get_json(&format!(
-            "{}/api/issues/{issue_id}/links?fields=id,direction,linkType(id,name,sourceToTarget,targetToSource,directed),issues(id,idReadable,summary)",
-            self.base_url
-        ))
+        let enc_id = urlencoding::encode(issue_id);
+        self.get_all_pages(
+            &format!("issue '{issue_id}' links"),
+            &format!(
+                "{}/api/issues/{enc_id}/links?fields=id,direction,linkType(id,name,sourceToTarget,targetToSource,directed),issues(id,idReadable,summary)",
+                self.base_url
+            ),
+        )
+        .map_err(|err| map_item_404(issue_id, err))
     }
 
     fn find_link_bucket(
@@ -331,17 +428,117 @@ impl YouTrackAdapter {
         bucket_id: &str,
         target_issue_id: &str,
     ) -> DomainResult<()> {
+        let enc_source = urlencoding::encode(source_issue_id);
+        let enc_bucket = urlencoding::encode(bucket_id);
         let url = format!(
-            "{}/api/issues/{source_issue_id}/links/{bucket_id}/issues",
+            "{}/api/issues/{enc_source}/links/{enc_bucket}/issues",
             self.base_url
         );
-        self.post(&url, &json!({ "idReadable": target_issue_id }))?;
+        self.post(&url, &json!({ "idReadable": target_issue_id }))
+            .map_err(|err| map_item_404(source_issue_id, err))?;
         Ok(())
     }
 
     fn link_subtask(&self, child: &str, parent: &str) -> DomainResult<()> {
         let bucket_id = self.find_link_bucket(child, "Subtask", &["INWARD"])?;
         self.add_issue_to_link_bucket(child, &bucket_id, parent)
+    }
+
+    fn unlink_existing_parents(
+        &self,
+        key: &str,
+        keep_parent: Option<&str>,
+    ) -> DomainResult<(Option<String>, bool)> {
+        let links = self.get_raw_issue_links(key)?;
+        let enc_key = urlencoding::encode(key);
+        let mut bucket_id = None;
+        let mut already_linked = false;
+        for link in links {
+            if unicode_eq_ignore_case(&link.link_type.name, "Subtask")
+                && link
+                    .direction
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case("INWARD"))
+            {
+                if bucket_id.is_none() {
+                    bucket_id = Some(link.id.clone());
+                }
+                let enc_bucket = urlencoding::encode(&link.id);
+                for target in link.issues {
+                    let target_key = target.id_readable.as_deref().unwrap_or(&target.id);
+                    if keep_parent.is_some_and(|kp| target_key == kp || target.id == kp) {
+                        already_linked = true;
+                        continue;
+                    }
+                    let enc_target = urlencoding::encode(target_key);
+                    self.delete(&format!(
+                        "{}/api/issues/{enc_key}/links/{enc_bucket}/issues/{enc_target}",
+                        self.base_url
+                    ))
+                    .map_err(|err| map_item_404(key, err))?;
+                }
+            }
+        }
+        Ok((bucket_id, already_linked))
+    }
+
+    fn compile_query_input(&self, query: &QueryInput) -> DomainResult<String> {
+        match query {
+            QueryInput::Filter(spec) => {
+                let needs_schema = spec.project.is_some()
+                    && (!spec.stages_in.is_empty()
+                        || !spec.stages_not_in.is_empty()
+                        || !spec.statuses_in.is_empty());
+                if needs_schema && let Some(ref project) = spec.project {
+                    let project_id = self.resolve_project_id_internal(project)?;
+                    let raw_fields = self.list_raw_project_fields(&project_id)?;
+                    let (status_field_name, states) = extract_state_schema(&raw_fields);
+                    let schema = ProjectSchema {
+                        project_key: project.clone(),
+                        is_project_independent: false,
+                        exhaustive_fields: true,
+                        status_field_name,
+                        states,
+                        priorities: Vec::new(),
+                        kinds: Vec::new(),
+                        fields: Vec::new(),
+                        assignable_users: Vec::new(),
+                        server_templates: Vec::new(),
+                    };
+                    compile_filter_to_youtrack_with_schema(spec, Some(&schema))
+                } else {
+                    compile_filter_to_youtrack_with_schema(spec, None)
+                }
+            }
+            QueryInput::Native { query, project } => {
+                let q = query.trim();
+                match project.as_deref() {
+                    Some(p) if !contains_unquoted_yt_project(q) => {
+                        let proj_clause = format!("project: {}", yt_value(p)?);
+                        if q.is_empty() {
+                            Ok(proj_clause)
+                        } else {
+                            let (filter_part, sort_part) = split_yt_sort_by(q);
+                            let wrapped = if contains_unquoted_yt_or(filter_part) {
+                                format!("({filter_part})")
+                            } else {
+                                filter_part.to_string()
+                            };
+                            if let Some(sort) = sort_part {
+                                if wrapped.is_empty() {
+                                    Ok(format!("{proj_clause} {sort}"))
+                                } else {
+                                    Ok(format!("{proj_clause} {wrapped} {sort}"))
+                                }
+                            } else {
+                                Ok(format!("{proj_clause} {wrapped}"))
+                            }
+                        }
+                    }
+                    _ => Ok(q.to_string()),
+                }
+            }
+        }
     }
 
     fn issue_to_work_item(&self, issue: YtIssue) -> WorkItem {
@@ -378,6 +575,13 @@ impl YouTrackAdapter {
                         attributes.insert(name, AttributeValue::Enum(v.name));
                     }
                 }
+                YtCustomField::SingleOwned { name, value }
+                | YtCustomField::SingleVersion { name, value }
+                | YtCustomField::SingleBuild { name, value } => {
+                    if let Some(v) = value {
+                        attributes.insert(name, AttributeValue::Enum(v.name));
+                    }
+                }
                 YtCustomField::SingleUser { name, value } => {
                     if assignees.is_empty() && unicode_eq_ignore_case(&name, "Assignee") {
                         if let Some(u) = value {
@@ -398,6 +602,20 @@ impl YouTrackAdapter {
                         );
                     }
                 }
+                YtCustomField::MultiUser { name, value } => {
+                    if assignees.is_empty() && unicode_eq_ignore_case(&name, "Assignee") {
+                        assignees.extend(value.into_iter().map(|u| ActorRef {
+                            id: None,
+                            handle: u.login,
+                            name: u.name,
+                        }));
+                    } else if !value.is_empty() {
+                        attributes.insert(
+                            name,
+                            AttributeValue::MultiEnum(value.into_iter().map(|u| u.login).collect()),
+                        );
+                    }
+                }
                 YtCustomField::Text { name, value } => {
                     if let Some(v) = value
                         && !v.text.is_empty()
@@ -405,7 +623,10 @@ impl YouTrackAdapter {
                         attributes.insert(name, AttributeValue::Text(v.text));
                     }
                 }
-                YtCustomField::MultiEnum { name, value } => {
+                YtCustomField::MultiEnum { name, value }
+                | YtCustomField::MultiOwned { name, value }
+                | YtCustomField::MultiVersion { name, value }
+                | YtCustomField::MultiBuild { name, value } => {
                     if !value.is_empty() {
                         attributes.insert(
                             name,
@@ -474,6 +695,9 @@ impl YouTrackAdapter {
             .short_name
             .clone()
             .unwrap_or_else(|| issue.project.id.clone());
+        let parent_key = issue
+            .parent
+            .and_then(|p| p.issues.into_iter().find_map(|i| i.id_readable));
         let url = Some(format!("{}/issue/{}", self.base_url, issue.id_readable));
 
         WorkItem {
@@ -502,7 +726,7 @@ impl YouTrackAdapter {
                     description: None,
                 })
                 .collect(),
-            parent_key: None,
+            parent_key,
             attributes,
             url,
             version: Some(issue.updated.timestamp_millis().to_string()),
@@ -602,9 +826,11 @@ fn build_capabilities() -> Capabilities {
         history: true,
         item_attachments: true,
         comment_attachments: true,
+        doc_attachments: true,
         atomic_batch: false,
         label_write: true,
         schema_ddl: true,
+        // Pre-GET check_expected_version is enforced, but YouTrack has no atomic server-side CAS.
         optimistic_locking: false,
     }
 }
@@ -638,6 +864,10 @@ impl Backend for YouTrackAdapter {
         Some(self)
     }
 
+    fn as_doc_attachments(&self) -> Option<&dyn DocAttachmentPort> {
+        Some(self)
+    }
+
     fn as_label_write(&self) -> Option<&dyn LabelWritePort> {
         Some(self)
     }
@@ -665,10 +895,7 @@ impl CorePort for YouTrackAdapter {
     }
 
     fn list_projects(&self) -> DomainResult<Vec<Project>> {
-        let projects: Vec<YtProject> = self.get_json(&format!(
-            "{}/api/admin/projects?fields={DEFAULT_PROJECT_FIELDS}",
-            self.base_url
-        ))?;
+        let projects = self.list_raw_projects()?;
         Ok(projects
             .into_iter()
             .map(|p| Project {
@@ -682,9 +909,10 @@ impl CorePort for YouTrackAdapter {
 
     fn get_project(&self, key_or_id: &str) -> DomainResult<Project> {
         let id = self.resolve_project_id_internal(key_or_id)?;
+        let enc_id = urlencoding::encode(&id);
         let p: YtProject = self
             .get_json(&format!(
-                "{}/api/admin/projects/{id}?fields={DEFAULT_PROJECT_FIELDS}",
+                "{}/api/admin/projects/{enc_id}?fields={DEFAULT_PROJECT_FIELDS}",
                 self.base_url
             ))
             .map_err(|err| match err {
@@ -702,20 +930,13 @@ impl CorePort for YouTrackAdapter {
     }
 
     fn resolve_project_key(&self, identifier: &str) -> DomainResult<String> {
-        let projects = self.list_projects()?;
-        projects
-            .into_iter()
-            .find(|p| unicode_eq_ignore_case(&p.key, identifier) || p.id == identifier)
-            .map(|p| p.key)
-            .ok_or_else(|| DomainError::ProjectNotFound(identifier.to_string()))
+        self.resolve_project_entry(identifier).map(|(key, _)| key)
     }
 
     fn project_schema(&self, project_key: &str) -> DomainResult<ProjectSchema> {
         let project_id = self.resolve_project_id_internal(project_key)?;
-        let raw_fields: Vec<YtProjectCustomFieldExt> = self.get_json(&format!(
-            "{}/api/admin/projects/{project_id}/customFields?fields=id,canBeEmpty,emptyFieldText,field(id,name,fieldType(id,presentation)),bundle(id,values(id,name,isResolved,ordinal))",
-            self.base_url
-        ))?;
+        let enc_id = urlencoding::encode(&project_id);
+        let raw_fields = self.list_raw_project_fields(&project_id)?;
 
         let mut status_field_name = "State".to_string();
         let mut states: Vec<StatusSchemaDef> = Vec::new();
@@ -749,6 +970,7 @@ impl CorePort for YouTrackAdapter {
                                 infer_youtrack_stage(&v.name, v.is_resolved.unwrap_or(false));
                             StatusSchemaDef {
                                 name: v.name,
+                                aliases: vec![],
                                 stage,
                                 ordinal: v.ordinal.unwrap_or(i as i32),
                                 is_default_for_stage: false,
@@ -804,7 +1026,7 @@ impl CorePort for YouTrackAdapter {
         }
         let assignable_users: Vec<ActorRef> = self
             .get_json::<TeamResponse>(&format!(
-                "{}/api/admin/projects/{project_id}/team?fields=users(id,login,fullName)",
+                "{}/api/admin/projects/{enc_id}/team?fields=users(id,login,fullName)",
                 self.base_url
             ))
             .map(|team| {
@@ -834,10 +1056,7 @@ impl CorePort for YouTrackAdapter {
     }
 
     fn list_labels(&self, _project_key: Option<&str>) -> DomainResult<Vec<LabelRef>> {
-        let tags: Vec<YtIssueTag> = self.get_json(&format!(
-            "{}/api/issueTags?fields={TAG_FIELDS}",
-            self.base_url
-        ))?;
+        let tags = self.list_raw_tags()?;
         Ok(tags.into_iter().map(yt_tag_to_label).collect())
     }
 
@@ -847,29 +1066,10 @@ impl CorePort for YouTrackAdapter {
     }
 
     fn search_items(&self, query: &QueryInput, page: PageReq) -> DomainResult<Page<WorkItem>> {
-        let yt_query = match query {
-            QueryInput::Filter(spec) => compile_filter_to_youtrack(spec)?,
-            QueryInput::Native { query, project } => {
-                let q = query.trim();
-                match project.as_deref() {
-                    Some(p) if !q.to_ascii_lowercase().contains("project:") => {
-                        if q.is_empty() {
-                            format!("project: {}", yt_value(p))
-                        } else {
-                            format!("project: {} {q}", yt_value(p))
-                        }
-                    }
-                    _ => q.to_string(),
-                }
-            }
-        };
+        let yt_query = self.compile_query_input(query)?;
 
         let limit = if page.limit == 0 { 50 } else { page.limit };
-        let skip = page
-            .cursor
-            .as_deref()
-            .and_then(|c| c.parse::<usize>().ok())
-            .unwrap_or(0);
+        let skip = parse_offset_cursor(page.cursor.as_deref())?;
 
         let raw: Vec<YtIssue> = self.get_json(&format!(
             "{}/api/issues?query={}&fields={DEFAULT_ISSUE_FIELDS}&$top={limit}&$skip={skip}",
@@ -883,20 +1083,29 @@ impl CorePort for YouTrackAdapter {
             .map(|i| self.issue_to_work_item(i))
             .collect();
 
-        let empty_after_skip = skip > 0 && count == 0;
-        if count < limit && !empty_after_skip {
+        if count < limit {
+            let total = if skip > 0 && count == 0 {
+                None
+            } else {
+                Some((skip + count) as u64)
+            };
             return Ok(Page {
                 items,
                 next_cursor: None,
-                total: Some((skip + count) as u64),
+                total,
             });
         }
 
-        let total = self
-            .count_issues_with_retry(&yt_query, 1, Duration::ZERO)
-            .ok()
-            .flatten();
-        let next_cursor = if count == limit {
+        // Only issue the best-effort count call on the first full page so
+        // pagination hints show totals without multiplying requests on `--all` walks.
+        let total = if skip == 0 {
+            self.count_issues_with_retry(&yt_query, 1, Duration::ZERO)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let next_cursor = if total.is_none_or(|t| ((skip + count) as u64) < t) {
             Some((skip + count).to_string())
         } else {
             None
@@ -910,19 +1119,16 @@ impl CorePort for YouTrackAdapter {
     }
 
     fn count_items(&self, query: &QueryInput) -> DomainResult<Option<u64>> {
-        let yt_query = match query {
-            QueryInput::Filter(spec) => compile_filter_to_youtrack(spec)?,
-            QueryInput::Native { query, project } => match project.as_deref() {
-                Some(p) if !query.to_ascii_lowercase().contains("project:") => {
-                    format!("project: {} {}", yt_value(p), query.trim())
-                }
-                _ => query.clone(),
-            },
-        };
+        let yt_query = self.compile_query_input(query)?;
         self.count_issues_with_retry(&yt_query, 4, Duration::from_millis(400))
     }
 
     fn create_item(&self, cmd: &CreateWorkItem) -> DomainResult<WorkItem> {
+        if cmd.milestone.is_some() {
+            return Err(DomainError::Unsupported(
+                "YouTrack does not support a built-in milestone field".to_string(),
+            ));
+        }
         let project_id = self.resolve_project_id_internal(&cmd.project_key)?;
         let mut custom_fields: Vec<YtCustomFieldUpdate> = Vec::new();
 
@@ -940,16 +1146,40 @@ impl CorePort for YouTrackAdapter {
                 value: Some(YtNameInput { name: kind.clone() }),
             });
         }
-        if let Some(assignee) = cmd.assignees.first() {
-            custom_fields.push(YtCustomFieldUpdate::SingleUser {
-                name: "Assignee".to_string(),
-                value: Some(YtLoginInput {
-                    login: assignee.clone(),
-                }),
-            });
+        let project_fields_opt = if cmd.assignees.len() > 1 {
+            Some(self.list_raw_project_fields(&project_id)?)
+        } else {
+            None
+        };
+        if !cmd.assignees.is_empty() {
+            let assignee_kind = project_fields_opt
+                .as_deref()
+                .and_then(|pf| find_project_field_kind(pf, "Assignee"));
+            if assignee_kind == Some(YtFieldKind::MultiUser) {
+                custom_fields.push(YtCustomFieldUpdate::MultiUser {
+                    name: "Assignee".to_string(),
+                    value: cmd
+                        .assignees
+                        .iter()
+                        .map(|login| YtLoginInput {
+                            login: login.clone(),
+                        })
+                        .collect(),
+                });
+            } else if let Some(assignee) = cmd.assignees.first() {
+                custom_fields.push(YtCustomFieldUpdate::SingleUser {
+                    name: "Assignee".to_string(),
+                    value: Some(YtLoginInput {
+                        login: assignee.clone(),
+                    }),
+                });
+            }
         }
         for (name, val) in &cmd.attributes {
-            if let Some(cf) = attribute_to_yt_update(name, Some(val)) {
+            let kind = project_fields_opt
+                .as_deref()
+                .and_then(|pf| find_project_field_kind(pf, name));
+            if let Some(cf) = attribute_to_yt_update(name, Some(val), kind) {
                 custom_fields.push(cf);
             }
         }
@@ -994,27 +1224,54 @@ impl CorePort for YouTrackAdapter {
     }
 
     fn patch_item(&self, key: &str, patch: &WorkItemPatch) -> DomainResult<WorkItem> {
+        if !matches!(patch.milestone, Patch::Unchanged) {
+            return Err(DomainError::Unsupported(
+                "YouTrack does not support a built-in milestone field".to_string(),
+            ));
+        }
         if patch.is_empty() {
             return self.get_item(key);
         }
 
         let needs_existing = matches!(patch.body, Patch::Set(BodyPatch::Append(_)))
             || matches!(patch.labels, LabelPatch::Modify { .. })
-            || patch.expected_version.is_some();
+            || patch.expected_version.is_some()
+            || !matches!(patch.assignees, Patch::Unchanged)
+            || !patch.attributes.is_empty();
 
         let existing = if needs_existing {
             let raw = self.get_raw_issue(key)?;
-            if let Some(ref expected) = patch.expected_version {
-                let current_ver = raw.updated.timestamp_millis().to_string();
-                if &current_ver != expected {
-                    return Err(DomainError::Conflict(format!(
-                        "work item '{key}' version mismatch (expected '{expected}', found '{current_ver}')"
-                    )));
-                }
-            }
+            let current_ver = raw.updated.timestamp_millis().to_string();
+            check_expected_version(
+                patch.expected_version.as_deref(),
+                Some(current_ver.as_str()),
+                key,
+            )?;
             Some(raw)
         } else {
             None
+        };
+
+        let mut cached_project_fields: Option<Vec<YtProjectCustomFieldExt>> = None;
+        let mut resolve_field_kind = |name: &str| -> DomainResult<Option<YtFieldKind>> {
+            if let Some(ref raw) = existing
+                && let Some(cf) = raw
+                    .custom_fields
+                    .iter()
+                    .find(|f| unicode_eq_ignore_case(f.name(), name))
+                && let Some(kind) = cf.field_kind()
+            {
+                return Ok(Some(kind));
+            }
+            if let Some(ref raw) = existing {
+                if cached_project_fields.is_none() {
+                    cached_project_fields = Some(self.list_raw_project_fields(&raw.project.id)?);
+                }
+                if let Some(ref pf) = cached_project_fields {
+                    return Ok(find_project_field_kind(pf, name));
+                }
+            }
+            Ok(None)
         };
 
         let mut update = YtUpdateIssue {
@@ -1070,55 +1327,51 @@ impl CorePort for YouTrackAdapter {
 
         match &patch.assignees {
             Patch::Unchanged => {}
-            Patch::Clear => update.custom_fields.push(YtCustomFieldUpdate::SingleUser {
-                name: "Assignee".to_string(),
-                value: None,
-            }),
-            Patch::Set(list) => update.custom_fields.push(YtCustomFieldUpdate::SingleUser {
-                name: "Assignee".to_string(),
-                value: list.first().map(|login| YtLoginInput {
-                    login: login.clone(),
-                }),
-            }),
+            Patch::Clear => {
+                let kind = resolve_field_kind("Assignee")?.unwrap_or(YtFieldKind::SingleUser);
+                update
+                    .custom_fields
+                    .push(YtCustomFieldUpdate::clear("Assignee", Some(kind)));
+            }
+            Patch::Set(list) => {
+                let kind = resolve_field_kind("Assignee")?.unwrap_or(YtFieldKind::SingleUser);
+                if kind == YtFieldKind::MultiUser {
+                    update.custom_fields.push(YtCustomFieldUpdate::MultiUser {
+                        name: "Assignee".to_string(),
+                        value: list
+                            .iter()
+                            .map(|login| YtLoginInput {
+                                login: login.clone(),
+                            })
+                            .collect(),
+                    });
+                } else {
+                    update.custom_fields.push(YtCustomFieldUpdate::SingleUser {
+                        name: "Assignee".to_string(),
+                        value: list.first().map(|login| YtLoginInput {
+                            login: login.clone(),
+                        }),
+                    });
+                }
+            }
         }
 
-        match &patch.labels {
-            LabelPatch::Unchanged => {}
-            LabelPatch::Replace(labels) => {
-                update.tags = Some(
-                    labels
-                        .iter()
-                        .cloned()
-                        .map(YtTagIdentifier::from_name)
-                        .collect(),
-                );
-            }
-            LabelPatch::Modify { add, remove } => {
-                let mut current: Vec<String> = existing
-                    .as_ref()
-                    .map(|e| e.tags.iter().map(|t| t.name.clone()).collect())
-                    .unwrap_or_default();
-                current.retain(|existing_tag| {
-                    !remove
-                        .iter()
-                        .any(|r| unicode_eq_ignore_case(r, existing_tag))
-                });
-                for tag in add {
-                    if !current.iter().any(|c| unicode_eq_ignore_case(c, tag)) {
-                        current.push(tag.clone());
-                    }
-                }
-                update.tags = Some(
-                    current
-                        .into_iter()
-                        .map(YtTagIdentifier::from_name)
-                        .collect(),
-                );
-            }
+        let current_tags: Vec<String> = existing
+            .as_ref()
+            .map(|e| e.tags.iter().map(|t| t.name.clone()).collect())
+            .unwrap_or_default();
+        if let Some(next_tags) = patch.labels.apply_to(&current_tags) {
+            update.tags = Some(
+                next_tags
+                    .into_iter()
+                    .map(YtTagIdentifier::from_name)
+                    .collect(),
+            );
         }
 
         for (name, val_opt) in &patch.attributes {
-            if let Some(cf) = attribute_to_yt_update(name, val_opt.as_ref()) {
+            let kind = resolve_field_kind(name)?;
+            if let Some(cf) = attribute_to_yt_update(name, val_opt.as_ref(), kind) {
                 update.custom_fields.push(cf);
             }
         }
@@ -1128,22 +1381,40 @@ impl CorePort for YouTrackAdapter {
             || !update.custom_fields.is_empty()
             || update.tags.is_some();
 
+        let enc_key = urlencoding::encode(key);
         let mut item = if has_post_body {
-            let raw: YtIssue = self.post_json(
-                &format!(
-                    "{}/api/issues/{key}?fields={DEFAULT_ISSUE_FIELDS}",
-                    self.base_url
-                ),
-                &update,
-            )?;
+            let raw: YtIssue = self
+                .post_json(
+                    &format!(
+                        "{}/api/issues/{enc_key}?fields={DEFAULT_ISSUE_FIELDS}",
+                        self.base_url
+                    ),
+                    &update,
+                )
+                .map_err(|err| map_item_404(key, err))?;
             self.issue_to_work_item(raw)
         } else {
             self.get_item(key)?
         };
 
-        if let Patch::Set(ref parent_key) = patch.parent_key {
-            self.link_subtask(key, parent_key)?;
-            item.parent_key = Some(parent_key.clone());
+        match &patch.parent_key {
+            Patch::Unchanged => {}
+            Patch::Clear => {
+                self.unlink_existing_parents(key, None)?;
+                item.parent_key = None;
+            }
+            Patch::Set(parent_key) => {
+                let (bucket_id, already_linked) =
+                    self.unlink_existing_parents(key, Some(parent_key))?;
+                if !already_linked {
+                    let bucket = match bucket_id {
+                        Some(id) => id,
+                        None => self.find_link_bucket(key, "Subtask", &["INWARD"])?,
+                    };
+                    self.add_issue_to_link_bucket(key, &bucket, parent_key)?;
+                }
+                item.parent_key = Some(parent_key.clone());
+            }
         }
 
         Ok(item)
@@ -1151,14 +1422,12 @@ impl CorePort for YouTrackAdapter {
 
     fn transition_item(&self, key: &str, req: &TransitionRequest) -> DomainResult<WorkItem> {
         let current = self.get_raw_issue(key)?;
-        if let Some(ref expected) = req.expected_version {
-            let current_ver = current.updated.timestamp_millis().to_string();
-            if &current_ver != expected {
-                return Err(DomainError::Conflict(format!(
-                    "work item '{key}' version mismatch (expected '{expected}', found '{current_ver}')"
-                )));
-            }
-        }
+        let current_ver = current.updated.timestamp_millis().to_string();
+        check_expected_version(
+            req.expected_version.as_deref(),
+            Some(current_ver.as_str()),
+            key,
+        )?;
 
         let state_field_name = current
             .custom_fields
@@ -1190,24 +1459,38 @@ impl CorePort for YouTrackAdapter {
             }
         };
 
-        let command_query = format!("{state_field_name}: {target_state_name}");
-        self.apply_command(&[key], &command_query)?;
+        if state_field_name.contains(['{', '}']) || target_state_name.contains(['{', '}']) {
+            return Err(DomainError::InvalidInput(
+                "YouTrack state field or target status name cannot contain '{' or '}'".to_string(),
+            ));
+        }
+        let command_query = format!("{{{state_field_name}}}: {{{target_state_name}}}");
+        self.apply_command(&[key], &command_query)
+            .map_err(|err| map_item_404(key, err))?;
 
         if !req.transition_attributes.is_empty() {
             let mut extra_update = YtUpdateIssue::default();
             for (name, val) in &req.transition_attributes {
-                if let Some(cf) = attribute_to_yt_update(name, Some(val)) {
+                let kind = current
+                    .custom_fields
+                    .iter()
+                    .find(|f| unicode_eq_ignore_case(f.name(), name))
+                    .and_then(YtCustomField::field_kind);
+                if let Some(cf) = attribute_to_yt_update(name, Some(val), kind) {
                     extra_update.custom_fields.push(cf);
                 }
             }
             if !extra_update.custom_fields.is_empty() {
-                let _: YtIssue = self.post_json(
-                    &format!(
-                        "{}/api/issues/{key}?fields={DEFAULT_ISSUE_FIELDS}",
-                        self.base_url
-                    ),
-                    &extra_update,
-                )?;
+                let enc_key = urlencoding::encode(key);
+                let _: YtIssue = self
+                    .post_json(
+                        &format!(
+                            "{}/api/issues/{enc_key}?fields={DEFAULT_ISSUE_FIELDS}",
+                            self.base_url
+                        ),
+                        &extra_update,
+                    )
+                    .map_err(|err| map_item_404(key, err))?;
             }
         }
 
@@ -1220,15 +1503,14 @@ impl CorePort for YouTrackAdapter {
 
     fn list_comments(&self, key: &str, page: PageReq) -> DomainResult<Page<Comment>> {
         let limit = if page.limit == 0 { 100 } else { page.limit };
-        let skip = page
-            .cursor
-            .as_deref()
-            .and_then(|c| c.parse::<usize>().ok())
-            .unwrap_or(0);
-        let raw: Vec<YtComment> = self.get_json(&format!(
-            "{}/api/issues/{key}/comments?fields={COMMENT_FIELDS}&$top={limit}&$skip={skip}",
-            self.base_url
-        ))?;
+        let skip = parse_offset_cursor(page.cursor.as_deref())?;
+        let enc_key = urlencoding::encode(key);
+        let raw: Vec<YtComment> = self
+            .get_json(&format!(
+                "{}/api/issues/{enc_key}/comments?fields={COMMENT_FIELDS}&$top={limit}&$skip={skip}",
+                self.base_url
+            ))
+            .map_err(|err| map_item_404(key, err))?;
         let count = raw.len();
         let next_cursor = if count == limit {
             Some((skip + count).to_string())
@@ -1243,29 +1525,37 @@ impl CorePort for YouTrackAdapter {
     }
 
     fn add_comment(&self, key: &str, body: &str) -> DomainResult<Comment> {
-        let created: YtComment = self.post_json(
-            &format!(
-                "{}/api/issues/{key}/comments?fields={COMMENT_FIELDS}",
-                self.base_url
-            ),
-            &json!({ "text": body }),
-        )?;
+        let enc_key = urlencoding::encode(key);
+        let created: YtComment = self
+            .post_json(
+                &format!(
+                    "{}/api/issues/{enc_key}/comments?fields={COMMENT_FIELDS}",
+                    self.base_url
+                ),
+                &json!({ "text": body }),
+            )
+            .map_err(|err| map_item_404(key, err))?;
         Ok(yt_comment_to_domain(created))
     }
 }
 
 impl DeletablePort for YouTrackAdapter {
     fn delete_item(&self, key: &str) -> DomainResult<()> {
-        self.delete(&format!("{}/api/issues/{key}", self.base_url))
+        let enc_key = urlencoding::encode(key);
+        self.delete(&format!("{}/api/issues/{enc_key}", self.base_url))
+            .map_err(|err| map_item_404(key, err))
     }
 }
 
 impl GraphPort for YouTrackAdapter {
     fn list_link_types(&self) -> DomainResult<Vec<LinkTypeDef>> {
-        let types: Vec<YtIssueLinkType> = self.get_json(&format!(
-            "{}/api/issueLinkTypes?fields=id,name,sourceToTarget,targetToSource,directed",
-            self.base_url
-        ))?;
+        let types: Vec<YtIssueLinkType> = self.get_all_pages(
+            "YouTrack issue link types",
+            &format!(
+                "{}/api/issueLinkTypes?fields=id,name,sourceToTarget,targetToSource,directed",
+                self.base_url
+            ),
+        )?;
         Ok(types
             .into_iter()
             .map(|lt| LinkTypeDef {
@@ -1328,69 +1618,60 @@ impl GraphPort for YouTrackAdapter {
                 "Invalid YouTrack relation ID '{relation_id}': expected format 'bucket_id/TARGET_KEY'"
             ))
         })?;
+        if bucket_id.is_empty()
+            || target_id.is_empty()
+            || bucket_id.contains('/')
+            || target_id.contains('/')
+        {
+            return Err(DomainError::InvalidInput(format!(
+                "Invalid YouTrack relation ID '{relation_id}': bucket_id and target_id must be non-empty and contain no '/'"
+            )));
+        }
+        let enc_from = urlencoding::encode(from);
+        let enc_bucket = urlencoding::encode(bucket_id);
+        let enc_target = urlencoding::encode(target_id);
         self.delete(&format!(
-            "{}/api/issues/{from}/links/{bucket_id}/issues/{target_id}",
+            "{}/api/issues/{enc_from}/links/{enc_bucket}/issues/{enc_target}",
             self.base_url
         ))
+        .map_err(|err| map_item_404(from, err))
     }
 }
 
 impl KnowledgePort for YouTrackAdapter {
     fn get_doc(&self, key: &str) -> DomainResult<Document> {
+        let enc_key = urlencoding::encode(key);
         let raw: YtArticle = self.get_json(&format!(
-            "{}/api/articles/{key}?fields={DEFAULT_ARTICLE_FIELDS}",
+            "{}/api/articles/{enc_key}?fields={DEFAULT_ARTICLE_FIELDS}",
             self.base_url
         ))?;
         Ok(self.article_to_doc(raw))
     }
 
     fn list_docs(&self, project_key: Option<&str>, page: PageReq) -> DomainResult<Page<Document>> {
-        let limit = if page.limit == 0 { 50 } else { page.limit };
-        let skip = page
-            .cursor
-            .as_deref()
-            .and_then(|c| c.parse::<usize>().ok())
-            .unwrap_or(0);
-        let url = match project_key {
-            Some(proj) => {
-                let q = format!("project: {}", yt_value(proj));
-                format!(
-                    "{}/api/articles?query={}&fields={DEFAULT_ARTICLE_FIELDS}&$top={limit}&$skip={skip}",
-                    self.base_url,
-                    urlencoding::encode(&q)
-                )
-            }
-            None => format!(
-                "{}/api/articles?fields={DEFAULT_ARTICLE_FIELDS}&$top={limit}&$skip={skip}",
-                self.base_url
-            ),
-        };
-        let raw: Vec<YtArticle> = self.get_json(&url)?;
-        let count = raw.len();
-        let next_cursor = if count == limit {
-            Some((skip + count).to_string())
-        } else {
-            None
-        };
-        Ok(Page {
-            items: raw.into_iter().map(|a| self.article_to_doc(a)).collect(),
-            next_cursor,
-            total: None,
-        })
+        match project_key {
+            Some(proj) => self.search_docs(&format!("project: {}", yt_value(proj)?), page),
+            None => self.search_docs("", page),
+        }
     }
 
     fn search_docs(&self, query: &str, page: PageReq) -> DomainResult<Page<Document>> {
         let limit = if page.limit == 0 { 50 } else { page.limit };
-        let skip = page
-            .cursor
-            .as_deref()
-            .and_then(|c| c.parse::<usize>().ok())
-            .unwrap_or(0);
-        let raw: Vec<YtArticle> = self.get_json(&format!(
-            "{}/api/articles?query={}&fields={DEFAULT_ARTICLE_FIELDS}&$top={limit}&$skip={skip}",
-            self.base_url,
-            urlencoding::encode(query),
-        ))?;
+        let skip = parse_offset_cursor(page.cursor.as_deref())?;
+        let trimmed = query.trim();
+        let url = if trimmed.is_empty() {
+            format!(
+                "{}/api/articles?fields={DEFAULT_ARTICLE_FIELDS}&$top={limit}&$skip={skip}",
+                self.base_url
+            )
+        } else {
+            format!(
+                "{}/api/articles?query={}&fields={DEFAULT_ARTICLE_FIELDS}&$top={limit}&$skip={skip}",
+                self.base_url,
+                urlencoding::encode(trimmed),
+            )
+        };
+        let raw: Vec<YtArticle> = self.get_json(&url)?;
         let count = raw.len();
         let next_cursor = if count == limit {
             Some((skip + count).to_string())
@@ -1410,7 +1691,10 @@ impl KnowledgePort for YouTrackAdapter {
             project: YtIdRef { id: project_id },
             summary: cmd.title.clone(),
             content: cmd.body.clone(),
-            parent_article: cmd.parent_key.as_ref().map(|id| YtIdRef { id: id.clone() }),
+            parent_article: cmd
+                .parent_key
+                .as_ref()
+                .map(|id| YtArticleIdRef::new(id.clone(), looks_like_youtrack_id(id))),
             tags: cmd
                 .labels
                 .iter()
@@ -1429,11 +1713,12 @@ impl KnowledgePort for YouTrackAdapter {
     }
 
     fn patch_doc(&self, key: &str, patch: &DocPatch) -> DomainResult<Document> {
+        let enc_key = urlencoding::encode(key);
         let needs_existing = matches!(patch.body, Patch::Set(BodyPatch::Append(_)))
             || matches!(patch.labels, LabelPatch::Modify { .. });
         let existing = if needs_existing {
             Some(self.get_json::<YtArticle>(&format!(
-                "{}/api/articles/{key}?fields={DEFAULT_ARTICLE_FIELDS}",
+                "{}/api/articles/{enc_key}?fields={DEFAULT_ARTICLE_FIELDS}",
                 self.base_url
             ))?)
         } else {
@@ -1461,40 +1746,22 @@ impl KnowledgePort for YouTrackAdapter {
                 req.content = Some(Some(combined));
             }
         }
-        match &patch.labels {
-            LabelPatch::Unchanged => {}
-            LabelPatch::Replace(labels) => {
-                req.tags = Some(
-                    labels
-                        .iter()
-                        .cloned()
-                        .map(YtTagIdentifier::from_name)
-                        .collect(),
-                );
-            }
-            LabelPatch::Modify { add, remove } => {
-                let mut current: Vec<String> = existing
-                    .as_ref()
-                    .map(|a| a.tags.iter().map(|t| t.name.clone()).collect())
-                    .unwrap_or_default();
-                current.retain(|t| !remove.iter().any(|r| unicode_eq_ignore_case(r, t)));
-                for tag in add {
-                    if !current.iter().any(|c| unicode_eq_ignore_case(c, tag)) {
-                        current.push(tag.clone());
-                    }
-                }
-                req.tags = Some(
-                    current
-                        .into_iter()
-                        .map(YtTagIdentifier::from_name)
-                        .collect(),
-                );
-            }
+        let current_tags: Vec<String> = existing
+            .as_ref()
+            .map(|a| a.tags.iter().map(|t| t.name.clone()).collect())
+            .unwrap_or_default();
+        if let Some(next_tags) = patch.labels.apply_to(&current_tags) {
+            req.tags = Some(
+                next_tags
+                    .into_iter()
+                    .map(YtTagIdentifier::from_name)
+                    .collect(),
+            );
         }
 
         let raw: YtArticle = self.post_json(
             &format!(
-                "{}/api/articles/{key}?fields={DEFAULT_ARTICLE_FIELDS}",
+                "{}/api/articles/{enc_key}?fields={DEFAULT_ARTICLE_FIELDS}",
                 self.base_url
             ),
             &req,
@@ -1503,14 +1770,19 @@ impl KnowledgePort for YouTrackAdapter {
     }
 
     fn delete_doc(&self, key: &str) -> DomainResult<()> {
-        self.delete(&format!("{}/api/articles/{key}", self.base_url))
+        let enc_key = urlencoding::encode(key);
+        self.delete(&format!("{}/api/articles/{enc_key}", self.base_url))
     }
 
     fn list_child_docs(&self, parent_key: &str) -> DomainResult<Vec<Document>> {
-        let raw: Vec<YtArticle> = self.get_json(&format!(
-            "{}/api/articles/{parent_key}/childArticles?fields={DEFAULT_ARTICLE_FIELDS}",
-            self.base_url
-        ))?;
+        let enc_parent = urlencoding::encode(parent_key);
+        let raw: Vec<YtArticle> = self.get_all_pages(
+            &format!("article '{parent_key}' children"),
+            &format!(
+                "{}/api/articles/{enc_parent}/childArticles?fields={DEFAULT_ARTICLE_FIELDS}",
+                self.base_url
+            ),
+        )?;
         Ok(raw.into_iter().map(|a| self.article_to_doc(a)).collect())
     }
 
@@ -1518,14 +1790,16 @@ impl KnowledgePort for YouTrackAdapter {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct MoveBody {
-            parent_article: Option<YtIdRef>,
+            parent_article: Option<YtArticleIdRef>,
         }
         let body = MoveBody {
-            parent_article: new_parent_key.map(|id| YtIdRef { id: id.to_string() }),
+            parent_article: new_parent_key
+                .map(|id| YtArticleIdRef::new(id.to_string(), looks_like_youtrack_id(id))),
         };
+        let enc_key = urlencoding::encode(key);
         let raw: YtArticle = self.post_json(
             &format!(
-                "{}/api/articles/{key}?fields={DEFAULT_ARTICLE_FIELDS}",
+                "{}/api/articles/{enc_key}?fields={DEFAULT_ARTICLE_FIELDS}",
                 self.base_url
             ),
             &body,
@@ -1535,13 +1809,10 @@ impl KnowledgePort for YouTrackAdapter {
 
     fn list_doc_comments(&self, key: &str, page: PageReq) -> DomainResult<Page<Comment>> {
         let limit = if page.limit == 0 { 100 } else { page.limit };
-        let skip = page
-            .cursor
-            .as_deref()
-            .and_then(|c| c.parse::<usize>().ok())
-            .unwrap_or(0);
+        let skip = parse_offset_cursor(page.cursor.as_deref())?;
+        let enc_key = urlencoding::encode(key);
         let raw: Vec<YtComment> = self.get_json(&format!(
-            "{}/api/articles/{key}/comments?fields={COMMENT_FIELDS}&$top={limit}&$skip={skip}",
+            "{}/api/articles/{enc_key}/comments?fields={COMMENT_FIELDS}&$top={limit}&$skip={skip}",
             self.base_url
         ))?;
         let count = raw.len();
@@ -1558,9 +1829,10 @@ impl KnowledgePort for YouTrackAdapter {
     }
 
     fn add_doc_comment(&self, key: &str, body: &str) -> DomainResult<Comment> {
+        let enc_key = urlencoding::encode(key);
         let created: YtComment = self.post_json(
             &format!(
-                "{}/api/articles/{key}/comments?fields={COMMENT_FIELDS}",
+                "{}/api/articles/{enc_key}/comments?fields={COMMENT_FIELDS}",
                 self.base_url
             ),
             &json!({ "text": body }),
@@ -1571,17 +1843,16 @@ impl KnowledgePort for YouTrackAdapter {
 
 impl HistoryPort for YouTrackAdapter {
     fn list_history(&self, key: &str) -> DomainResult<Vec<HistoryEvent>> {
-        const PAGE: usize = 100;
-        let mut skip = 0;
-        let activities = fetch_pages_to_end(&format!("issue '{key}' activity timeline"), || {
-            let page: Vec<YtActivity> = self.get_json(&format!(
-                "{}/api/issues/{key}/activities?categories=CustomFieldCategory&fields=id,timestamp,author(login,name),field(name,presentation),added(name,text,login,presentation),removed(name,text,login,presentation)&$top={PAGE}&$skip={skip}",
-                self.base_url
-            ))?;
-            skip += page.len();
-            let last = page.len() < PAGE;
-            Ok(RawPage { items: page, last })
-        })?;
+        let enc_key = urlencoding::encode(key);
+        let activities: Vec<YtActivity> = self
+            .get_all_pages(
+                &format!("issue '{key}' activity timeline"),
+                &format!(
+                    "{}/api/issues/{enc_key}/activities?categories=CustomFieldCategory&fields=id,timestamp,author(login,name),field(name,presentation),added(name,text,login,presentation),removed(name,text,login,presentation)",
+                    self.base_url
+                ),
+            )
+            .map_err(|err| map_item_404(key, err))?;
 
         let mut events = Vec::new();
         for activity in activities {
@@ -1619,11 +1890,20 @@ impl HistoryPort for YouTrackAdapter {
 
 impl AttachmentPort for YouTrackAdapter {
     fn list_item_attachments(&self, key: &str) -> DomainResult<Vec<Attachment>> {
-        let raw: Vec<YtAttachment> = self.get_json(&format!(
-            "{}/api/issues/{key}/attachments?fields={ISSUE_ATTACHMENT_FIELDS}",
-            self.base_url
-        ))?;
-        Ok(raw.into_iter().map(yt_attachment_to_domain).collect())
+        let enc_key = urlencoding::encode(key);
+        let raw: Vec<YtAttachment> = self
+            .get_all_pages(
+                &format!("issue '{key}' attachments"),
+                &format!(
+                    "{}/api/issues/{enc_key}/attachments?fields={ISSUE_ATTACHMENT_FIELDS}",
+                    self.base_url
+                ),
+            )
+            .map_err(|err| map_item_404(key, err))?;
+        Ok(raw
+            .into_iter()
+            .map(|a| yt_attachment_to_domain(a, &self.base_url))
+            .collect())
     }
 
     fn upload_item_attachments(
@@ -1636,12 +1916,18 @@ impl AttachmentPort for YouTrackAdapter {
                 "YouTrack issue attachment upload does not support --comment".to_string(),
             ));
         }
+        let enc_key = urlencoding::encode(key);
         let url = format!(
-            "{}/api/issues/{key}/attachments?fields={ISSUE_ATTACHMENT_FIELDS}",
+            "{}/api/issues/{enc_key}/attachments?fields={ISSUE_ATTACHMENT_FIELDS}",
             self.base_url
         );
-        let raw: Vec<YtAttachment> = self.post_attachment_form(&url, upload)?;
-        Ok(raw.into_iter().map(yt_attachment_to_domain).collect())
+        let raw: Vec<YtAttachment> = self
+            .post_attachment_form(&url, upload)
+            .map_err(|err| map_item_404(key, err))?;
+        Ok(raw
+            .into_iter()
+            .map(|a| yt_attachment_to_domain(a, &self.base_url))
+            .collect())
     }
 
     fn add_comment_with_attachments(
@@ -1655,21 +1941,37 @@ impl AttachmentPort for YouTrackAdapter {
                 "YouTrack issue comment attachment upload does not support --comment".to_string(),
             ));
         }
+        // Build multipart form before creating the comment so missing/invalid files
+        // fail cleanly without leaving an orphaned comment behind.
+        let form = http::file_form("upload", &upload.files)?;
         let comment = self.add_comment(key, body)?;
+        let enc_key = urlencoding::encode(key);
+        let enc_comment = urlencoding::encode(&comment.id);
         let url = format!(
-            "{}/api/issues/{key}/comments/{}/attachments?fields={ISSUE_ATTACHMENT_FIELDS}",
-            self.base_url, comment.id
+            "{}/api/issues/{enc_key}/comments/{enc_comment}/attachments?fields={ISSUE_ATTACHMENT_FIELDS}",
+            self.base_url
         );
-        let _: Vec<YtAttachment> = self.post_attachment_form(&url, upload)?;
+        let _: Vec<YtAttachment> = self
+            .post_built_attachment_form(&url, form, upload.silent)
+            .map_err(|err| map_item_404(key, err))?;
         Ok(comment)
     }
+}
 
+impl DocAttachmentPort for YouTrackAdapter {
     fn list_doc_attachments(&self, doc_key: &str) -> DomainResult<Vec<Attachment>> {
-        let raw: Vec<YtAttachment> = self.get_json(&format!(
-            "{}/api/articles/{doc_key}/attachments?fields={ARTICLE_ATTACHMENT_FIELDS}",
-            self.base_url
-        ))?;
-        Ok(raw.into_iter().map(yt_attachment_to_domain).collect())
+        let enc_key = urlencoding::encode(doc_key);
+        let raw: Vec<YtAttachment> = self.get_all_pages(
+            &format!("article '{doc_key}' attachments"),
+            &format!(
+                "{}/api/articles/{enc_key}/attachments?fields={ARTICLE_ATTACHMENT_FIELDS}",
+                self.base_url
+            ),
+        )?;
+        Ok(raw
+            .into_iter()
+            .map(|a| yt_attachment_to_domain(a, &self.base_url))
+            .collect())
     }
 
     fn upload_doc_attachments(
@@ -1687,12 +1989,16 @@ impl AttachmentPort for YouTrackAdapter {
                 "YouTrack article attachment upload does not support --minor-edit".to_string(),
             ));
         }
+        let enc_key = urlencoding::encode(doc_key);
         let url = format!(
-            "{}/api/articles/{doc_key}/attachments?fields={ARTICLE_ATTACHMENT_FIELDS}",
+            "{}/api/articles/{enc_key}/attachments?fields={ARTICLE_ATTACHMENT_FIELDS}",
             self.base_url
         );
         let raw: Vec<YtAttachment> = self.post_attachment_form(&url, upload)?;
-        Ok(raw.into_iter().map(yt_attachment_to_domain).collect())
+        Ok(raw
+            .into_iter()
+            .map(|a| yt_attachment_to_domain(a, &self.base_url))
+            .collect())
     }
 }
 
@@ -1712,10 +2018,7 @@ impl LabelWritePort for YouTrackAdapter {
     }
 
     fn update_label(&self, current_name: &str, cmd: &UpsertLabel) -> DomainResult<LabelRef> {
-        let tags: Vec<YtIssueTag> = self.get_json(&format!(
-            "{}/api/issueTags?fields={TAG_FIELDS}",
-            self.base_url
-        ))?;
+        let tags = self.list_raw_tags()?;
         let existing = tags
             .into_iter()
             .find(|t| t.name == current_name)
@@ -1726,10 +2029,11 @@ impl LabelWritePort for YouTrackAdapter {
                 background: Some(hex.clone()),
             }),
         };
+        let enc_id = urlencoding::encode(&existing.id);
         let updated: YtIssueTag = self.post_json(
             &format!(
-                "{}/api/issueTags/{}?fields={TAG_FIELDS}",
-                self.base_url, existing.id
+                "{}/api/issueTags/{enc_id}?fields={TAG_FIELDS}",
+                self.base_url
             ),
             &req,
         )?;
@@ -1737,15 +2041,13 @@ impl LabelWritePort for YouTrackAdapter {
     }
 
     fn delete_label(&self, name: &str) -> DomainResult<()> {
-        let tags: Vec<YtIssueTag> = self.get_json(&format!(
-            "{}/api/issueTags?fields={TAG_FIELDS}",
-            self.base_url
-        ))?;
+        let tags = self.list_raw_tags()?;
         let existing = tags
             .into_iter()
             .find(|t| t.name == name)
             .ok_or_else(|| DomainError::NotFound(format!("Label '{name}' not found")))?;
-        self.delete(&format!("{}/api/issueTags/{}", self.base_url, existing.id))
+        let enc_id = urlencoding::encode(&existing.id);
+        self.delete(&format!("{}/api/issueTags/{enc_id}", self.base_url))
     }
 }
 
@@ -1784,17 +2086,20 @@ impl SchemaAdminPort for YouTrackAdapter {
     }
 
     fn list_field_definitions(&self) -> DomainResult<Vec<CustomFieldDefinition>> {
-        let raw: Vec<YtCustomFieldResponse> = self.get_json(&format!(
-            "{}/api/admin/customFieldSettings/customFields?fields={CUSTOM_FIELD_FIELDS}",
-            self.base_url
-        ))?;
+        let raw: Vec<YtCustomFieldResponse> = self.get_all_pages(
+            "YouTrack custom field definitions",
+            &format!(
+                "{}/api/admin/customFieldSettings/customFields?fields={CUSTOM_FIELD_FIELDS}",
+                self.base_url
+            ),
+        )?;
         Ok(raw
             .into_iter()
             .map(|f| CustomFieldDefinition {
                 id: f.id,
                 name: f.name,
                 field_type: f.field_type.id,
-                instances_count: f.instances,
+                instances_count: f.instances.len() as i32,
             })
             .collect())
     }
@@ -1820,16 +2125,19 @@ impl SchemaAdminPort for YouTrackAdapter {
             id: created.id,
             name: created.name,
             field_type: created.field_type.id,
-            instances_count: created.instances,
+            instances_count: created.instances.len() as i32,
         })
     }
 
     fn list_bundles(&self, kind: BundleType) -> DomainResult<Vec<BundleDefinition>> {
         let path = bundle_wire_names(kind).0;
-        let raw: Vec<YtBundleResponse> = self.get_json(&format!(
-            "{}/api/admin/customFieldSettings/bundles/{path}?fields={BUNDLE_FIELDS}",
-            self.base_url
-        ))?;
+        let raw: Vec<YtBundleResponse> = self.get_all_pages(
+            &format!("YouTrack {path} bundles"),
+            &format!(
+                "{}/api/admin/customFieldSettings/bundles/{path}?fields={BUNDLE_FIELDS}",
+                self.base_url
+            ),
+        )?;
         Ok(raw.into_iter().map(yt_bundle_to_domain).collect())
     }
 
@@ -1856,11 +2164,12 @@ impl SchemaAdminPort for YouTrackAdapter {
         values: &[CreateBundleValue],
     ) -> DomainResult<Vec<BundleValueDefinition>> {
         let path = bundle_wire_names(kind).0;
+        let enc_bundle = urlencoding::encode(bundle_id);
         let mut results = Vec::with_capacity(values.len());
         for value in values {
             let created: YtBundleValueResponse = self.post_json(
                 &format!(
-                    "{}/api/admin/customFieldSettings/bundles/{path}/{bundle_id}/values?fields=id,name,description,isResolved,ordinal",
+                    "{}/api/admin/customFieldSettings/bundles/{path}/{enc_bundle}/values?fields=id,name,description,isResolved,ordinal",
                     self.base_url
                 ),
                 &bundle_value_request(value),
@@ -1876,17 +2185,45 @@ impl SchemaAdminPort for YouTrackAdapter {
         cmd: &AttachFieldToProject,
     ) -> DomainResult<FieldSchemaDef> {
         let project_id = self.resolve_project_id_internal(project_key)?;
-        let type_name = cmd
-            .field_type
-            .map_or("EnumProjectCustomField", |ft| field_type_wire_names(ft).1)
-            .to_string();
-        let bundle = cmd.bundle_id.clone().map(|id| YtBundleRef {
-            type_name: cmd
-                .bundle_type
-                .map_or("EnumBundle", |bt| bundle_wire_names(bt).1)
-                .to_string(),
-            id,
-        });
+        let (type_name, default_bundle_type) = match cmd.field_type {
+            Some(ft) => {
+                let (id, pcf) = field_type_wire_names(ft);
+                let (_, bt) = field_type_id_wire_names(id)?;
+                (pcf.to_string(), bt)
+            }
+            None => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct FieldTypeOnly {
+                    field_type: YtFieldType,
+                }
+                let enc_field = urlencoding::encode(&cmd.field_id);
+                let info: FieldTypeOnly = self.get_json(&format!(
+                    "{}/api/admin/customFieldSettings/customFields/{enc_field}?fields=fieldType(id)",
+                    self.base_url
+                ))?;
+                let (pcf, bt) = field_type_id_wire_names(&info.field_type.id)?;
+                (pcf.to_string(), bt)
+            }
+        };
+        let bundle = match &cmd.bundle_id {
+            Some(id) => {
+                let bt = cmd
+                    .bundle_type
+                    .map(|bt| bundle_wire_names(bt).1)
+                    .or(default_bundle_type)
+                    .ok_or_else(|| {
+                        DomainError::InvalidInput(format!(
+                            "Cannot attach bundle '{id}' to non-bundle field type '{type_name}' without an explicit bundle_type"
+                        ))
+                    })?;
+                Some(YtBundleRef {
+                    type_name: bt.to_string(),
+                    id: id.clone(),
+                })
+            }
+            None => None,
+        };
         let req = YtAttachFieldRequest {
             type_name,
             field: YtIdRef {
@@ -1896,9 +2233,10 @@ impl SchemaAdminPort for YouTrackAdapter {
             can_be_empty: cmd.can_be_empty,
             empty_field_text: cmd.empty_field_text.clone(),
         };
+        let enc_proj = urlencoding::encode(&project_id);
         let attached: YtProjectCustomFieldExt = self.post_json(
             &format!(
-                "{}/api/admin/projects/{project_id}/customFields?fields=id,field(id,name,fieldType(id,presentation)),bundle(id,values(id,name,isResolved,ordinal)),canBeEmpty,emptyFieldText",
+                "{}/api/admin/projects/{enc_proj}/customFields?fields={PROJECT_CUSTOM_FIELD_FIELDS}",
                 self.base_url
             ),
             &req,
@@ -1937,8 +2275,16 @@ impl SchemaAdminPort for YouTrackAdapter {
 // Filter Compilation & Conversion Helpers
 // ============================================================================
 
-/// Compile a portable [`FilterSpec`] into YouTrack query syntax.
+/// Compile a portable [`FilterSpec`] into YouTrack query syntax without project schema context.
+#[cfg(test)]
 pub(crate) fn compile_filter_to_youtrack(spec: &FilterSpec) -> DomainResult<String> {
+    compile_filter_to_youtrack_with_schema(spec, None)
+}
+
+fn compile_filter_to_youtrack_with_schema(
+    spec: &FilterSpec,
+    schema: Option<&ProjectSchema>,
+) -> DomainResult<String> {
     if spec.is_ready.is_some() {
         return Err(DomainError::UnsupportedFilter(
             "YouTrack does not natively support 'is_ready' dependency-DAG filtering".to_string(),
@@ -1951,36 +2297,113 @@ pub(crate) fn compile_filter_to_youtrack(spec: &FilterSpec) -> DomainResult<Stri
         ));
     }
 
+    let state_field_name = schema.map_or("State", |s| s.status_field_name.as_str());
+    let state_field_expr = yt_value(state_field_name)?;
     let mut parts: Vec<String> = Vec::new();
 
     if let Some(ref project) = spec.project {
-        parts.push(format!("project: {}", yt_value(project)));
+        parts.push(format!("project: {}", yt_value(project)?));
     }
 
-    if !spec.stages_not_in.is_empty()
-        && spec
-            .stages_not_in
-            .iter()
-            .any(|s| matches!(s, StageCategory::Done | StageCategory::Canceled))
-    {
-        parts.push("#Unresolved".to_string());
-    }
+    if !spec.stages_in.is_empty() || !spec.stages_not_in.is_empty() {
+        if let Some(schema) = schema
+            && !schema.states.is_empty()
+        {
+            let kept: Vec<&StatusSchemaDef> = schema
+                .states
+                .iter()
+                .filter(|st| {
+                    (spec.stages_in.is_empty() || spec.stages_in.contains(&st.stage))
+                        && !spec.stages_not_in.contains(&st.stage)
+                })
+                .collect();
+            if kept.is_empty() {
+                return Err(DomainError::InvalidInput(format!(
+                    "Stage filter matches no workflow states in project '{}'",
+                    schema.project_key
+                )));
+            }
+            if kept.len() < schema.states.len() {
+                let all_resolved_count = schema
+                    .states
+                    .iter()
+                    .filter(|st| st.stage.is_terminal())
+                    .count();
+                let all_open_count = schema.states.len() - all_resolved_count;
+                let kept_resolved = kept.iter().filter(|st| st.stage.is_terminal()).count();
+                let kept_open = kept.len() - kept_resolved;
 
-    if !spec.stages_in.is_empty() {
-        let all_terminal = spec.stages_in.iter().all(|s| s.is_terminal());
-        let all_open = spec.stages_in.iter().all(|s| !s.is_terminal());
-        if all_terminal {
-            parts.push("#Resolved".to_string());
-        } else if spec.stages_in == [StageCategory::InProgress] {
-            parts.push("State: {In Progress}".to_string());
-        } else if all_open {
-            parts.push("#Unresolved".to_string());
+                if kept_open == 0 && kept_resolved == all_resolved_count && all_resolved_count > 0 {
+                    parts.push("#Resolved".to_string());
+                } else if kept_resolved == 0 && kept_open == all_open_count && all_open_count > 0 {
+                    parts.push("#Unresolved".to_string());
+                } else {
+                    let vals = kept
+                        .into_iter()
+                        .map(|st| yt_value(&st.name))
+                        .collect::<DomainResult<Vec<_>>>()?;
+                    parts.push(format!("{state_field_expr}: {}", vals.join(", ")));
+                }
+            }
+        } else {
+            let covers_all_open = |list: &[StageCategory]| {
+                StageCategory::ALL
+                    .iter()
+                    .filter(|s| !s.is_terminal())
+                    .all(|s| list.contains(s))
+            };
+            let covers_all_terminal = |list: &[StageCategory]| {
+                list.contains(&StageCategory::Done) && list.contains(&StageCategory::Canceled)
+            };
+
+            if !spec.stages_not_in.is_empty() {
+                let any_open_out = spec.stages_not_in.iter().any(|s| !s.is_terminal());
+                let any_term_out = spec.stages_not_in.iter().any(|s| s.is_terminal());
+                if covers_all_terminal(&spec.stages_not_in) && !any_open_out {
+                    parts.push("#Unresolved".to_string());
+                } else if covers_all_open(&spec.stages_not_in) && !any_term_out {
+                    parts.push("#Resolved".to_string());
+                } else {
+                    return Err(DomainError::UnsupportedFilter(
+                        "Fine-grained stages_not_in requires a project scope to resolve concrete YouTrack states"
+                            .to_string(),
+                    ));
+                }
+            }
+
+            if !spec.stages_in.is_empty() {
+                let has_open_in = spec.stages_in.iter().any(|s| !s.is_terminal());
+                let has_term_in = spec.stages_in.iter().any(|s| s.is_terminal());
+                if has_open_in && has_term_in {
+                    if !(covers_all_open(&spec.stages_in) && covers_all_terminal(&spec.stages_in)) {
+                        return Err(DomainError::UnsupportedFilter(
+                            "Mixed open and terminal stages_in requires a project scope to resolve concrete YouTrack states"
+                                .to_string(),
+                        ));
+                    }
+                } else if covers_all_terminal(&spec.stages_in) {
+                    parts.push("#Resolved".to_string());
+                } else if covers_all_open(&spec.stages_in) {
+                    parts.push("#Unresolved".to_string());
+                } else if spec.stages_in == [StageCategory::InProgress] {
+                    parts.push(format!("{state_field_expr}: {{In Progress}}"));
+                } else {
+                    return Err(DomainError::UnsupportedFilter(
+                        "Fine-grained stages_in requires a project scope to resolve concrete YouTrack states"
+                            .to_string(),
+                    ));
+                }
+            }
         }
     }
 
     if !spec.statuses_in.is_empty() {
-        let vals: Vec<String> = spec.statuses_in.iter().map(|s| yt_value(s)).collect();
-        parts.push(format!("State: {}", vals.join(", ")));
+        let vals = spec
+            .statuses_in
+            .iter()
+            .map(|s| yt_value(s))
+            .collect::<DomainResult<Vec<_>>>()?;
+        parts.push(format!("{state_field_expr}: {}", vals.join(", ")));
     }
 
     if !spec.priorities_in.is_empty() {
@@ -1992,12 +2415,19 @@ pub(crate) fn compile_filter_to_youtrack(spec: &FilterSpec) -> DomainResult<Stri
                 }
             }
         }
-        let vals: Vec<String> = names.into_iter().map(yt_value).collect();
+        let vals = names
+            .into_iter()
+            .map(yt_value)
+            .collect::<DomainResult<Vec<_>>>()?;
         parts.push(format!("Priority: {}", vals.join(", ")));
     }
 
     if !spec.kinds_in.is_empty() {
-        let vals: Vec<String> = spec.kinds_in.iter().map(|k| yt_value(k)).collect();
+        let vals = spec
+            .kinds_in
+            .iter()
+            .map(|k| yt_value(k))
+            .collect::<DomainResult<Vec<_>>>()?;
         parts.push(format!("Type: {}", vals.join(", ")));
     }
 
@@ -2005,21 +2435,25 @@ pub(crate) fn compile_filter_to_youtrack(spec: &FilterSpec) -> DomainResult<Stri
         match assignee {
             AssigneeFilter::Me => parts.push("for: me".to_string()),
             AssigneeFilter::Unassigned => parts.push("#Unassigned".to_string()),
-            AssigneeFilter::User(u) => parts.push(format!("for: {}", yt_value(u))),
+            AssigneeFilter::User(u) => parts.push(format!("for: {}", yt_value(u)?)),
         }
     }
 
     for label in &spec.labels_all {
-        parts.push(format!("tag: {}", yt_value(label)));
+        parts.push(format!("tag: {}", yt_value(label)?));
     }
 
     if !spec.labels_any.is_empty() {
-        let vals: Vec<String> = spec.labels_any.iter().map(|l| yt_value(l)).collect();
+        let vals = spec
+            .labels_any
+            .iter()
+            .map(|l| yt_value(l))
+            .collect::<DomainResult<Vec<_>>>()?;
         parts.push(format!("tag: {}", vals.join(", ")));
     }
 
     if let Some(ref parent) = spec.parent_key {
-        parts.push(format!("Subtask of: {}", yt_value(parent)));
+        parts.push(format!("Subtask of: {}", yt_value(parent)?));
     }
 
     if let Some(since) = spec.updated_since {
@@ -2027,7 +2461,8 @@ pub(crate) fn compile_filter_to_youtrack(spec: &FilterSpec) -> DomainResult<Stri
     }
 
     if let Some(ref text) = spec.text {
-        parts.push(format!("\"{}\"", text.replace('"', "\\\"")));
+        let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+        parts.push(format!("\"{escaped}\""));
     }
 
     if let Some(sort) = spec.sort {
@@ -2041,12 +2476,220 @@ pub(crate) fn compile_filter_to_youtrack(spec: &FilterSpec) -> DomainResult<Stri
     Ok(parts.join(" "))
 }
 
-fn yt_value(s: &str) -> String {
-    if s.chars().any(char::is_whitespace) {
-        format!("{{{s}}}")
-    } else {
-        s.to_string()
+fn yt_value(s: &str) -> DomainResult<String> {
+    if s.contains(['{', '}']) {
+        return Err(DomainError::InvalidInput(format!(
+            "YouTrack query value '{s}' cannot contain '{{' or '}}'"
+        )));
     }
+    if s.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ':' | ',' | '(' | ')' | '[' | ']' | '"' | '\'' | '#' | '*' | '?' | '!' | '\\'
+            )
+    }) {
+        Ok(format!("{{{s}}}"))
+    } else {
+        Ok(s.to_string())
+    }
+}
+
+fn contains_unquoted_yt_project(query: &str) -> bool {
+    let bytes = query.as_bytes();
+    let needle = b"project:";
+    let mut in_quotes = false;
+    let mut in_braces = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_quotes {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_braces {
+            if b == b'}' {
+                in_braces = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_quotes = true,
+            b'{' => in_braces = true,
+            _ if i + needle.len() <= bytes.len()
+                && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) =>
+            {
+                let before_ok =
+                    i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+                if before_ok {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_unquoted_yt_or(query: &str) -> bool {
+    let bytes = query.as_bytes();
+    let mut in_quotes = false;
+    let mut in_braces = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_quotes {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_braces {
+            if b == b'}' {
+                in_braces = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_quotes = true,
+            b'{' => in_braces = true,
+            _ if i + 2 <= bytes.len() && bytes[i..i + 2].eq_ignore_ascii_case(b"or") => {
+                let before_ok = i > 0 && bytes[i - 1].is_ascii_whitespace();
+                let after_ok = i + 2 < bytes.len() && bytes[i + 2].is_ascii_whitespace();
+                if before_ok && after_ok {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn split_yt_sort_by(query: &str) -> (&str, Option<&str>) {
+    let bytes = query.as_bytes();
+    let needle = b"sort by:";
+    let mut in_quotes = false;
+    let mut in_braces = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_quotes {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_braces {
+            if b == b'}' {
+                in_braces = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_quotes = true,
+            b'{' => in_braces = true,
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ if depth == 0
+                && i + needle.len() <= bytes.len()
+                && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) =>
+            {
+                let before_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+                if before_ok {
+                    return (query[..i].trim(), Some(query[i..].trim()));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (query.trim(), None)
+}
+
+fn extract_state_schema(raw_fields: &[YtProjectCustomFieldExt]) -> (String, Vec<StatusSchemaDef>) {
+    for rf in raw_fields {
+        let ft_id = rf
+            .field
+            .field_type
+            .as_ref()
+            .map(|ft| ft.id.as_str())
+            .unwrap_or("");
+        let ft_pres = rf
+            .field
+            .field_type
+            .as_ref()
+            .and_then(|ft| ft.presentation.as_deref())
+            .unwrap_or(ft_id);
+        if ft_id.starts_with("state") || ft_pres.starts_with("state") {
+            let mut states: Vec<StatusSchemaDef> = rf
+                .bundle
+                .as_ref()
+                .map(|b| &b.values)
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(i, v)| StatusSchemaDef {
+                    name: v.name.clone(),
+                    aliases: vec![],
+                    stage: infer_youtrack_stage(&v.name, v.is_resolved.unwrap_or(false)),
+                    ordinal: v.ordinal.unwrap_or(i as i32),
+                    is_default_for_stage: false,
+                    allowed_from: None,
+                    required_attributes: vec![],
+                })
+                .collect();
+            mark_default_stage_statuses(&mut states);
+            return (rf.field.name.clone(), states);
+        }
+    }
+    ("State".to_string(), Vec::new())
+}
+
+fn find_project_field_kind(
+    raw_fields: &[YtProjectCustomFieldExt],
+    name: &str,
+) -> Option<YtFieldKind> {
+    let rf = raw_fields
+        .iter()
+        .find(|f| unicode_eq_ignore_case(&f.field.name, name))?;
+    let ft_id = rf.field.field_type.as_ref()?.id.as_str();
+    YtFieldKind::from_type_id(ft_id)
 }
 
 fn priority_level_to_yt_names(level: PriorityLevel) -> &'static [&'static str] {
@@ -2060,56 +2703,130 @@ fn priority_level_to_yt_names(level: PriorityLevel) -> &'static [&'static str] {
 }
 
 fn looks_like_youtrack_id(s: &str) -> bool {
-    s.contains('-') && s.chars().next().is_some_and(|c| c.is_ascii_digit())
+    matches!(
+        s.split_once('-'),
+        Some((a, b))
+            if !a.is_empty()
+                && !b.is_empty()
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && b.bytes().all(|c| c.is_ascii_digit())
+    )
 }
 
-fn attribute_to_yt_update(name: &str, val: Option<&AttributeValue>) -> Option<YtCustomFieldUpdate> {
+fn attribute_to_yt_update(
+    name: &str,
+    val: Option<&AttributeValue>,
+    kind: Option<YtFieldKind>,
+) -> Option<YtCustomFieldUpdate> {
+    let Some(val) = val else {
+        return Some(YtCustomFieldUpdate::clear(name, kind));
+    };
+    let name_owned = name.to_string();
     match val {
-        None => Some(YtCustomFieldUpdate::SingleEnum {
-            name: name.to_string(),
-            value: None,
+        AttributeValue::Enum(v) => Some(match kind {
+            Some(YtFieldKind::State) => YtCustomFieldUpdate::State {
+                name: name_owned,
+                value: Some(YtNameInput { name: v.clone() }),
+            },
+            Some(YtFieldKind::SingleOwned) => YtCustomFieldUpdate::SingleOwned {
+                name: name_owned,
+                value: Some(YtNameInput { name: v.clone() }),
+            },
+            Some(YtFieldKind::SingleVersion) => YtCustomFieldUpdate::SingleVersion {
+                name: name_owned,
+                value: Some(YtNameInput { name: v.clone() }),
+            },
+            Some(YtFieldKind::SingleBuild) => YtCustomFieldUpdate::SingleBuild {
+                name: name_owned,
+                value: Some(YtNameInput { name: v.clone() }),
+            },
+            Some(YtFieldKind::MultiEnum) => YtCustomFieldUpdate::MultiEnum {
+                name: name_owned,
+                value: vec![YtNameInput { name: v.clone() }],
+            },
+            Some(YtFieldKind::MultiOwned) => YtCustomFieldUpdate::MultiOwned {
+                name: name_owned,
+                value: vec![YtNameInput { name: v.clone() }],
+            },
+            Some(YtFieldKind::MultiVersion) => YtCustomFieldUpdate::MultiVersion {
+                name: name_owned,
+                value: vec![YtNameInput { name: v.clone() }],
+            },
+            Some(YtFieldKind::MultiBuild) => YtCustomFieldUpdate::MultiBuild {
+                name: name_owned,
+                value: vec![YtNameInput { name: v.clone() }],
+            },
+            _ => YtCustomFieldUpdate::SingleEnum {
+                name: name_owned,
+                value: Some(YtNameInput { name: v.clone() }),
+            },
         }),
-        Some(AttributeValue::Enum(v)) => Some(YtCustomFieldUpdate::SingleEnum {
-            name: name.to_string(),
-            value: Some(YtNameInput { name: v.clone() }),
+        AttributeValue::MultiEnum(vs) => Some(match kind {
+            Some(YtFieldKind::MultiOwned) => YtCustomFieldUpdate::MultiOwned {
+                name: name_owned,
+                value: vs.iter().map(|v| YtNameInput { name: v.clone() }).collect(),
+            },
+            Some(YtFieldKind::MultiVersion) => YtCustomFieldUpdate::MultiVersion {
+                name: name_owned,
+                value: vs.iter().map(|v| YtNameInput { name: v.clone() }).collect(),
+            },
+            Some(YtFieldKind::MultiBuild) => YtCustomFieldUpdate::MultiBuild {
+                name: name_owned,
+                value: vs.iter().map(|v| YtNameInput { name: v.clone() }).collect(),
+            },
+            Some(YtFieldKind::MultiUser) => YtCustomFieldUpdate::MultiUser {
+                name: name_owned,
+                value: vs
+                    .iter()
+                    .map(|v| YtLoginInput { login: v.clone() })
+                    .collect(),
+            },
+            _ => YtCustomFieldUpdate::MultiEnum {
+                name: name_owned,
+                value: vs.iter().map(|v| YtNameInput { name: v.clone() }).collect(),
+            },
         }),
-        Some(AttributeValue::MultiEnum(vs)) => Some(YtCustomFieldUpdate::MultiEnum {
-            name: name.to_string(),
-            value: vs.iter().map(|v| YtNameInput { name: v.clone() }).collect(),
+        AttributeValue::User(u) => Some(match kind {
+            Some(YtFieldKind::MultiUser) => YtCustomFieldUpdate::MultiUser {
+                name: name_owned,
+                value: vec![YtLoginInput {
+                    login: u.handle.clone(),
+                }],
+            },
+            _ => YtCustomFieldUpdate::SingleUser {
+                name: name_owned,
+                value: Some(YtLoginInput {
+                    login: u.handle.clone(),
+                }),
+            },
         }),
-        Some(AttributeValue::User(u)) => Some(YtCustomFieldUpdate::SingleUser {
-            name: name.to_string(),
-            value: Some(YtLoginInput {
-                login: u.handle.clone(),
-            }),
-        }),
-        Some(AttributeValue::Text(t)) => Some(YtCustomFieldUpdate::Text {
-            name: name.to_string(),
+        AttributeValue::Text(t) => Some(YtCustomFieldUpdate::Text {
+            name: name_owned,
             value: Some(YtTextInput { text: t.clone() }),
         }),
-        Some(AttributeValue::Period(p)) => Some(YtCustomFieldUpdate::Period {
-            name: name.to_string(),
+        AttributeValue::Period(p) => Some(YtCustomFieldUpdate::Period {
+            name: name_owned,
             value: Some(YtPeriodInput {
                 presentation: p.clone(),
             }),
         }),
-        Some(AttributeValue::Date(d)) => {
+        AttributeValue::Date(d) => {
             let ms = naive_date_to_utc_millis(*d);
             Some(YtCustomFieldUpdate::Date {
-                name: name.to_string(),
+                name: name_owned,
                 value: Some(ms),
             })
         }
-        Some(AttributeValue::Number(n)) => Some(YtCustomFieldUpdate::Simple {
-            name: name.to_string(),
+        AttributeValue::Number(n) => Some(YtCustomFieldUpdate::Simple {
+            name: name_owned,
             value: Some(Value::Number(n.clone())),
         }),
-        Some(AttributeValue::Bool(b)) => Some(YtCustomFieldUpdate::Simple {
-            name: name.to_string(),
+        AttributeValue::Bool(b) => Some(YtCustomFieldUpdate::Simple {
+            name: name_owned,
             value: Some(Value::Bool(*b)),
         }),
-        Some(AttributeValue::Json(v)) => Some(YtCustomFieldUpdate::Simple {
-            name: name.to_string(),
+        AttributeValue::Json(v) => Some(YtCustomFieldUpdate::Simple {
+            name: name_owned,
             value: Some(v.clone()),
         }),
     }
@@ -2182,14 +2899,7 @@ fn mark_default_stage_statuses(states: &mut [StatusSchemaDef]) {
 }
 
 fn infer_priority_level(name: &str) -> PriorityLevel {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "show-stopper" | "critical" | "urgent" | "highest" | "blocker" => PriorityLevel::Urgent,
-        "major" | "high" => PriorityLevel::High,
-        "normal" | "medium" => PriorityLevel::Normal,
-        "minor" | "low" => PriorityLevel::Low,
-        "trivial" | "lowest" | "none" => PriorityLevel::None,
-        _ => PriorityLevel::Normal,
-    }
+    PriorityLevel::infer_from_name(name).unwrap_or(PriorityLevel::Normal)
 }
 
 fn infer_youtrack_relation_kind(native_name: &str, direction: &str) -> RelationKind {
@@ -2224,10 +2934,12 @@ fn infer_youtrack_relation_kind(native_name: &str, direction: &str) -> RelationK
 
 fn youtrack_type_to_value_type(id: &str, presentation: &str) -> FieldValueType {
     let lower = format!("{id} {presentation}").to_ascii_lowercase();
-    if lower.contains("enum[*]") || lower.contains("multi") {
+    if lower.contains("[*]") || lower.contains("multi") {
         FieldValueType::MultiEnum
     } else if lower.contains("enum")
         || lower.contains("state")
+        || lower.contains("ownedfield")
+        || lower.contains("owned field")
         || lower.contains("version")
         || lower.contains("build")
     {
@@ -2267,13 +2979,22 @@ fn yt_comment_to_domain(c: YtComment) -> Comment {
     }
 }
 
-fn yt_attachment_to_domain(a: YtAttachment) -> Attachment {
+fn yt_attachment_to_domain(a: YtAttachment, base_url: &str) -> Attachment {
+    let url = a.url.map(|u| {
+        if u.starts_with("http://") || u.starts_with("https://") {
+            u
+        } else if u.starts_with('/') {
+            format!("{base_url}{u}")
+        } else {
+            format!("{base_url}/{u}")
+        }
+    });
     Attachment {
         id: a.id,
         name: a.name,
         size: a.size,
         mime_type: a.mime_type,
-        url: a.url,
+        url,
         created_at: a.created,
         author: a.author.map(|au| ActorRef {
             id: None,
@@ -2323,6 +3044,26 @@ fn field_type_wire_names(ft: CustomFieldType) -> (&'static str, &'static str) {
         CustomFieldType::Integer => ("integer", "SimpleProjectCustomField"),
         CustomFieldType::Float => ("float", "SimpleProjectCustomField"),
         CustomFieldType::Period => ("period", "PeriodProjectCustomField"),
+    }
+}
+
+fn field_type_id_wire_names(id: &str) -> DomainResult<(&'static str, Option<&'static str>)> {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "enum[1]" | "enum[*]" => Ok(("EnumProjectCustomField", Some("EnumBundle"))),
+        "state[1]" => Ok(("StateProjectCustomField", Some("StateBundle"))),
+        "ownedfield[1]" | "ownedfield[*]" => {
+            Ok(("OwnedProjectCustomField", Some("OwnedFieldBundle")))
+        }
+        "version[1]" | "version[*]" => Ok(("VersionProjectCustomField", Some("VersionBundle"))),
+        "build[1]" | "build[*]" => Ok(("BuildProjectCustomField", Some("BuildBundle"))),
+        "user[1]" | "user[*]" => Ok(("UserProjectCustomField", Some("UserBundle"))),
+        "text[1]" | "text" => Ok(("TextProjectCustomField", None)),
+        "date" | "date and time" => Ok(("DateProjectCustomField", None)),
+        "period" => Ok(("PeriodProjectCustomField", None)),
+        "integer" | "float" | "string" => Ok(("SimpleProjectCustomField", None)),
+        other => Err(DomainError::InvalidInput(format!(
+            "Unsupported YouTrack custom field type '{other}'"
+        ))),
     }
 }
 
@@ -2565,7 +3306,7 @@ mod tests {
         let reqs = server.requests();
         let cmd_req = reqs.iter().find(|r| r.path() == "/api/commands").unwrap();
         let cmd_body = cmd_req.body_json();
-        assert_eq!(cmd_body["query"], "Stage: Done");
+        assert_eq!(cmd_body["query"], "{Stage}: {Done}");
         assert_eq!(cmd_body["issues"][0]["idReadable"], "PROJ-10");
     }
 
@@ -2575,7 +3316,7 @@ mod tests {
             "id": "58-9",
             "name": "Component",
             "fieldType": { "id": "enum[1]", "presentation": "enum[1]" },
-            "instances": 0
+            "instances": [{ "id": "82-1" }, { "id": "82-2" }]
         });
         let bundle_resp = json!({
             "id": "90-5",
@@ -2611,6 +3352,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(f.id, "58-9");
+        assert_eq!(f.instances_count, 2);
 
         let b = adapter
             .create_bundle(&CreateBundle {
@@ -2748,5 +3490,225 @@ mod tests {
         assert_eq!(rels[0].target_key, "PROJ-2");
 
         adapter.remove_relation("PROJ-1", "142-3s/PROJ-2").unwrap();
+        assert!(matches!(
+            adapter.remove_relation("PROJ-1", "142-3s/a/b"),
+            Err(DomainError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn redacts_bearer_token_and_maps_item_404s() {
+        let server = MockHttp::responses([
+            MockResponse::status(500, r#"{"error":"leaked perm:super+secret"}"#),
+            MockResponse::status(404, r#"{"error":"Entity not found"}"#),
+        ]);
+        let adapter = YouTrackAdapter::new(&server.url(), "perm:super+secret");
+
+        let err = adapter.get_item("PROJ-1").unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::Api { status: 500, ref message } if !message.contains("super+secret") && message.contains("<redacted>")
+        ));
+
+        let not_found = adapter
+            .list_comments("PROJ-404", PageReq::new(10))
+            .unwrap_err();
+        assert!(matches!(not_found, DomainError::ItemNotFound(ref k) if k == "PROJ-404"));
+    }
+
+    #[test]
+    fn patch_clear_and_multi_user_resolve_actual_field_types() {
+        let issue = json!({
+            "id": "2-10",
+            "idReadable": "PROJ-10",
+            "summary": "Field types",
+            "project": { "id": "0-1", "shortName": "PROJ" },
+            "customFields": [
+                { "$type": "MultiOwnedIssueCustomField", "name": "Subsystems", "value": [{ "name": "Core" }] },
+                { "$type": "MultiUserIssueCustomField", "name": "Assignee", "value": [{ "login": "alice", "name": "Alice" }] },
+                { "$type": "SingleVersionIssueCustomField", "name": "Target", "value": { "name": "v1" } }
+            ],
+            "tags": [],
+            "created": 1714557600000i64,
+            "updated": 1714644000000i64
+        });
+        let issue_after = issue.clone();
+        let server = MockHttp::start(2, move |req| match (req.method.as_str(), req.path()) {
+            ("GET", "/api/issues/PROJ-10") => MockResponse::ok(issue.to_string()),
+            ("POST", "/api/issues/PROJ-10") => MockResponse::ok(issue_after.to_string()),
+            _ => MockResponse::not_found(),
+        });
+        let adapter = YouTrackAdapter::new(&server.url(), "tok");
+        let patch = WorkItemPatch {
+            assignees: Patch::Clear,
+            attributes: BTreeMap::from([("Subsystems".into(), None), ("Target".into(), None)]),
+            ..Default::default()
+        };
+        adapter.patch_item("PROJ-10", &patch).unwrap();
+        assert!(matches!(
+            adapter.patch_item(
+                "PROJ-10",
+                &WorkItemPatch {
+                    milestone: Patch::Set("v2".into()),
+                    ..Default::default()
+                }
+            ),
+            Err(DomainError::Unsupported(_))
+        ));
+
+        let reqs = server.requests();
+        let body = reqs[1].body_json();
+        let cfs = body["customFields"].as_array().unwrap();
+        let find = |n: &str| cfs.iter().find(|f| f["name"] == n).unwrap();
+        assert_eq!(find("Assignee")["$type"], "MultiUserIssueCustomField");
+        assert_eq!(find("Assignee")["value"], json!([]));
+        assert_eq!(find("Subsystems")["$type"], "MultiOwnedIssueCustomField");
+        assert_eq!(find("Subsystems")["value"], json!([]));
+        assert_eq!(find("Target")["$type"], "SingleVersionIssueCustomField");
+        assert!(find("Target")["value"].is_null());
+    }
+
+    #[test]
+    fn yt_value_escaping_ids_braced_commands_and_attach_lookup() {
+        assert_eq!(yt_value("a:b").unwrap(), "{a:b}");
+        assert_eq!(yt_value("a,b").unwrap(), "{a,b}");
+        assert!(matches!(
+            yt_value("bad{val}"),
+            Err(DomainError::InvalidInput(_))
+        ));
+        assert!(looks_like_youtrack_id("0-1"));
+        assert!(looks_like_youtrack_id("226-42"));
+        assert!(!looks_like_youtrack_id("123abc-foo"));
+        assert!(!looks_like_youtrack_id("PROJ-1"));
+        assert_eq!(
+            youtrack_type_to_value_type("ownedField[1]", "ownedField[1]"),
+            FieldValueType::SingleEnum
+        );
+        assert_eq!(
+            youtrack_type_to_value_type("ownedField[*]", "ownedField[*]"),
+            FieldValueType::MultiEnum
+        );
+
+        let q = compile_filter_to_youtrack(&FilterSpec {
+            text: Some(r#"a\b "c""#.into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(q, r#""a\\b \"c\"""#);
+        assert!(matches!(
+            compile_filter_to_youtrack(&FilterSpec {
+                stages_not_in: vec![StageCategory::Canceled],
+                ..Default::default()
+            }),
+            Err(DomainError::UnsupportedFilter(_))
+        ));
+
+        let server = MockHttp::start(2, move |req| {
+            match (req.method.as_str(), req.path()) {
+            ("GET", "/api/admin/customFieldSettings/customFields/58-2") => {
+                MockResponse::ok(json!({ "fieldType": { "id": "ownedField[1]" } }).to_string())
+            }
+            ("POST", "/api/admin/projects/0-1/customFields") => MockResponse::ok(
+                json!({
+                    "id": "82-2",
+                    "canBeEmpty": true,
+                    "field": { "id": "58-2", "name": "Subsystem", "fieldType": { "id": "ownedField[1]" } },
+                    "bundle": { "id": "90-2", "values": [{ "id": "1", "name": "API" }] }
+                })
+                .to_string(),
+            ),
+            _ => MockResponse::not_found(),
+        }
+        });
+        let adapter = YouTrackAdapter::new(&server.url(), "tok");
+        let attached = adapter
+            .attach_field_to_project(
+                "0-1",
+                &AttachFieldToProject {
+                    field_id: "58-2".into(),
+                    bundle_id: Some("90-2".into()),
+                    can_be_empty: true,
+                    empty_field_text: None,
+                    field_type: None,
+                    bundle_type: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(attached.value_type, FieldValueType::SingleEnum);
+        let reqs = server.requests();
+        let body = reqs[1].body_json();
+        assert_eq!(body["$type"], "OwnedProjectCustomField");
+        assert_eq!(body["bundle"]["$type"], "OwnedFieldBundle");
+    }
+
+    #[test]
+    fn list_projects_paginates_and_search_stops_at_total_and_parent_populated() {
+        let page1: Vec<Value> = (0..100)
+            .map(|i| json!({ "id": format!("0-{i}"), "name": format!("P{i}"), "shortName": format!("P{i}") }))
+            .collect();
+        let page2 = vec![json!({ "id": "0-100", "name": "P100", "shortName": "P100" })];
+        let mut issue = sample_yt_issue("PROJ-10", "Open", false);
+        issue["parent"] = json!({ "issues": [{ "idReadable": "PROJ-1" }] });
+        let issues_page = json!([issue]);
+        let count_resp = json!({ "count": 1 });
+
+        let server = MockHttp::start(4, move |req| match req.path() {
+            "/api/admin/projects" => {
+                if req.query_param("$skip") == Some("100") {
+                    MockResponse::ok(serde_json::to_string(&page2).unwrap())
+                } else {
+                    assert_eq!(req.query_param("$top"), Some("100"));
+                    MockResponse::ok(serde_json::to_string(&page1).unwrap())
+                }
+            }
+            "/api/issues" => MockResponse::ok(issues_page.to_string()),
+            "/api/issuesGetter/count" => MockResponse::ok(count_resp.to_string()),
+            _ => MockResponse::not_found(),
+        });
+
+        let adapter = YouTrackAdapter::new(&server.url(), "tok");
+        let projects = adapter.list_projects().unwrap();
+        assert_eq!(projects.len(), 101);
+
+        let page = adapter
+            .search_items(
+                &QueryInput::Native {
+                    query: "State: Open or State: {In Progress}".into(),
+                    project: Some("PROJ".into()),
+                },
+                PageReq::new(1),
+            )
+            .unwrap();
+        assert_eq!(page.items[0].parent_key.as_deref(), Some("PROJ-1"));
+        assert!(page.next_cursor.is_none());
+        let search_req = server
+            .requests()
+            .into_iter()
+            .find(|r| r.path() == "/api/issues")
+            .unwrap();
+        let raw_q = urlencoding::decode(search_req.query_param("query").unwrap()).unwrap();
+        assert_eq!(raw_q, "project: PROJ (State: Open or State: {In Progress})");
+    }
+
+    #[test]
+    fn add_comment_with_attachments_builds_form_before_posting_comment() {
+        let server = MockHttp::start(0, |_| MockResponse::ok("{}"));
+        let adapter = YouTrackAdapter::new(&server.url(), "tok");
+        let err = adapter
+            .add_comment_with_attachments(
+                "PROJ-1",
+                "hi",
+                &AttachmentUpload {
+                    files: vec![AttachmentUploadFile {
+                        path: "/nonexistent/missing-file.txt".into(),
+                        name: None,
+                        mime_type: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Io(_)));
+        assert!(server.requests().is_empty());
     }
 }
