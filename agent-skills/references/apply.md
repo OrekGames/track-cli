@@ -9,7 +9,7 @@ Read when a task needs several ordered, dependent writes: `track apply plan.json
 ```bash
 track apply plan.json --dry-run
 track apply plan.json --validate --resume /tmp/track-apply-state.json
-track -o json apply plan.json
+track -o jsonl apply plan.json
 track apply delete-plan.json --allow-delete
 ```
 
@@ -101,7 +101,7 @@ track apply delete-plan.json --allow-delete
 }
 ```
 
-## Output Shape (`-o json`)
+## Output Shape (`-o jsonl`, emitted on 1 compact line)
 
 ```json
 {

@@ -56,6 +56,19 @@ fn json_mentions_name(value: &Value, name: &str) -> bool {
     }
 }
 
+fn parse_jsonl_stdout(output: &Output) -> Value {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let items: Vec<Value> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("line is not valid JSON ({e}): {line}"))
+        })
+        .collect();
+    Value::Array(items)
+}
+
 /// Seed a v4 `.tracker-cache/youtrack/snapshot.json` with a YouTrack server template.
 fn seed_youtrack_builtin_cache(dir: &Path) {
     let cache = dir.join(".tracker-cache/youtrack");
@@ -151,7 +164,9 @@ fn pack_query_selected_by_template_flag() {
     let output = track_mock(&dir, &scenario)
         .args(["--config"])
         .arg(&pack)
-        .args(["issue", "search", "-T", "ready", "-p", "DEMO", "-o", "json"])
+        .args([
+            "issue", "search", "-T", "ready", "-p", "DEMO", "-o", "jsonl",
+        ])
         .output()
         .unwrap();
 
@@ -194,7 +209,7 @@ fn pack_wins_on_name_collision_and_validate_warns() {
             "-p",
             "DEMO",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
@@ -217,7 +232,7 @@ fn pack_wins_on_name_collision_and_validate_warns() {
     );
 
     let validate = track_in(&dir)
-        .args(["-o", "json", "workflow", "validate"])
+        .args(["-o", "jsonl", "workflow", "validate"])
         .output()
         .unwrap();
     assert!(
@@ -243,6 +258,19 @@ fn pack_wins_on_name_collision_and_validate_warns() {
         }),
         "expected shadows_builtin warning for unresolved, got {json}"
     );
+
+    let validate_text = track_in(&dir)
+        .args(["workflow", "validate"])
+        .output()
+        .unwrap();
+    assert!(validate_text.status.success());
+    let text_stdout = String::from_utf8(validate_text.stdout).unwrap();
+    assert!(text_stdout.contains("valid: true"), "{text_stdout}");
+    assert!(
+        text_stdout.contains("warning: shadows_builtin (unresolved)"),
+        "{text_stdout}"
+    );
+    assert!(!text_stdout.contains('\u{1b}'), "{text_stdout:?}");
 }
 
 // =============================================================================
@@ -274,7 +302,9 @@ query = "project: {PROJECT} Type: {Task}"
     );
 
     let output = track_mock(&dir, &scenario)
-        .args(["issue", "search", "-T", "ready", "-p", "DEMO", "-o", "json"])
+        .args([
+            "issue", "search", "-T", "ready", "-p", "DEMO", "-o", "jsonl",
+        ])
         .output()
         .unwrap();
 
@@ -336,7 +366,7 @@ query = "project: {PROJECT} #Unresolved State: {Ready}"
             "-p",
             "DEMO",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
@@ -375,7 +405,7 @@ fn workflow_list_show_validate_work_offline_from_pack() {
     write_config(&pack, ready_pack_toml());
 
     let list = track_in(&dir)
-        .args(["-o", "json", "--config"])
+        .args(["-o", "jsonl", "--config"])
         .arg(&pack)
         .args(["workflow", "list"])
         .output()
@@ -385,14 +415,14 @@ fn workflow_list_show_validate_work_offline_from_pack() {
         "`workflow list` must work offline from --config, got: {}",
         combined_output(&list)
     );
-    let list_json = parse_json_stdout(&list);
+    let list_json = parse_jsonl_stdout(&list);
     assert!(
         json_mentions_name(&list_json, "ready") && json_mentions_name(&list_json, "blocked"),
         "workflow list must include pack query names, got {list_json}"
     );
 
     let show = track_in(&dir)
-        .args(["-o", "json", "--config"])
+        .args(["-o", "jsonl", "--config"])
         .arg(&pack)
         .args(["workflow", "show"])
         .output()
@@ -418,7 +448,7 @@ fn workflow_list_show_validate_work_offline_from_pack() {
     );
 
     let validate_ok = track_in(&dir)
-        .args(["-o", "json", "--config"])
+        .args(["-o", "jsonl", "--config"])
         .arg(&pack)
         .args(["workflow", "validate"])
         .output()
@@ -450,7 +480,7 @@ query = "project: {PROJECT} #Unresolved State: {Ready}"
 "#,
     );
     let validate_err = track_in(&dir)
-        .args(["-o", "json", "--config"])
+        .args(["-o", "jsonl", "--config"])
         .arg(&broken)
         .args(["workflow", "validate"])
         .output()
@@ -520,7 +550,7 @@ fn structural_pack_error_does_not_fail_ordinary_config_load() {
     let get = track_mock(&dir, &scenario)
         .args(["--config"])
         .arg(&pack)
-        .args(["issue", "get", "DEMO-1", "-o", "json"])
+        .args(["issue", "get", "DEMO-1", "-o", "jsonl"])
         .output()
         .unwrap();
     assert!(
@@ -548,7 +578,7 @@ fn structural_pack_error_does_not_fail_ordinary_config_load() {
     );
 
     let validate = track_in(&dir)
-        .args(["-o", "json", "--config"])
+        .args(["-o", "jsonl", "--config"])
         .arg(&pack)
         .args(["workflow", "validate"])
         .output()
@@ -646,6 +676,11 @@ fn workflow_commands_run_offline_without_credentials() {
             "`workflow {subcommand}` must succeed offline with no config; got:\n{}",
             combined_output(&output)
         );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains('\u{1b}') && !stdout.contains('✓') && !stdout.contains('⚠'),
+            "workflow {subcommand} text output must be plain uncolored text: {stdout:?}"
+        );
     }
 }
 
@@ -661,7 +696,7 @@ fn workflow_list_ignores_cache_from_other_backend() {
     seed_youtrack_builtin_cache(&dir);
 
     let same = track_in(&dir)
-        .args(["-o", "json"])
+        .args(["-o", "jsonl"])
         .args(["-b", "youtrack", "workflow", "list"])
         .output()
         .unwrap();
@@ -670,14 +705,14 @@ fn workflow_list_ignores_cache_from_other_backend() {
         "workflow list with matching cache backend must succeed, got: {}",
         combined_output(&same)
     );
-    let same_json = parse_json_stdout(&same);
+    let same_json = parse_jsonl_stdout(&same);
     assert!(
         json_mentions_name(&same_json, "yt_server_only"),
         "matching backend must list its cached server template, got {same_json}"
     );
 
     let other = track_in(&dir)
-        .args(["-o", "json"])
+        .args(["-o", "jsonl"])
         .args(["-b", "jira", "workflow", "list"])
         .output()
         .unwrap();
@@ -686,7 +721,7 @@ fn workflow_list_ignores_cache_from_other_backend() {
         "workflow list with a foreign cache must still succeed offline, got: {}",
         combined_output(&other)
     );
-    let other_json = parse_json_stdout(&other);
+    let other_json = parse_jsonl_stdout(&other);
     assert!(
         !json_mentions_name(&other_json, "yt_server_only"),
         "youtrack cached server templates must not leak into -b jira workflow list, got {other_json}"
@@ -705,7 +740,7 @@ fn workflow_list_keeps_universal_builtins_and_pack_queries() {
     seed_youtrack_builtin_cache(&dir);
 
     let output = track_in(&dir)
-        .args(["-o", "json"])
+        .args(["-o", "jsonl"])
         .args(["-b", "youtrack", "workflow", "list"])
         .output()
         .unwrap();
@@ -714,7 +749,7 @@ fn workflow_list_keeps_universal_builtins_and_pack_queries() {
         "workflow list must succeed, got: {}",
         combined_output(&output)
     );
-    let json = parse_json_stdout(&output);
+    let json = parse_jsonl_stdout(&output);
     assert!(
         json_mentions_name(&json, "unresolved"),
         "universal built-ins must list, got {json}"

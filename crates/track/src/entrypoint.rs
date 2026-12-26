@@ -14,10 +14,9 @@ use clap::ValueEnum;
 use crate::app::{AppContext, ValidationMode, parse_duration_str};
 use crate::cli::{
     AgentCommands, ArticleCommands, Backend, BundleCommands, CacheCommands, Cli, CliFormat,
-    ColorChoice, Commands, ConfigCommands, DEFAULT_PRIME_MAX_VALUES, FieldCommands, HookAgent,
-    IssueCommands, PrimeArgs, ProjectCommands, TagCommands,
+    Commands, ConfigCommands, DEFAULT_PRIME_MAX_VALUES, FieldCommands, HookAgent, IssueCommands,
+    PrimeArgs, ProjectCommands, TagCommands,
 };
-use crate::color;
 use crate::commands::{self, build_backend, cache_scope, open_cache};
 use crate::config::{self, Config};
 use crate::errors::{self, CliCode, CliError, ErrorFormat};
@@ -36,7 +35,6 @@ const GLOBAL_VALUE_FLAGS: &[&str] = &[
     "--format",
     "-o",
     "--select",
-    "--color",
     "--backend",
     "-b",
     "--config",
@@ -108,10 +106,6 @@ fn is_prime_hook_invocation<I: IntoIterator<Item = String>>(args: I) -> bool {
 fn value_enum_from_env<T: ValueEnum>(var: &str) -> Option<T> {
     let val = std::env::var(var).ok()?;
     T::from_str(val.trim(), true).ok()
-}
-
-fn command_supports_cli_jsonl(command: &Commands) -> bool {
-    !matches!(command, Commands::Completions { .. })
 }
 
 fn is_read_only(command: &Commands) -> bool {
@@ -220,7 +214,7 @@ where
 
     let format = parse_env_enum_strict::<CliFormat>(get_env(OUTPUT_ENV).as_deref())
         .ok()?
-        .unwrap_or(CliFormat::Agent);
+        .unwrap_or(CliFormat::Text);
     let error_format = parse_env_enum_strict::<ErrorFormat>(get_env(ERROR_FORMAT_ENV).as_deref())
         .ok()?
         .unwrap_or(if format.render_mode().is_json() {
@@ -253,7 +247,6 @@ where
         format,
         select: None,
         verbose: false,
-        color: ColorChoice::Auto,
         backend,
         config,
         url,
@@ -327,12 +320,6 @@ pub fn cli_main() -> ExitCode {
     };
     let error_format = cli.error_format;
 
-    if cli.format.is_agent() {
-        color::init(ColorChoice::Never);
-    } else {
-        color::init(cli.color);
-    }
-
     let mut error_cache: Option<crate::adapters::FsMetadataCache> = None;
     let mut use_system_certs = false;
 
@@ -374,20 +361,20 @@ fn run(
     error_cache: &mut Option<crate::adapters::FsMetadataCache>,
     use_system_certs: &mut bool,
 ) -> Result<()> {
-    let mode = cli.format.render_mode();
-    if mode.is_jsonl() && !command_supports_cli_jsonl(&cli.command) {
+    if cli.format == CliFormat::Jsonl && matches!(cli.command, Commands::Completions { .. }) {
         return Err(CliError::new(
             CliCode::InvalidInput,
             "jsonl output is unsupported for this command: it does not print JSON",
         )
         .into());
     }
+    let mode = cli.format.render_mode();
 
     let selection = if let Some(select) = cli.select.as_deref() {
         if !mode.is_json() {
             return Err(CliError::new(
                 CliCode::InvalidInput,
-                "--select needs JSON output: add -o json or -o jsonl",
+                "--select needs JSON output: add -o jsonl",
             )
             .into());
         }
@@ -731,14 +718,14 @@ mod tests {
         assert!(check(&[
             "track",
             "-o",
-            "json",
+            "jsonl",
             "--backend",
             "jira",
             "--no-cache",
             "prime",
             "--hook=claude"
         ]));
-        assert!(check(&["track", "-ojson", "-bjira", "prime", "--hook"]));
+        assert!(check(&["track", "-ojsonl", "-bjira", "prime", "--hook"]));
 
         assert!(!check(&["track", "prime"]));
         assert!(!check(&["track", "issue", "get", "X-1"]));
@@ -759,7 +746,13 @@ mod tests {
             try_fast_parse_prime_from(&args(xs), |k| map.get(k).map(|v| (*v).to_string()))
         };
 
-        assert!(parse(&["prime"], &[]).is_some());
+        assert_eq!(parse(&["prime"], &[]).unwrap().format, CliFormat::Text);
+        assert_eq!(
+            parse(&["prime"], &[("TRACK_OUTPUT", "jsonl")])
+                .unwrap()
+                .format,
+            CliFormat::Jsonl
+        );
         assert!(parse(&["prime", "--hook=claude"], &[]).is_some());
         assert!(parse(&["prime", "--hook=CLAUDE"], &[]).is_none());
         assert!(parse(&["prime", "--hook=unknown"], &[]).is_none());
@@ -778,7 +771,9 @@ mod tests {
         assert!(parse(&["prime"], &[("TRACK_NO_CACHE", "maybe")]).is_none());
         assert!(parse(&["prime"], &[("TRACKER_BACKEND", "JIRA")]).is_none());
         assert!(parse(&["prime"], &[("TRACKER_BACKEND", "")]).is_none());
-        assert!(parse(&["prime"], &[("TRACK_OUTPUT", "JSON")]).is_none());
+        assert!(parse(&["prime"], &[("TRACK_OUTPUT", "JSONL")]).is_none());
+        assert!(parse(&["prime"], &[("TRACK_OUTPUT", "json")]).is_none());
+        assert!(parse(&["prime"], &[("TRACK_OUTPUT", "agent")]).is_none());
         assert!(parse(&["prime"], &[("TRACK_ERROR_FORMAT", "invalid")]).is_none());
         assert!(parse(&["prime"], &[("TRACKER_URL", "")]).is_none());
     }

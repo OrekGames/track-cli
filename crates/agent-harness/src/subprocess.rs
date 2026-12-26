@@ -141,7 +141,7 @@ mod tests {
     fn track_and_agent_cli_get_the_same_run_environment() {
         let env = [
             ("TRACK_CACHE_DIR", "/tmp/run-cache".to_string()),
-            ("TRACK_OUTPUT", "agent".to_string()),
+            ("TRACKER_DEFAULT_PROJECT", "DEMO".to_string()),
         ];
         let mut track = Command::new("track");
         mock_track_env(&mut track, Path::new("/scenarios/basic"), &env);
@@ -162,7 +162,10 @@ mod tests {
                 env_of(cmd, "TRACK_CACHE_DIR"),
                 Some(OsStr::new("/tmp/run-cache"))
             );
-            assert_eq!(env_of(cmd, "TRACK_OUTPUT"), Some(OsStr::new("agent")));
+            assert_eq!(
+                env_of(cmd, "TRACKER_DEFAULT_PROJECT"),
+                Some(OsStr::new("DEMO"))
+            );
         }
         // Only the agent CLI needs `track` found on PATH.
         assert!(env_of(&track, "PATH").is_none());

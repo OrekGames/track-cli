@@ -28,7 +28,7 @@ The track CLI supports the following commands:
 - tags list - List all labels/tags
 - cache show - Show cached context
 
-Default output is compact agent text (`-o agent`). Use `track prime` first to discover exact project status and field names."#
+Default output is compact text (`-o text`); pass `-o jsonl` (optionally with `--select`) for newline-delimited JSON. Use `track prime` first to discover exact project status and field names."#
             .to_string(),
         input_schema: json!({
             "type": "object",

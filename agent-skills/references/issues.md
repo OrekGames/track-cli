@@ -42,7 +42,7 @@ When `i u` specifies both field edits and a workflow move (`--status` or `--stag
 ## Bare-ID Shortcut & `inspect`
 
 - **Bare-ID shortcut**: `track PROJ-123` = `track issue get PROJ-123` for keys shaped `ALPHANUM-DIGITS` with one dash. Numeric IDs (GitHub/GitLab) must use `track i g 42`. Global flags (`-b`, `-o`, `--select`) must precede the key; only `--full` may follow it.
-- **`inspect` (alias `ix`)**: accepts comma-separated keys, `--ids <path>` (`-` = stdin), `--query` (`-q`), or `--template` (`-T`) with `--project` (`-p`). Opt-in context via `--include` (`-I`): `comments`, `links` (or `relations`), `subtasks`, `history`, `all`. Supports `--limit`, `--skip`, `--cursor`, `--all` in query mode, `--jsonl` for streaming, and `--strict` to exit `6` (`partial_failure`) if any item fails.
+- **`inspect` (alias `ix`)**: accepts comma-separated keys, `--ids <path>` (`-` = stdin), `--query` (`-q`), or `--template` (`-T`) with `--project` (`-p`). Opt-in context via `--include` (`-I`): `comments`, `links` (or `relations`), `subtasks`, `history`, `all`. Supports `--limit`, `--skip`, `--cursor`, `--all` in query mode, `-o jsonl` to stream 1 JSON object per item, and `--strict` to exit `6` (`partial_failure`) if any item fails.
 
 ## Multi-line Text Input (`--body-file`)
 
@@ -119,14 +119,14 @@ Every item is reported; if any item fails, the command exits `6` (`partial_failu
 | `--cursor TOKEN` | Native opaque cursor returned by the previous page (conflicts with `--skip`/`--all`) |
 | `--all` | Auto-paginate up to `TRACK_MAX_RESULTS` (default **1000**) |
 
-When more results exist, stderr prints the next `--cursor` or `--skip` hint (stdout footer in `-o agent`). When `--all` hits the cap, both stderr and `-o agent` state the cap explicitly. Repeating cursor pages fail with `pagination_stalled` (exit `1`).
+In `-o text` (default), a stdout `# ...` footer states completeness or the next `--cursor` / `--skip` hint. When `--all` hits `TRACK_MAX_RESULTS`, `-o text` names the cap in the stdout footer and `-o jsonl` writes a `warning:` line to stderr so stdout stays pure JSONL. Repeating cursor pages fail with `pagination_stalled` (exit `1`).
 
 ```bash
 track i s --stage todo --limit 20
 track i s --stage todo --limit 20 --cursor <TOKEN>
 track i s --stage todo --all
 TRACK_MAX_RESULTS=5000 track -o jsonl i s --stage todo --all
-track -o json i s --stage todo --select key,title,status.stage
+track -o jsonl i s --stage todo --select key,title,status.stage
 ```
 
 ## Field Validation & Verification
@@ -140,4 +140,4 @@ track -o json i s --stage todo --select key,title,status.stage
 - **YouTrack, GitHub, GitLab, Linear**: `exhaustive_fields` is strict (unknown attributes error; on GitHub/GitLab use `--status`/`--stage`, `--assignee`, `--label`, and `--milestone` rather than `--field`, and note `canceled` maps to `closed` / `not_planned` on GitHub and `closed` on GitLab).
 - **Jira**: Unknown attributes warn rather than hard-error; known `Priority`, `Type`, and `Components` values are checked before write.
 - **`--dry-run`**: Validates against live/cached schema without writing.
-- **Post-action verification**: Ignored fields trigger `⚠ Warning:` on stderr (exit `0`). `--verbose` (`-v`) prints field diffs in text mode.
+- **Post-action verification**: Ignored fields trigger `warning:` on stderr (exit `0`). `--verbose` (`-v`) prints field diffs in text mode.

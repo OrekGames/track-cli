@@ -1,5 +1,5 @@
 //! `--all` stops at `TRACK_MAX_RESULTS`, and says so when that cut the
-//! result short, in every output format.
+//! result short, in both `-o text` and `-o jsonl`.
 //!
 //! The `capped-pagination` scenario has three issues and three articles, each
 //! with three comments, so a cap of 4 is above the result, 3 is exactly it
@@ -35,14 +35,17 @@ fn run(scenario: &Path, dir: &Path, format: &str, list: &[&str], cap: usize) -> 
 /// How many items a list printed in `format`.
 fn items_shown(format: &str, stdout: &str) -> usize {
     match format {
-        "json" => serde_json::from_str::<serde_json::Value>(stdout)
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .len(),
-        "jsonl" => stdout.lines().count(),
-        // Issue and article rows, or comment rows ("[date] author: text").
-        "agent" => stdout
+        "jsonl" => stdout
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .inspect(|line| {
+                let val: serde_json::Value = serde_json::from_str(line)
+                    .unwrap_or_else(|e| panic!("invalid JSONL line ({e}): {line}"));
+                assert!(val.is_object(), "expected JSON object line: {val}");
+            })
+            .count(),
+        // Issue and article TSV rows, or comment header rows ("[date] author:").
+        "text" => stdout
             .lines()
             .filter(|line| {
                 line.starts_with("DEMO-") || line.starts_with("KB-A-") || line.starts_with('[')
@@ -52,7 +55,7 @@ fn items_shown(format: &str, stdout: &str) -> usize {
     }
 }
 
-const CAPPED_HINT: &str = "--all stopped at the 2-result cap)  ·  more exist: narrow the query or raise TRACK_MAX_RESULTS";
+const CAPPED_STDERR: &str = "warning: 2 results shown (cut at TRACK_MAX_RESULTS=2); more exist: narrow the query or raise TRACK_MAX_RESULTS";
 const CAPPED_FOOTER: &str = "# 2 shown, cut at TRACK_MAX_RESULTS=2; more exist: narrow the query or raise TRACK_MAX_RESULTS";
 
 #[test]
@@ -62,26 +65,24 @@ fn all_below_or_at_the_cap_is_complete() {
 
     for list in LISTS {
         for cap in [4, 3] {
-            // Agent mode keeps its verdict.
-            let (stdout, _) = run(&scenario, &dir, "agent", list, cap);
+            let (stdout, stderr) = run(&scenario, &dir, "text", list, cap);
             assert_eq!(
                 stdout.lines().last(),
                 Some("# 3 shown, complete"),
-                "{list:?} cap {cap}"
+                "{list:?} cap {cap}: {stdout}"
             );
-            assert_eq!(items_shown("agent", &stdout), 3);
+            assert_eq!(items_shown("text", &stdout), 3, "{list:?} cap {cap}");
+            assert!(
+                !stderr.contains("results shown"),
+                "{list:?} -o text cap {cap}: {stderr}"
+            );
 
-            // Every other format is silent on stderr, as before.
-            for format in ["text", "json", "jsonl"] {
-                let (stdout, stderr) = run(&scenario, &dir, format, list, cap);
-                assert!(
-                    !stderr.contains("results shown"),
-                    "{list:?} -o {format} cap {cap}: {stderr}"
-                );
-                if format != "text" {
-                    assert_eq!(items_shown(format, &stdout), 3, "{list:?} -o {format}");
-                }
-            }
+            let (stdout, stderr) = run(&scenario, &dir, "jsonl", list, cap);
+            assert!(
+                !stderr.contains("results shown"),
+                "{list:?} -o jsonl cap {cap}: {stderr}"
+            );
+            assert_eq!(items_shown("jsonl", &stdout), 3, "{list:?} -o jsonl");
         }
     }
 }
@@ -92,27 +93,20 @@ fn all_cut_at_the_cap_says_so_in_every_format() {
     let scenario = copy_scenario(&dir, "capped-pagination");
 
     for list in LISTS {
-        let (stdout, stderr) = run(&scenario, &dir, "agent", list, 2);
+        let (stdout, stderr) = run(&scenario, &dir, "text", list, 2);
         assert_eq!(stdout.lines().last(), Some(CAPPED_FOOTER), "{list:?}");
         assert!(!stdout.contains("complete"), "{list:?}: {stdout}");
-        assert_eq!(items_shown("agent", &stdout), 2, "{list:?}");
+        assert_eq!(items_shown("text", &stdout), 2, "{list:?}");
         assert!(!stderr.contains("results shown"), "{list:?}: {stderr}");
 
-        for format in ["text", "json", "jsonl"] {
-            let (stdout, stderr) = run(&scenario, &dir, format, list, 2);
-            assert!(
-                stderr.contains("2 results shown (") && stderr.contains(CAPPED_HINT),
-                "{list:?} -o {format}: {stderr}"
-            );
-            // The hint stays off stdout, which holds exactly the cap.
-            assert!(
-                !stdout.contains("TRACK_MAX_RESULTS"),
-                "{list:?} -o {format}"
-            );
-            if format != "text" {
-                assert_eq!(items_shown(format, &stdout), 2, "{list:?} -o {format}");
-            }
-        }
+        let (stdout, stderr) = run(&scenario, &dir, "jsonl", list, 2);
+        assert!(
+            stderr.contains(CAPPED_STDERR),
+            "{list:?} -o jsonl: {stderr}"
+        );
+        // The warning stays off stdout, which remains pure JSONL holding exactly the cap.
+        assert!(!stdout.contains("TRACK_MAX_RESULTS"), "{list:?} -o jsonl");
+        assert_eq!(items_shown("jsonl", &stdout), 2, "{list:?} -o jsonl");
     }
 }
 
@@ -121,7 +115,7 @@ fn all_asks_for_one_past_the_cap_to_learn_whether_more_exist() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "capped-pagination");
 
-    run(&scenario, &dir, "json", LISTS[0], 2);
+    run(&scenario, &dir, "jsonl", LISTS[0], 2);
     let limits: Vec<_> = mock_calls(&scenario)
         .iter()
         .filter(|call| call["method"] == "search_items")
@@ -131,7 +125,7 @@ fn all_asks_for_one_past_the_cap_to_learn_whether_more_exist() {
 }
 
 // =============================================================================
-// Comments: no page hint of their own, and no query to narrow
+// Comments: no query to narrow
 // =============================================================================
 
 const COMMENT_LISTS: [&[&str]; 2] = [
@@ -139,28 +133,33 @@ const COMMENT_LISTS: [&[&str]; 2] = [
     &["article", "comments", "KB-A-1", "--all"],
 ];
 
-const CAPPED_COMMENTS_HINT: &str =
-    "--all stopped at the 2-result cap)  ·  more exist: raise TRACK_MAX_RESULTS";
+const CAPPED_COMMENTS_STDERR: &str =
+    "warning: 2 results shown (cut at TRACK_MAX_RESULTS=2); more exist: raise TRACK_MAX_RESULTS";
 const CAPPED_COMMENTS_FOOTER: &str =
     "# 2 shown, cut at TRACK_MAX_RESULTS=2; more exist: raise TRACK_MAX_RESULTS";
 
 #[test]
-fn comments_all_below_or_at_the_cap_prints_what_it_did_before() {
+fn comments_all_below_or_at_the_cap_is_complete() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "capped-pagination");
 
     for list in COMMENT_LISTS {
         for cap in [4, 3] {
-            for format in ["agent", "text", "json", "jsonl"] {
-                let (stdout, stderr) = run(&scenario, &dir, format, list, cap);
-                assert!(
-                    !stdout.contains("TRACK_MAX_RESULTS") && !stderr.contains("results shown"),
-                    "{list:?} -o {format} cap {cap}: {stdout}{stderr}"
-                );
-                if format != "text" {
-                    assert_eq!(items_shown(format, &stdout), 3, "{list:?} -o {format}");
-                }
-            }
+            let (stdout, stderr) = run(&scenario, &dir, "text", list, cap);
+            assert_eq!(
+                stdout.lines().last(),
+                Some("# 3 shown, complete"),
+                "{list:?} -o text cap {cap}: {stdout}"
+            );
+            assert!(!stderr.contains("results shown"), "{stderr}");
+            assert_eq!(items_shown("text", &stdout), 3, "{list:?} -o text");
+
+            let (stdout, stderr) = run(&scenario, &dir, "jsonl", list, cap);
+            assert!(
+                !stdout.contains("TRACK_MAX_RESULTS") && !stderr.contains("results shown"),
+                "{list:?} -o jsonl cap {cap}: {stdout}{stderr}"
+            );
+            assert_eq!(items_shown("jsonl", &stdout), 3, "{list:?} -o jsonl");
         }
     }
 }
@@ -171,29 +170,22 @@ fn comments_all_cut_at_the_cap_says_so_in_every_format() {
     let scenario = copy_scenario(&dir, "capped-pagination");
 
     for list in COMMENT_LISTS {
-        let (stdout, stderr) = run(&scenario, &dir, "agent", list, 2);
+        let (stdout, stderr) = run(&scenario, &dir, "text", list, 2);
         assert_eq!(
             stdout.lines().last(),
             Some(CAPPED_COMMENTS_FOOTER),
             "{list:?}"
         );
-        assert_eq!(items_shown("agent", &stdout), 2, "{list:?}");
+        assert_eq!(items_shown("text", &stdout), 2, "{list:?}");
         assert!(!stderr.contains("results shown"), "{list:?}: {stderr}");
 
-        for format in ["text", "json", "jsonl"] {
-            let (stdout, stderr) = run(&scenario, &dir, format, list, 2);
-            assert!(
-                stderr.contains(CAPPED_COMMENTS_HINT),
-                "{list:?} -o {format}: {stderr}"
-            );
-            assert!(
-                !stdout.contains("TRACK_MAX_RESULTS"),
-                "{list:?} -o {format}"
-            );
-            if format != "text" {
-                assert_eq!(items_shown(format, &stdout), 2, "{list:?} -o {format}");
-            }
-        }
+        let (stdout, stderr) = run(&scenario, &dir, "jsonl", list, 2);
+        assert!(
+            stderr.contains(CAPPED_COMMENTS_STDERR),
+            "{list:?} -o jsonl: {stderr}"
+        );
+        assert!(!stdout.contains("TRACK_MAX_RESULTS"), "{list:?} -o jsonl");
+        assert_eq!(items_shown("jsonl", &stdout), 2, "{list:?} -o jsonl");
     }
 }
 
@@ -211,8 +203,8 @@ const INSPECT: [&str; 7] = [
     "comments",
 ];
 
-const INSPECT_HINT: &str = "--all stopped at the 2-result cap)  ·  more exist: narrow the query or raise TRACK_MAX_RESULTS";
-const INSPECT_NOTE: &str = "[capped at TRACK_MAX_RESULTS=2]";
+const INSPECT_TEXT_FOOTER: &str =
+    "# cut at TRACK_MAX_RESULTS=2; more exist: narrow the query or raise TRACK_MAX_RESULTS";
 const COMMENTS_WARNING: &str = "comments truncated at cap (2); raise TRACK_MAX_RESULTS for more";
 
 #[test]
@@ -221,17 +213,24 @@ fn inspect_all_below_or_at_the_cap_reports_no_cap() {
     let scenario = copy_scenario(&dir, "capped-pagination");
 
     for cap in [4, 3] {
-        let (stdout, stderr) = run(&scenario, &dir, "json", &INSPECT, cap);
-        let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-        assert_eq!(report["total"], 3, "cap {cap}");
-        assert!(report.get("capped_at").is_none(), "cap {cap}: {report}");
-        for item in report["items"].as_array().unwrap() {
+        let (stdout, stderr) = run(&scenario, &dir, "jsonl", &INSPECT, cap);
+        let lines: Vec<serde_json::Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3, "cap {cap}");
+        for item in &lines {
+            assert_eq!(item["success"], true, "cap {cap}: {item}");
             assert_eq!(item["comments"].as_array().unwrap().len(), 3);
             assert!(item.get("warnings").is_none(), "cap {cap}: {item}");
         }
         assert!(!stderr.contains("results shown"), "cap {cap}: {stderr}");
 
         let (stdout, stderr) = run(&scenario, &dir, "text", &INSPECT, cap);
+        assert!(
+            stdout.contains("# inspected 3 (3 ok, 0 failed)"),
+            "cap {cap}: {stdout}"
+        );
         assert!(!stdout.contains("TRACK_MAX_RESULTS"), "cap {cap}: {stdout}");
         assert!(!stderr.contains("results shown"), "cap {cap}: {stderr}");
     }
@@ -242,46 +241,33 @@ fn inspect_all_cut_at_the_cap_says_so_for_issues_and_comments() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "capped-pagination");
 
-    // JSON: the report carries the cap, each item a warning, stderr the hint.
-    let (stdout, stderr) = run(&scenario, &dir, "json", &INSPECT, 2);
-    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(report["total"], 2);
-    assert_eq!(report["capped_at"], 2);
-    for item in report["items"].as_array().unwrap() {
+    // Streamed JSON Lines (`-o jsonl`): warnings ride on each line, cap warning on stderr.
+    let (stdout, stderr) = run(&scenario, &dir, "jsonl", &INSPECT, 2);
+    let lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    for item in &lines {
+        assert_eq!(item["success"], true);
         assert_eq!(item["comments"].as_array().unwrap().len(), 2);
         assert_eq!(
             item["warnings"],
             serde_json::json!([{"include": "comments", "message": COMMENTS_WARNING}])
         );
     }
-    assert!(stderr.contains(INSPECT_HINT), "{stderr}");
+    assert!(stderr.contains(CAPPED_STDERR), "{stderr}");
+    assert!(!stdout.contains("cut at TRACK_MAX_RESULTS"), "{stdout}");
 
-    // Streamed JSON Lines: the warnings ride on each line, the hint on stderr.
-    let mut streamed = INSPECT.to_vec();
-    streamed.push("--jsonl");
-    let (stdout, stderr) = run(&scenario, &dir, "json", &streamed, 2);
-    let lines: Vec<serde_json::Value> = stdout
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(lines.len(), 2);
+    // Compact text (`-o text`): the report says so on stdout, nothing on stderr.
+    let (stdout, stderr) = run(&scenario, &dir, "text", &INSPECT, 2);
     assert!(
-        lines
-            .iter()
-            .all(|line| line["warnings"][0]["message"] == COMMENTS_WARNING)
+        stdout.contains("# inspected 2 (2 ok, 0 failed)"),
+        "{stdout}"
     );
-    assert!(stderr.contains(INSPECT_HINT), "{stderr}");
-
-    // Text and agent: the report says so on stdout.
-    for format in ["text", "agent"] {
-        let (stdout, _) = run(&scenario, &dir, format, &INSPECT, 2);
-        assert!(stdout.contains(INSPECT_NOTE), "-o {format}: {stdout}");
-        assert_eq!(
-            stdout.matches(COMMENTS_WARNING).count(),
-            2,
-            "-o {format}: {stdout}"
-        );
-    }
+    assert!(stdout.contains(INSPECT_TEXT_FOOTER), "{stdout}");
+    assert_eq!(stdout.matches(COMMENTS_WARNING).count(), 2, "{stdout}");
+    assert!(!stderr.contains("results shown"), "{stderr}");
 }
 
 // =============================================================================
@@ -321,19 +307,18 @@ fn get_full_below_or_at_the_cap_shows_the_newest_comments() {
     let scenario = full_scenario(&dir);
 
     for cap in [26, 25] {
-        let (stdout, stderr) = run(&scenario, &dir, "agent", &FULL, cap);
-        assert!(stdout.contains("Comments (25):"), "cap {cap}: {stdout}");
-        assert!(stdout.contains("john.doe: comment 25"), "cap {cap}");
+        let (stdout, stderr) = run(&scenario, &dir, "text", &FULL, cap);
+        assert!(stdout.contains("comments (25):"), "cap {cap}: {stdout}");
+        assert!(
+            stdout.contains("  [2024-01-12 10:00] john.doe:\n    comment 25"),
+            "cap {cap}: {stdout}"
+        );
         assert!(!stderr.contains("results shown"), "cap {cap}: {stderr}");
 
-        let (stdout, stderr) = run(&scenario, &dir, "json", &FULL, cap);
+        let (stdout, stderr) = run(&scenario, &dir, "jsonl", &FULL, cap);
         let full: serde_json::Value = serde_json::from_str(&stdout).unwrap();
         assert_eq!(full["comments"]["items"].as_array().unwrap().len(), 25);
         assert_eq!(full["comments"]["capped"], false, "cap {cap}: {full}");
-        assert!(!stderr.contains("results shown"), "cap {cap}: {stderr}");
-
-        let (stdout, stderr) = run(&scenario, &dir, "text", &FULL, cap);
-        assert!(stdout.contains("Comments (25):"), "cap {cap}: {stdout}");
         assert!(!stderr.contains("results shown"), "cap {cap}: {stderr}");
     }
 }
@@ -342,9 +327,10 @@ fn get_full_below_or_at_the_cap_shows_the_newest_comments() {
 fn get_full_cut_at_the_cap_does_not_call_its_comments_the_newest() {
     let dir = temp_dir();
     let scenario = full_scenario(&dir);
-    let hint = "--all stopped at the 24-result cap)  ·  more exist: raise TRACK_MAX_RESULTS";
+    let stderr_warning = "warning: 24 results shown (cut at TRACK_MAX_RESULTS=24); more exist: raise TRACK_MAX_RESULTS";
 
-    let (stdout, stderr) = run(&scenario, &dir, "agent", &FULL, 24);
+    let (stdout, stderr) = run(&scenario, &dir, "text", &FULL, 24);
+    assert!(stdout.contains("comments (24):"), "{stdout}");
     assert!(
         stdout.contains(
             "# 24 shown, cut at TRACK_MAX_RESULTS=24; more exist: raise TRACK_MAX_RESULTS"
@@ -354,14 +340,9 @@ fn get_full_cut_at_the_cap_does_not_call_its_comments_the_newest() {
     assert!(!stdout.contains("comment 25"), "{stdout}");
     assert!(!stderr.contains("results shown"), "{stderr}");
 
-    let (stdout, stderr) = run(&scenario, &dir, "json", &FULL, 24);
+    let (stdout, stderr) = run(&scenario, &dir, "jsonl", &FULL, 24);
     let full: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(full["comments"]["items"].as_array().unwrap().len(), 24);
     assert_eq!(full["comments"]["capped"], true, "{full}");
-    assert!(stderr.contains(hint), "{stderr}");
-
-    let (stdout, stderr) = run(&scenario, &dir, "text", &FULL, 24);
-    assert!(stdout.contains("Comments (24):"), "{stdout}");
-    assert!(!stdout.contains("comment 25"), "{stdout}");
-    assert!(stderr.contains(hint), "{stderr}");
+    assert!(stderr.contains(stderr_warning), "{stderr}");
 }

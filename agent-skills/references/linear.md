@@ -45,5 +45,5 @@ track -b lin i s "project: ORE label: Bug assignee: me"
 
 - Linear teams map to `track` projects (`ORE-123`).
 - Native Linear Project maps via `--field "Project=Track CLI"` or `linear.default_linear_project`.
-- Unknown labels on create/update are rejected; inspect valid labels/states via `track -o json p f ORE` or `track prime`.
+- Unknown labels on create/update are rejected; inspect valid labels/states via `track -o jsonl p f ORE` or `track prime`.
 - Settable attributes: `Project` (plus core flags `--status`/`--stage`, `--priority`, `--assignee`, `--label`, `--milestone`, `--parent`).

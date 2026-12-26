@@ -8,7 +8,7 @@ Read to understand the v4 2-file flat JSON cache, read-through lookups, `track p
 track cache refresh [--if-stale 24h]   # Fetch cacheable metadata
 track cache status                     # Freshness, version, scope, counts
 track cache show                       # Display cached snapshot & recent items
-track -o json cache show               # JSON format
+track -o jsonl cache show              # JSONL format (1 compact JSON line)
 track cache path                       # Cache directory location
 ```
 
@@ -35,17 +35,17 @@ Commands that need a project key or schema for validation/coercion read from `sn
 `track prime` runs **completely offline** from `snapshot.json` and `runtime.json` (zero network/TLS initialization). It prints:
 - Backend status field name, states (`[stage]`, `*` / default marks), priorities, kinds, required fields, enum values, assignable users, labels, link types, `-T` templates, and recent items.
 - Diagnostics for `usable`, `stale`, `scope_mismatch`, `incompatible_version`, and `missing` cache states.
-- Use `track prime --hook=<agent>` (`orek|claude|codex|cursor|antigravity|gemini`) in session-start hooks; `-o json` emits structured `PrimeContext`.
+- Use `track prime --hook=<agent>` (`orek|claude|codex|cursor|antigravity|gemini`) in session-start hooks; `-o jsonl` emits structured `PrimeContext` on a single JSON line.
 
 ## Context Command (`track context`)
 
 ```bash
 track context [--project PROJ] [--refresh] [--include-issues] [--issue-limit 10]
-track -o json context
-track -o text context --include-issues
+track -o jsonl context
+track context --include-issues
 ```
 
-JSON output includes `generated_at`, `cache_updated_at`, `cache_age_seconds`, `stale`, `backend`, `base_url`, `default_project`, `current_user`, `projects`, `schemas`, `labels`, `link_types`, `query_templates`, `recent_items`, optional `docs`, and optional `items` (fetched via portable `FilterSpec { stages_not_in: [done, canceled] }` when `--include-issues` is set).
+JSONL output (`-o jsonl`) emits a 1-line object with `generated_at`, `cache_updated_at`, `cache_age_seconds`, `stale`, `backend`, `base_url`, `default_project`, `current_user`, `projects`, `schemas`, `labels`, `link_types`, `query_templates`, `recent_items`, optional `docs`, and optional `items` (fetched via portable `FilterSpec { stages_not_in: [done, canceled] }` when `--include-issues` is set).
 
 ## Mock Mode & `track-agent` Evaluation
 

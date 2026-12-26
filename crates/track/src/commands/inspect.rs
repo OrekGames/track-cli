@@ -14,7 +14,7 @@ use crate::app::{
 use crate::cli::IssueInspectArgs;
 use crate::domain::PageReq;
 use crate::errors::{CliCode, CliError};
-use crate::output::{Displayable, Presenter, capped_hint};
+use crate::output::{Presenter, clean_inline, format_work_item_detail};
 
 const DEFAULT_QUERY_LIMIT: usize = 20;
 
@@ -30,19 +30,6 @@ struct JsonlFailure<'a> {
     success: bool,
     #[serde(flatten)]
     error: &'a InspectError,
-}
-
-#[derive(Serialize)]
-struct InspectJsonReport<'a> {
-    total: usize,
-    succeeded: usize,
-    failed: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    query_total: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    capped_at: Option<usize>,
-    items: Vec<&'a InspectItem>,
-    errors: Vec<&'a InspectError>,
 }
 
 pub fn handle_inspect(
@@ -103,9 +90,7 @@ pub fn handle_inspect(
         InspectSelector::Keys(keys)
     };
 
-    let stream_jsonl = args.jsonl;
-
-    if stream_jsonl {
+    if presenter.is_json() {
         let stdout = std::io::stdout();
         let mut writer = BufWriter::new(stdout.lock());
         let mut write_err: Option<anyhow::Error> = None;
@@ -170,7 +155,10 @@ pub fn handle_inspect(
         }
 
         if let Some(cap) = summary.capped_at {
-            eprintln!("{}", capped_hint(summary.total, cap, true));
+            eprintln!(
+                "warning: {} results shown (cut at TRACK_MAX_RESULTS={cap}); more exist: narrow the query or raise TRACK_MAX_RESULTS",
+                summary.total
+            );
         }
         if args.strict && summary.failed > 0 {
             return Err(strict_inspect_error(
@@ -185,39 +173,14 @@ pub fn handle_inspect(
 
     let report = ctx.items().inspect(selector, includes, get_max_results())?;
 
-    if presenter.is_json() {
-        let mut items = Vec::new();
-        let mut errors = Vec::new();
-        for outcome in &report.outcomes {
-            match outcome {
-                InspectOutcome::Success(item) => items.push(item.as_ref()),
-                InspectOutcome::Failure(err) => errors.push(err),
-            }
-        }
-        let payload = InspectJsonReport {
-            total: report.total,
-            succeeded: report.succeeded,
-            failed: report.failed,
-            query_total: report.query_total,
-            capped_at: report.capped_at,
-            items,
-            errors,
-        };
-        presenter.render_json(&payload)?;
-        if let Some(cap) = report.capped_at {
-            eprintln!("{}", capped_hint(report.total, cap, true));
-        }
-    } else {
-        render_text_report(
-            &report.outcomes,
-            report.total,
-            report.succeeded,
-            report.failed,
-            report.query_total,
-            report.capped_at,
-            presenter,
-        )?;
-    }
+    render_text_report(
+        &report.outcomes,
+        report.total,
+        report.succeeded,
+        report.failed,
+        report.capped_at,
+        presenter,
+    )?;
 
     if args.strict && report.failed > 0 {
         let first_error = report.outcomes.iter().find_map(|o| match o {
@@ -296,77 +259,45 @@ fn render_text_report(
     total: usize,
     succeeded: usize,
     failed: usize,
-    query_total: Option<u64>,
     capped_at: Option<usize>,
     presenter: &Presenter<'_>,
 ) -> Result<()> {
-    let mut sections = Vec::new();
+    let mut blocks = Vec::with_capacity(outcomes.len());
     for outcome in outcomes {
         match outcome {
             InspectOutcome::Success(inspected) => {
-                let mut block = if presenter.is_agent() {
-                    inspected.item.display_agent()
-                } else {
-                    inspected.item.display()
-                };
-                if let Some(rels) = &inspected.relations
-                    && !rels.is_empty()
-                {
-                    let summary: Vec<String> = rels
-                        .iter()
-                        .map(|r| format!("{} -> {}", r.kind, r.target_key))
-                        .collect();
-                    block.push_str(&format!("\nrelations: {}", summary.join(", ")));
-                }
-                if let Some(subs) = &inspected.subtasks
-                    && !subs.is_empty()
-                {
-                    let summary: Vec<&str> = subs.iter().map(|s| s.target_key.as_str()).collect();
-                    block.push_str(&format!("\nsubtasks: {}", summary.join(", ")));
-                }
-                if let Some(comments) = &inspected.comments
-                    && !comments.is_empty()
-                {
-                    block.push_str(&format!("\ncomments ({}):", comments.len()));
-                    for c in comments {
-                        let rendered = if presenter.is_agent() {
-                            c.display_agent()
-                        } else {
-                            c.display()
-                        };
-                        block.push_str(&format!("\n  {rendered}"));
-                    }
-                }
-                if let Some(history) = &inspected.history
-                    && !history.is_empty()
-                {
-                    block.push_str(&format!("\nhistory ({}):", history.len()));
-                    for h in history {
-                        block.push_str(&format!("\n  {}", h.display()));
-                    }
-                }
-                for w in &inspected.warnings {
-                    block.push_str(&format!("\nwarning ({}): {}", w.include, w.message));
-                }
-                sections.push(block);
+                blocks.push(format_work_item_detail(
+                    &inspected.item,
+                    inspected.relations.as_deref(),
+                    inspected.subtasks.as_deref(),
+                    inspected.comments.as_deref(),
+                    inspected.history.as_deref(),
+                    &inspected.warnings,
+                ));
             }
             InspectOutcome::Failure(err) => {
                 let code = err.code.map(|c| format!(" [{c}]")).unwrap_or_default();
-                sections.push(format!("ERROR {}{code}: {}", err.key, err.error));
+                blocks.push(format!(
+                    "ERROR {}{code}: {}",
+                    clean_inline(&err.key),
+                    clean_inline(&err.error)
+                ));
             }
         }
     }
 
-    let mut footer = format!("# inspected {total} ({succeeded} ok, {failed} failed)");
-    if let Some(qt) = query_total {
-        footer.push_str(&format!(" of {qt} matching"));
+    let mut out = blocks.join("\n---\n");
+    if !out.is_empty() {
+        out.push('\n');
     }
+    out.push_str(&format!(
+        "# inspected {total} ({succeeded} ok, {failed} failed)"
+    ));
     if let Some(cap) = capped_at {
-        footer.push_str(&format!(" [capped at TRACK_MAX_RESULTS={cap}]"));
+        out.push_str(&format!(
+            "\n# cut at TRACK_MAX_RESULTS={cap}; more exist: narrow the query or raise TRACK_MAX_RESULTS"
+        ));
     }
-    sections.push(footer);
 
-    presenter
-        .render_text(&sections.join("\n\n"))
-        .map_err(|e| anyhow!("{e}"))
+    presenter.render_text(&out).map_err(|e| anyhow!("{e}"))
 }

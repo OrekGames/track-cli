@@ -1,12 +1,11 @@
 //! Bundle administration command handlers (optional `SchemaAdminPort`).
 
 use anyhow::{Context, Result, anyhow};
-use colored::Colorize;
 
 use crate::app::AppContext;
 use crate::cli::BundleCommands;
 use crate::domain::{BundleType, CreateBundle, CreateBundleValue};
-use crate::output::Presenter;
+use crate::output::{Presenter, clean_inline};
 use crate::ports::SnapshotLoad;
 
 pub fn handle_bundle(
@@ -24,23 +23,7 @@ pub fn handle_bundle(
                 )
             })?;
             let bundles = admin.list_bundles(bt).context("Failed to list bundles")?;
-            if presenter.is_json() {
-                presenter.render_json(&bundles)
-            } else if bundles.is_empty() {
-                presenter.render_text(&format!("No {bundle_type} bundles found.\n"))
-            } else {
-                let mut out = String::new();
-                for bundle in bundles {
-                    out.push_str(&format!("{} ({})\n", bundle.name, bundle.id));
-                    if !bundle.values.is_empty() {
-                        let names: Vec<&str> =
-                            bundle.values.iter().map(|v| v.name.as_str()).collect();
-                        out.push_str(&format!("  Values: {}\n", names.join(", ")));
-                    }
-                    out.push('\n');
-                }
-                presenter.render_text(&out)
-            }
+            presenter.render_list(&bundles)
         }
         BundleCommands::Create {
             name,
@@ -59,7 +42,16 @@ pub fn handle_bundle(
             let bundle = admin
                 .create_bundle(&cmd)
                 .context("Failed to create bundle")?;
-            presenter.render_item(&bundle)
+            if presenter.is_json() {
+                presenter.render_json(&bundle)
+            } else {
+                presenter.render_text(&format!(
+                    "created bundle {} | id: {} | type: {}",
+                    clean_inline(&bundle.name),
+                    clean_inline(&bundle.id),
+                    clean_inline(&bundle.bundle_type)
+                ))
+            }
         }
         BundleCommands::AddValue {
             bundle_id,
@@ -82,15 +74,16 @@ pub fn handle_bundle(
             invalidate_all_cached_schemas(ctx);
             if presenter.is_json() {
                 presenter.render_json(&created)
-            } else if let Some(first) = created.first() {
-                presenter.render_text(&format!(
-                    "{} Added value '{}' to bundle (id: {})\n",
-                    "✓".green().bold(),
-                    first.name.cyan(),
-                    first.id
-                ))
             } else {
-                Ok(())
+                let added = created
+                    .first()
+                    .map(|v| v.name.as_str())
+                    .unwrap_or(value.as_str());
+                presenter.render_text(&format!(
+                    "updated bundle {} | added: {}",
+                    clean_inline(bundle_id),
+                    clean_inline(added)
+                ))
             }
         }
     }

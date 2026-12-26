@@ -102,11 +102,11 @@ track i u PROJ-123 --priority High             # Update
 track wiki list -p PROJ                        # List wiki pages in a project
 ```
 
-Output defaults to compact `agent` text (no color, explicit completeness footers). Pass `-o text` (or set `TRACK_OUTPUT=text`) for human-oriented colored output, or `-o json` / `-o jsonl` for machine-readable output:
+Output defaults to token-efficient compact plain text (`-o text` or `TRACK_OUTPUT=text`: uncolored TSV lists, lowercase `fields:`/`meta:` details, 1-line receipts, and explicit completeness footers). Pass `-o jsonl` (or set `TRACK_OUTPUT=jsonl`) for compact JSON Lines (one JSON object per line, trimmable with `--select`):
 
 ```bash
-track -o text PROJ-123
-track -o json PROJ-123
+track PROJ-123                # Compact plain text (default, -o text)
+track -o jsonl PROJ-123       # Compact JSON Lines (1 JSON object per line)
 ```
 
 Search queries use each service's own syntax; see

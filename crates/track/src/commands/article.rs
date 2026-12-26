@@ -2,7 +2,6 @@
 //! optional `KnowledgePort` and `DocAttachmentPort`.
 
 use anyhow::{Context, Result, anyhow};
-use colored::Colorize;
 use serde::Serialize;
 
 use crate::adapters::http::get_max_results;
@@ -14,7 +13,7 @@ use crate::domain::{
     BodyPatch, CreateDoc, DocPatch, Document, LabelPatch, PageReq, Patch, fetch_cursor_pages,
 };
 use crate::errors::CliError;
-use crate::output::{Fetched, PageTotal, Presenter};
+use crate::output::{Fetched, PageTotal, Presenter, clean_inline};
 
 pub fn handle_article(
     ctx: &AppContext<'_>,
@@ -46,7 +45,6 @@ pub fn handle_article(
                     Ok((page.items, page.next_cursor))
                 })
                 .context("Failed to list documents")?;
-                presenter.progress(&format!("Fetched {} documents", capped.items.len()));
                 let fetched = Fetched::from_all(Some(&capped));
                 (capped.items, None, None, fetched)
             } else if cursor.is_some() {
@@ -65,7 +63,7 @@ pub fn handle_article(
             };
 
             let shown = docs.len();
-            presenter.render_list(&docs)?;
+            presenter.render_rows(&docs)?;
             presenter.render_page_hint(
                 shown,
                 *limit,
@@ -92,7 +90,6 @@ pub fn handle_article(
                     Ok((page.items, page.next_cursor))
                 })
                 .with_context(|| format!("Failed to search documents with query '{query}'"))?;
-                presenter.progress(&format!("Fetched {} documents", capped.items.len()));
                 let fetched = Fetched::from_all(Some(&capped));
                 (capped.items, None, None, fetched)
             } else if cursor.is_some() {
@@ -110,7 +107,7 @@ pub fn handle_article(
             };
 
             let shown = docs.len();
-            presenter.render_list(&docs)?;
+            presenter.render_rows(&docs)?;
             presenter.render_page_hint(
                 shown,
                 *limit,
@@ -132,7 +129,7 @@ pub fn handle_article(
                     "message": "Document deleted",
                 }))
             } else {
-                presenter.render_text(&format!("Document {} deleted.\n", id.cyan().bold()))
+                presenter.render_text(&format!("deleted {}", clean_inline(id)))
             }
         }
         ArticleCommands::Tree { id } => handle_tree(kb, id, presenter),
@@ -147,18 +144,17 @@ pub fn handle_article(
             let doc = kb
                 .move_doc(id, parent.as_deref())
                 .with_context(|| format!("Failed to move document '{id}'"))?;
-            if !presenter.is_json() {
-                match parent {
-                    Some(p) => presenter.render_text(&format!(
-                        "Document {} moved to parent {}.\n",
-                        id.cyan().bold(),
-                        p.cyan()
-                    ))?,
-                    None => presenter
-                        .render_text(&format!("Document {} moved to root.\n", id.cyan().bold()))?,
-                }
+            if presenter.is_json() {
+                presenter.render_json(&doc)
+            } else {
+                let new_parent = parent.as_deref().unwrap_or("root");
+                presenter.render_text(&format!(
+                    "moved {}  {} | parent: {}",
+                    clean_inline(&doc.key),
+                    clean_inline(&doc.title),
+                    clean_inline(new_parent)
+                ))
             }
-            presenter.render_item(&doc)
         }
         ArticleCommands::Attachments { id } => {
             let attachments_port = ctx.require_doc_attachments()?;
@@ -195,7 +191,7 @@ pub fn handle_article(
                 (page.items, page.next_cursor, page.total, Fetched::Page)
             };
             let shown = comments.len();
-            presenter.render_list(&comments)?;
+            presenter.render_rows(&comments)?;
             if *all {
                 presenter.render_cap_notice(shown, fetched);
             } else {
@@ -237,7 +233,16 @@ fn handle_create(
         labels: args.labels.clone(),
     };
     let doc = kb.create_doc(&cmd).context("Failed to create document")?;
-    presenter.render_item(&doc)
+    if presenter.is_json() {
+        presenter.render_json(&doc)
+    } else {
+        presenter.render_text(&format!(
+            "created {}  {} | project: {}",
+            clean_inline(&doc.key),
+            clean_inline(&doc.title),
+            clean_inline(&doc.project.key)
+        ))
+    }
 }
 
 fn handle_update(
@@ -280,7 +285,16 @@ fn handle_update(
     let doc = kb
         .patch_doc(&args.id, &patch)
         .with_context(|| format!("Failed to update document '{}'", args.id))?;
-    presenter.render_item(&doc)
+    if presenter.is_json() {
+        presenter.render_json(&doc)
+    } else {
+        presenter.render_text(&format!(
+            "updated {}  {} | project: {}",
+            clean_inline(&doc.key),
+            clean_inline(&doc.title),
+            clean_inline(&doc.project.key)
+        ))
+    }
 }
 
 fn handle_tree(
@@ -307,15 +321,19 @@ fn handle_tree(
         })
     } else {
         let mut out = format!(
-            "{} - {}\n",
-            parent.key.cyan().bold(),
-            parent.title.white().bold()
+            "{}  {}\n",
+            clean_inline(&parent.key),
+            clean_inline(&parent.title)
         );
         for child in &children {
-            out.push_str(&format!("  {} - {}\n", child.key.cyan(), child.title));
+            out.push_str(&format!(
+                "  {}  {}\n",
+                clean_inline(&child.key),
+                clean_inline(&child.title)
+            ));
         }
         if children.is_empty() {
-            out.push_str(&format!("  {}\n", "(no children)".dimmed()));
+            out.push_str("  (no children)\n");
         }
         presenter.render_text(&out)
     }
@@ -366,7 +384,22 @@ fn handle_comment(
     let comment = kb
         .add_doc_comment(&args.id, &body)
         .with_context(|| format!("Failed to add comment to document '{}'", args.id))?;
-    presenter.render_item(&comment)
+    if presenter.is_json() {
+        presenter.render_json(&comment)
+    } else {
+        let author = comment
+            .author
+            .as_ref()
+            .map(|a| clean_inline(&a.handle))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        presenter.render_text(&format!(
+            "commented {} | id: {} | author: {author} | chars: {}",
+            clean_inline(&args.id),
+            clean_inline(&comment.id),
+            comment.body.chars().count()
+        ))
+    }
 }
 
 fn fetch_offset_docs<F>(

@@ -214,15 +214,9 @@ fn installed_skills_json(installed: &[(String, PathBuf)]) -> serde_json::Value {
 }
 
 fn format_installed_skills(installed: &[(String, PathBuf)]) -> String {
-    use colored::Colorize;
     let mut out = String::new();
     for (tool, path) in installed {
-        out.push_str(&format!(
-            "{} {} skill: {}\n",
-            "Installed".green(),
-            tool,
-            path.display()
-        ));
+        out.push_str(&format!("Installed {tool} skill: {}\n", path.display()));
     }
     out
 }
@@ -460,8 +454,6 @@ fn create_config_and_finish(
     validated_project: Option<InitProject>,
     presenter: &Presenter<'_>,
 ) -> Result<()> {
-    use colored::Colorize;
-
     let mut cfg = Config {
         backend: Some(backend),
         url: Some(url.to_string()),
@@ -573,46 +565,24 @@ fn create_config_and_finish(
         if let Some(installed) = &installed_skills {
             out.push_str(&format_installed_skills(installed));
         }
-        let tag = if global {
-            "[global]".yellow().to_string()
-        } else {
-            "[project]".cyan().to_string()
-        };
+        let tag = if global { "[global]" } else { "[project]" };
         out.push_str(&format!(
-            "{tag} {} {}\n",
-            "Created config:".green(),
+            "{tag} Created config: {}\n",
             config_path.display()
         ));
         if let Some(guide) = &guide_path {
-            out.push_str(&format!(
-                "{tag} {} {}\n",
-                "Created agent guide:".green(),
-                guide.display()
-            ));
+            out.push_str(&format!("{tag} Created agent guide: {}\n", guide.display()));
         }
         if let Some(gitignore) = &gitignore_path {
             out.push_str(&format!(
-                "{tag} {} {}\n",
-                "Updated .gitignore:".green(),
+                "{tag} Updated .gitignore: {}\n",
                 gitignore.display()
             ));
         }
-        out.push_str(&format!(
-            "  {}: {}\n",
-            "Backend".dimmed(),
-            backend.to_string().cyan().bold()
-        ));
+        out.push_str(&format!("  Backend: {backend}\n"));
         if let Some(project) = &validated_project {
-            out.push_str(&format!(
-                "  {}: {}\n",
-                "Project".dimmed(),
-                project.display_name().cyan().bold()
-            ));
+            out.push_str(&format!("  Project: {}\n", project.display_name()));
         }
-        out.push_str(&format!(
-            "\n{}\n",
-            "You can now use track commands without --url, --token, and -b flags.".dimmed()
-        ));
         presenter.render_text(&out)
     }
 }

@@ -86,7 +86,6 @@ impl RunSetup {
             let _ = std::fs::write(&config_path, "");
         }
         let track_env = track_env(
-            context,
             cache_dir,
             Some(&config_path),
             &scenario.scenario.backend,
@@ -121,11 +120,9 @@ impl RunSetup {
 
 /// Environment a `track` command of a run gets beyond the mock directory:
 /// the run's private cache and empty config file so host state cannot leak in,
-/// `TRACKER_BACKEND` when the scenario targets a specific backend,
-/// `TRACKER_DEFAULT_PROJECT` whenever the scenario sets one, and
-/// `TRACK_OUTPUT=agent` when simulating the session hook.
+/// `TRACKER_BACKEND` when the scenario targets a specific backend, and
+/// `TRACKER_DEFAULT_PROJECT` whenever the scenario sets one.
 fn track_env(
-    context: ContextMode,
     cache_dir: &Path,
     config_path: Option<&Path>,
     backend: &str,
@@ -140,9 +137,6 @@ fn track_env(
     }
     if let Some(project) = default_project {
         env.push(("TRACKER_DEFAULT_PROJECT", project.to_string()));
-    }
-    if context == ContextMode::Prime {
-        env.push(("TRACK_OUTPUT", "agent".to_string()));
     }
     env
 }
@@ -499,13 +493,7 @@ default_project = "{default_project}"
         let cache = Path::new("/tmp/run-cache");
         let cfg = Path::new("/tmp/run-cache/track.toml");
         assert_eq!(
-            track_env(
-                ContextMode::Skill,
-                cache,
-                Some(cfg),
-                "youtrack",
-                Some("DEMO")
-            ),
+            track_env(cache, Some(cfg), "youtrack", Some("DEMO")),
             vec![
                 ("TRACK_CACHE_DIR", "/tmp/run-cache".to_string()),
                 ("TRACKER_CONFIG", "/tmp/run-cache/track.toml".to_string()),
@@ -514,20 +502,18 @@ default_project = "{default_project}"
             ]
         );
         assert_eq!(
-            track_env(ContextMode::Prime, cache, Some(cfg), "any", Some("DEMO")),
+            track_env(cache, Some(cfg), "any", Some("DEMO")),
             vec![
                 ("TRACK_CACHE_DIR", "/tmp/run-cache".to_string()),
                 ("TRACKER_CONFIG", "/tmp/run-cache/track.toml".to_string()),
                 ("TRACKER_DEFAULT_PROJECT", "DEMO".to_string()),
-                ("TRACK_OUTPUT", "agent".to_string()),
             ]
         );
         assert_eq!(
-            track_env(ContextMode::Prime, cache, Some(cfg), "any", None),
+            track_env(cache, Some(cfg), "any", None),
             vec![
                 ("TRACK_CACHE_DIR", "/tmp/run-cache".to_string()),
                 ("TRACKER_CONFIG", "/tmp/run-cache/track.toml".to_string()),
-                ("TRACK_OUTPUT", "agent".to_string()),
             ]
         );
     }
@@ -599,7 +585,6 @@ default_project = "{default_project}"
         assert_eq!(
             skill.track_env,
             track_env(
-                ContextMode::Skill,
                 dir.path(),
                 Some(&dir.path().join("track.toml")),
                 "youtrack",
@@ -617,6 +602,8 @@ default_project = "{default_project}"
         let scenario = scenario("youtrack", "DEMO");
         let prompt = build_system_prompt(&scenario, "");
         assert!(!prompt.contains("-o json"));
+        assert!(!prompt.contains("-o jsonl"));
+        assert!(!prompt.contains("-o agent"));
     }
 
     #[test]

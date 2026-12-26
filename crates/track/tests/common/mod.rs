@@ -300,6 +300,29 @@ pub fn parse_json_bytes(bytes: &[u8]) -> Value {
     })
 }
 
+/// Non-empty lines of `output.stdout` parsed as JSONL objects/values.
+pub fn parse_jsonl_stdout(output: &Output) -> Vec<Value> {
+    parse_jsonl_bytes(&output.stdout)
+}
+
+/// Non-empty lines of `bytes` parsed as JSONL objects/values. Panics with line
+/// number and text if any non-empty line is not valid JSON.
+pub fn parse_jsonl_bytes(bytes: &[u8]) -> Vec<Value> {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(idx, line)| {
+            serde_json::from_str(line).unwrap_or_else(|e| {
+                panic!(
+                    "line {} is not valid JSONL ({e}): {line}\nfull output:\n{text}",
+                    idx + 1
+                )
+            })
+        })
+        .collect()
+}
+
 /// Run `cmd`, which must succeed, and return its stdout.
 pub fn stdout_of(cmd: &mut Command) -> String {
     let output = cmd.output().unwrap();
@@ -360,7 +383,7 @@ pub fn attachment_file(backend: &str, prefix: &str) -> PathBuf {
 }
 
 /// [`track`] against a live backend: `-b backend` when one is given (without
-/// one, the config's default backend), `-o json` when `json`, the live config,
+/// one, the config's default backend), `-o jsonl` when `json`, the live config,
 /// and a 30-second timeout.
 pub fn track_live(backend: Option<&str>, json: bool) -> Command {
     let mut cmd = track();
@@ -368,7 +391,7 @@ pub fn track_live(backend: Option<&str>, json: bool) -> Command {
         cmd.args(["-b", backend]);
     }
     if json {
-        cmd.args(["-o", "json"]);
+        cmd.args(["-o", "jsonl"]);
     }
     cmd.arg("--config")
         .arg(live_config_path())

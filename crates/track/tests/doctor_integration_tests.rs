@@ -13,7 +13,7 @@ use common::{copy_scenario, temp_dir, track_in, track_mock};
 
 fn doctor_json(dir: &Path, scenario: &Path, extra_args: &[&str]) -> serde_json::Value {
     let mut cmd = track_mock(dir, scenario);
-    cmd.args(["-o", "json", "doctor"]).args(extra_args);
+    cmd.args(["-o", "jsonl", "doctor"]).args(extra_args);
     let output = cmd.output().unwrap();
     assert!(
         output.status.success(),
@@ -155,7 +155,7 @@ project_id = "123"
 
     let output = track_in(&dir)
         .env("TRACK_MOCK_DIR", scenario.to_str().unwrap())
-        .args(["-o", "json", "doctor", "--all-backends"])
+        .args(["-o", "jsonl", "doctor", "--all-backends"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -206,7 +206,7 @@ project_id = "123"
             "--token",
             "override-token",
         ])
-        .args(["-o", "json", "doctor", "--all-backends"])
+        .args(["-o", "jsonl", "doctor", "--all-backends"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -243,7 +243,7 @@ token = "yt-token"
             "--token",
             "gl-token",
         ])
-        .args(["-o", "json", "doctor", "--all-backends"])
+        .args(["-o", "jsonl", "doctor", "--all-backends"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -280,7 +280,7 @@ project_id = "123"
         .env("TRACK_MOCK_DIR", scenario.to_str().unwrap())
         .arg("--config")
         .arg(&config_path)
-        .args(["-o", "json", "doctor"])
+        .args(["-o", "jsonl", "doctor"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -309,7 +309,7 @@ token = "gl-token"
     let output = track_in(&dir)
         .env("TRACK_MOCK_DIR", scenario.to_str().unwrap())
         .env("GITLAB_PROJECT_ID", "123")
-        .args(["-o", "json", "doctor"])
+        .args(["-o", "jsonl", "doctor"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -328,7 +328,7 @@ fn doctor_invalid_config_fails_only_under_strict() {
     let dir = temp_dir();
 
     let output = track_in(&dir)
-        .args(["-o", "json", "doctor"])
+        .args(["-o", "jsonl", "doctor"])
         .output()
         .unwrap();
     assert!(
@@ -369,14 +369,22 @@ fn doctor_text_output_lists_checks() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
 
-    track_mock(&dir, &scenario)
+    let output = track_mock(&dir, &scenario)
         .args(["doctor", "--write-check"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("youtrack"))
-        .stdout(predicate::str::contains("auth_connectivity"))
-        .stdout(predicate::str::contains("item_search"))
-        .stdout(predicate::str::contains("write_validation"));
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("backend: youtrack [degraded]"), "{stdout}");
+    assert!(stdout.contains("  ok   auth_connectivity"), "{stdout}");
+    assert!(stdout.contains("  ok   item_search"), "{stdout}");
+    assert!(stdout.contains("  ok   write_validation"), "{stdout}");
+    assert!(stdout.contains("# summary: 1 checked"), "{stdout}");
+    assert!(!stdout.contains('\u{1b}'), "no ANSI colors: {stdout:?}");
+    assert!(
+        !stdout.contains('✓') && !stdout.contains('⚠'),
+        "no unicode glyphs: {stdout}"
+    );
 }
 
 #[test]

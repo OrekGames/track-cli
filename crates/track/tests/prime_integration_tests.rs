@@ -164,14 +164,14 @@ fn prime_prints_the_project_briefing_offline() {
         stdout.len()
     );
 
-    // Fast-path `track prime` also honors TRACK_OUTPUT=json and TRACK_OUTPUT=text.
+    // Fast-path `track prime` also honors TRACK_OUTPUT=jsonl and TRACK_OUTPUT=text.
     let json: Value = serde_json::from_str(&stdout_of(
-        track_in(&dir).env("TRACK_OUTPUT", "json").arg("prime"),
+        track_in(&dir).env("TRACK_OUTPUT", "jsonl").arg("prime"),
     ))
     .unwrap();
     assert_eq!(json["backend"], "youtrack");
     let text = stdout_of(track_in(&dir).env("TRACK_OUTPUT", "text").arg("prime"));
-    assert!(text.starts_with("track prime: youtrack"), "{text}");
+    assert_eq!(text, stdout);
 }
 
 #[test]
@@ -180,7 +180,7 @@ fn prime_json_carries_the_same_facts() {
     write_project_config(&dir);
     seed_cache(&dir, "youtrack", &hours_ago(2));
 
-    let stdout = stdout_of(track_in(&dir).args(["-o", "json", "prime"]));
+    let stdout = stdout_of(track_in(&dir).args(["-o", "jsonl", "prime"]));
     let json: Value = serde_json::from_str(&stdout).unwrap();
 
     assert_eq!(json["backend"], "youtrack");
@@ -200,7 +200,7 @@ fn prime_caps_long_field_value_lists() {
     write_project_config(&dir);
     seed_cache(&dir, "youtrack", &hours_ago(1));
 
-    let stdout = stdout_of(track_in(&dir).args(["-o", "json", "prime", "--max-values", "2"]));
+    let stdout = stdout_of(track_in(&dir).args(["-o", "jsonl", "prime", "--max-values", "2"]));
     let json: Value = serde_json::from_str(&stdout).unwrap();
     let comp = json["projects"][0]["fields"]
         .as_array()
@@ -276,7 +276,7 @@ fn prime_does_not_present_a_cache_written_for_another_instance() {
     assert!(!stdout.contains("jdoe"), "{stdout}");
 
     let json: Value =
-        serde_json::from_str(&stdout_of(track_in(&dir).args(["-o", "json", "prime"]))).unwrap();
+        serde_json::from_str(&stdout_of(track_in(&dir).args(["-o", "jsonl", "prime"]))).unwrap();
     assert_eq!(json["base_url"], "https://yt.example.com");
     assert_eq!(json["cache_status"]["status"], "scope_mismatch");
     assert!(json.get("cache_updated_at").is_none(), "{json}");
@@ -295,7 +295,7 @@ fn prime_reports_incompatible_cache_version() {
     .unwrap();
 
     let json: Value =
-        serde_json::from_str(&stdout_of(track_in(&dir).args(["-o", "json", "prime"]))).unwrap();
+        serde_json::from_str(&stdout_of(track_in(&dir).args(["-o", "jsonl", "prime"]))).unwrap();
     assert_eq!(json["cache_status"]["status"], "incompatible_version");
 
     let text = stdout_of(track_in(&dir).arg("prime"));
@@ -415,7 +415,7 @@ fn prime_hook_speaks_each_agents_protocol() {
     }
     let cursor: Value =
         serde_json::from_str(&stdout_of(track_in(&dir).args(["prime", "--hook=cursor"]))).unwrap();
-    assert_eq!(cursor["env"]["TRACK_OUTPUT"], "agent");
+    assert!(cursor.get("env").is_none(), "{cursor}");
 
     track_in(&dir)
         .args(["prime", "--hook=nope"])
@@ -494,23 +494,18 @@ fn a_claude_hook_run_by_cursor_defers_to_cursors_own_hook() {
 }
 
 #[test]
-fn the_claude_hook_sets_agent_output_for_the_session() {
+fn the_claude_hook_does_not_write_claude_env_file() {
     let dir = temp_dir();
     write_project_config(&dir);
     seed_cache(&dir, "youtrack", &hours_ago(1));
     let env_file = dir.join("claude-env.sh");
 
-    for _ in 0..2 {
-        track_in(&dir)
-            .env("CLAUDE_ENV_FILE", &env_file)
-            .args(["prime", "--hook"])
-            .assert()
-            .success();
-    }
-    assert_eq!(
-        fs::read_to_string(&env_file).unwrap(),
-        "export TRACK_OUTPUT=agent\n"
-    );
+    track_in(&dir)
+        .env("CLAUDE_ENV_FILE", &env_file)
+        .args(["prime", "--hook"])
+        .assert()
+        .success();
+    assert!(!env_file.exists());
 }
 
 #[test]
@@ -522,7 +517,7 @@ fn hook_tests_never_write_to_the_session_running_them() {
 
     let mut cmd = cargo_bin_cmd!("track");
     cmd.env("CLAUDE_ENV_FILE", &live_session_file)
-        .env("TRACK_OUTPUT", "json");
+        .env("TRACK_OUTPUT", "jsonl");
     isolate(&mut cmd)
         .current_dir(&dir)
         .env("HOME", &dir)
@@ -582,7 +577,7 @@ fn context_reports_how_old_its_data_is() {
     write_project_config(&dir);
     seed_cache(&dir, "youtrack", &hours_ago(72));
 
-    let stdout = stdout_of(track_in(&dir).args(["-o", "json", "context"]));
+    let stdout = stdout_of(track_in(&dir).args(["-o", "jsonl", "context"]));
     let json: Value = serde_json::from_str(&stdout).unwrap();
 
     assert_eq!(json["stale"], true);
@@ -600,21 +595,20 @@ fn context_lists_cached_project_schema_states() {
     write_project_config(&dir);
     seed_cache(&dir, "youtrack", &hours_ago(1));
 
-    let stdout = stdout_of(track_in(&dir).args(["-o", "json", "context"]));
+    let stdout = stdout_of(track_in(&dir).args(["-o", "jsonl", "context"]));
     let json: Value = serde_json::from_str(&stdout).unwrap();
 
     let schema = &json["schemas"]["DEMO"];
     assert_eq!(schema["status_field_name"], "Stage");
     assert_eq!(schema["states"].as_array().unwrap().len(), 3);
 
-    let agent = stdout_of(track_in(&dir).arg("context"));
-    assert!(agent.contains("DEMO"), "{agent}");
+    let default_out = stdout_of(track_in(&dir).arg("context"));
+    assert!(default_out.contains("DEMO"), "{default_out}");
     assert!(
-        agent.contains("Stage: Backlog [todo], Develop [in_progress], Done* [done]"),
-        "{agent}"
+        default_out.contains("Stage: Backlog [todo], Develop [in_progress], Done* [done]"),
+        "{default_out}"
     );
 
     let text = stdout_of(track_in(&dir).args(["-o", "text", "context"]));
-    assert!(text.contains("DEMO"), "{text}");
-    assert!(text.contains("Backlog, Develop, Done"), "{text}");
+    assert_eq!(default_out, text);
 }

@@ -63,7 +63,9 @@ fn test_issue_update_verification_warning() {
         .env("TRACKER_URL", format!("http://127.0.0.1:{port}"))
         .assert()
         .success()
-        .stderr(predicate::str::contains("⚠ Warning:"))
+        .stderr(predicate::str::contains("warning: "))
+        .stderr(predicate::str::contains("⚠").not())
+        .stderr(predicate::str::contains("\x1b").not())
         .stderr(predicate::str::contains("New Summary"))
         .stderr(predicate::str::contains("Old Summary"));
 }
@@ -88,7 +90,9 @@ fn test_issue_create_verification_warning() {
         .env("TRACKER_URL", format!("http://127.0.0.1:{port}"))
         .assert()
         .success()
-        .stderr(predicate::str::contains("⚠ Warning:"))
+        .stderr(predicate::str::contains("warning: "))
+        .stderr(predicate::str::contains("⚠").not())
+        .stderr(predicate::str::contains("\x1b").not())
         .stderr(predicate::str::contains("Original Summary"))
         .stderr(predicate::str::contains("Mismatched Summary"));
 }
@@ -173,7 +177,7 @@ fn test_github_start_and_complete_default_to_open_and_closed() {
             .stdout(predicate::str::contains(format!(
                 "status: {expected} [{expected_stage}]"
             )))
-            .stderr(predicate::str::contains("Warning").not());
+            .stderr(predicate::str::contains("warning:").not());
 
         let patch = server
             .requests()
@@ -204,7 +208,7 @@ fn test_state_verification_ignores_case() {
         .args(["issue", "complete", "42", "--status", "Closed"])
         .assert()
         .success()
-        .stderr(predicate::str::contains("Warning").not());
+        .stderr(predicate::str::contains("warning:").not());
 }
 
 /// A transition that did not happen still warns.
@@ -217,6 +221,8 @@ fn test_state_verification_warns_when_state_did_not_change() {
         .args(["issue", "complete", "42"])
         .assert()
         .success()
-        .stderr(predicate::str::contains("⚠ Warning:"))
+        .stderr(predicate::str::contains("warning: "))
+        .stderr(predicate::str::contains("⚠").not())
+        .stderr(predicate::str::contains("\x1b").not())
         .stderr(predicate::str::contains("open"));
 }

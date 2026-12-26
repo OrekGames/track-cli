@@ -20,7 +20,9 @@ use std::time::Duration;
 
 mod common;
 use common::http::MockHttp;
-use common::{attachment_file, live_config_path, temp_dir, track, track_in, track_live};
+use common::{
+    attachment_file, live_config_path, parse_jsonl_bytes, temp_dir, track, track_in, track_live,
+};
 
 /// The project identifier for issue creation (owner/repo from .track.toml)
 const GITHUB_PROJECT: &str = "OrekGames/track-cli";
@@ -30,7 +32,7 @@ fn track_github() -> assert_cmd::Command {
     track_live(Some("github"), false)
 }
 
-/// Helper to build a track command with GitHub backend, JSON output, and config
+/// Helper to build a track command with GitHub backend, JSONL output, and config
 fn track_github_json() -> assert_cmd::Command {
     track_live(Some("github"), true)
 }
@@ -92,7 +94,7 @@ fn test_github_config_test_command() {
         .args(["config", "test"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Connected to"));
+        .stdout(predicate::str::contains("connected "));
 }
 
 // ============================================================================
@@ -112,18 +114,14 @@ fn test_github_project_list() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let json: Value = serde_json::from_str(&output_str).unwrap();
-
-    assert!(json.is_array(), "Project list should be an array");
-    let projects = json.as_array().unwrap();
+    let projects = parse_jsonl_bytes(&output);
     assert!(!projects.is_empty(), "Should have at least one project");
 
     // Verify project structure
     let project = &projects[0];
     assert!(project["id"].is_string(), "Project should have id");
     assert!(project["name"].is_string(), "Project should have name");
-    assert!(project["key"].is_string(), "Project should have short_name");
+    assert!(project["key"].is_string(), "Project should have key");
 }
 
 #[test]
@@ -183,7 +181,7 @@ fn test_github_project_get_repo_name_only() {
 fn test_github_project_custom_fields() {
     require_live_config!();
 
-    // GitHub returns standard custom fields (Status, Priority, Assignee)
+    // GitHub returns a v3 ProjectSchema object with workflow states
     let output = track_github_json()
         .args(["project", "fields", "OrekGames/track-cli"])
         .assert()
@@ -195,7 +193,11 @@ fn test_github_project_custom_fields() {
     let output_str = String::from_utf8(output).unwrap();
     let json: Value = serde_json::from_str(&output_str).unwrap();
 
-    assert!(json.is_array(), "Custom fields should be an array");
+    assert!(json.is_object(), "Project schema should be an object");
+    assert!(
+        json["states"].is_array(),
+        "Project schema should list states"
+    );
 }
 
 // ============================================================================
@@ -215,10 +217,11 @@ fn test_github_issue_search() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let json: Value = serde_json::from_str(&output_str).unwrap();
-
-    assert!(json.is_array(), "Search results should be an array");
+    let results = parse_jsonl_bytes(&output);
+    assert!(
+        results.len() <= 5,
+        "Search results should respect --limit 5"
+    );
 }
 
 #[test]
@@ -311,15 +314,7 @@ fn test_github_issue_create_get_and_close() {
     let get_str = String::from_utf8(get_output).unwrap();
     let fetched: Value = serde_json::from_str(&get_str).unwrap();
     assert_eq!(fetched["title"], "Integration Test Issue - DELETE ME");
-
-    // Verify it's open (State custom field with is_resolved: false)
-    let state_field = fetched["custom_fields"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f.get("State").is_some())
-        .expect("Should have a State custom field");
-    assert_eq!(state_field["State"]["is_resolved"], false);
+    assert_eq!(fetched["status"]["stage"], "todo");
 
     // Close the issue (GitHub doesn't support delete)
     track_github()
@@ -338,13 +333,7 @@ fn test_github_issue_create_get_and_close() {
 
     let closed_str = String::from_utf8(closed_output).unwrap();
     let closed: Value = serde_json::from_str(&closed_str).unwrap();
-    let state_field = closed["custom_fields"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f.get("State").is_some())
-        .expect("Should have a State custom field");
-    assert_eq!(state_field["State"]["is_resolved"], true);
+    assert_eq!(closed["status"]["stage"], "done");
 }
 
 #[test]
@@ -640,15 +629,12 @@ fn test_github_issue_comments() {
         .stdout
         .clone();
 
-    let comments_str = String::from_utf8(comments_output).unwrap();
-    let comments: Value = serde_json::from_str(&comments_str).unwrap();
-    assert!(comments.is_array());
-    let comments_arr = comments.as_array().unwrap();
+    let comments_arr = parse_jsonl_bytes(&comments_output);
     assert!(!comments_arr.is_empty(), "Should have at least one comment");
 
     // Verify comment text
     let found = comments_arr.iter().any(|c| {
-        c["text"]
+        c["body"]
             .as_str()
             .is_some_and(|t| t.contains("test comment"))
     });
@@ -657,14 +643,14 @@ fn test_github_issue_comments() {
     // Verify comment structure
     let comment = &comments_arr[0];
     assert!(comment.get("id").is_some(), "Comment should have 'id'");
-    assert!(comment.get("text").is_some(), "Comment should have 'text'");
+    assert!(comment.get("body").is_some(), "Comment should have 'body'");
     assert!(
         comment.get("author").is_some(),
         "Comment should have 'author'"
     );
     assert!(
-        comment.get("created").is_some(),
-        "Comment should have 'created'"
+        comment.get("created_at").is_some(),
+        "Comment should have 'created_at'"
     );
 
     // Clean up
@@ -724,7 +710,7 @@ fn test_github_tags_create_and_delete() {
         .stdout
         .clone();
 
-    let tags: Vec<Value> = serde_json::from_str(&String::from_utf8(list_output).unwrap()).unwrap();
+    let tags = parse_jsonl_bytes(&list_output);
     assert!(
         tags.iter().any(|t| t["name"].as_str() == Some(&tag_name)),
         "Created tag should appear in list"
@@ -745,8 +731,7 @@ fn test_github_tags_create_and_delete() {
         .stdout
         .clone();
 
-    let tags2: Vec<Value> =
-        serde_json::from_str(&String::from_utf8(list_output2).unwrap()).unwrap();
+    let tags2 = parse_jsonl_bytes(&list_output2);
     assert!(
         !tags2.iter().any(|t| t["name"].as_str() == Some(&tag_name)),
         "Deleted tag should not appear in list"
@@ -794,7 +779,11 @@ fn test_github_tags_update() {
         .clone();
 
     let updated: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
-    assert_eq!(updated["color"]["background"].as_str().unwrap(), "#00ff00");
+    assert!(
+        updated["color"]
+            .as_str()
+            .is_some_and(|c| c.eq_ignore_ascii_case("#00ff00"))
+    );
 
     // Clean up
     track_github()
@@ -816,15 +805,10 @@ fn test_github_tags_list() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let json: Value = serde_json::from_str(&output_str).unwrap();
-
-    assert!(json.is_array(), "Tags list should be an array");
+    let tags = parse_jsonl_bytes(&output);
 
     // Verify tag structure if we have tags
-    if let Some(tags) = json.as_array()
-        && let Some(tag) = tags.first()
-    {
+    if let Some(tag) = tags.first() {
         assert!(tag.get("name").is_some(), "Tag should have 'name'");
     }
 }
@@ -1120,7 +1104,7 @@ fn test_github_wiki_article_commands() {
     // slugify: lowercase, non-alphanumeric → '-', collapse hyphens
     let slug = format!("integration-test-wiki-page-{}", ts);
 
-    // article list should succeed (GitHub Wiki is now supported)
+    // article list should succeed (GitHub Wiki is now supported; emits 0+ JSONL lines)
     let list_output = track_github_json()
         .args(["article", "list"])
         .assert()
@@ -1128,9 +1112,7 @@ fn test_github_wiki_article_commands() {
         .get_output()
         .stdout
         .clone();
-    let list_json: serde_json::Value =
-        serde_json::from_slice(&list_output).expect("article list should return valid JSON");
-    assert!(list_json.is_array(), "article list should return an array");
+    let _list_items = parse_jsonl_bytes(&list_output);
 
     // article create should succeed via GitHub Wiki backend
     let create_output = track_github_json()
@@ -1355,21 +1337,21 @@ fn test_github_issue_structure() {
     let create_str = String::from_utf8(create_output).unwrap();
     let issue: Value = serde_json::from_str(&create_str).unwrap();
 
-    // Verify the structure matches tracker-core Issue
+    // Verify the structure matches v3 WorkItem
     assert!(issue.get("id").is_some(), "Issue should have 'id'");
     assert!(issue.get("key").is_some(), "Issue should have 'key'");
-    assert!(issue.get("title").is_some(), "Issue should have 'summary'");
+    assert!(issue.get("title").is_some(), "Issue should have 'title'");
     assert!(
         issue.get("project").is_some(),
         "Issue should have 'project'"
     );
     assert!(
-        issue.get("created").is_some(),
-        "Issue should have 'created'"
+        issue.get("created_at").is_some(),
+        "Issue should have 'created_at'"
     );
     assert!(
-        issue.get("updated").is_some(),
-        "Issue should have 'updated'"
+        issue.get("updated_at").is_some(),
+        "Issue should have 'updated_at'"
     );
 
     let issue_number = issue["key"]
@@ -1400,17 +1382,13 @@ fn test_github_project_structure() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let projects: Value = serde_json::from_str(&output_str).unwrap();
+    let projects = parse_jsonl_bytes(&output);
 
-    // Verify the structure matches tracker-core Project
-    if let Some(project) = projects.as_array().and_then(|p| p.first()) {
+    // Verify the structure matches v3 Project
+    if let Some(project) = projects.first() {
         assert!(project.get("id").is_some(), "Project should have 'id'");
         assert!(project.get("name").is_some(), "Project should have 'name'");
-        assert!(
-            project.get("key").is_some(),
-            "Project should have 'short_name'"
-        );
+        assert!(project.get("key").is_some(), "Project should have 'key'");
     }
 }
 
@@ -1425,7 +1403,7 @@ fn test_github_cli_aliases() {
 
     // Test -b gh alias
     let mut cmd = track();
-    cmd.args(["-b", "gh", "-o", "json", "--config"])
+    cmd.args(["-b", "gh", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["p", "ls"]) // project list aliases
         .timeout(Duration::from_secs(30))
@@ -1459,14 +1437,11 @@ fn test_github_json_output_parseable() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-
-    // Should be valid JSON
-    let parsed: Result<Value, _> = serde_json::from_str(&output_str);
+    // Should be valid JSONL (1 JSON object per line)
+    let projects = parse_jsonl_bytes(&output);
     assert!(
-        parsed.is_ok(),
-        "Output should be valid JSON: {}",
-        output_str
+        !projects.is_empty(),
+        "Expected at least one project line in JSONL output"
     );
 }
 
@@ -1569,7 +1544,7 @@ fn test_github_pagination_hint_on_full_page() {
 
     let dir = temp_dir();
     let cfg = write_github_mock_config(&dir, port);
-    let agent_output = track_in(&dir)
+    let default_output = track_in(&dir)
         .args(["-b", "github", "--config"])
         .arg(&cfg)
         .args(["issue", "search", "is:open", "--limit", "2"])
@@ -1579,11 +1554,14 @@ fn test_github_pagination_hint_on_full_page() {
         .get_output()
         .clone();
 
-    let agent_stdout = String::from_utf8(agent_output.stdout).unwrap();
+    let default_stdout = String::from_utf8(default_output.stdout).unwrap();
     assert!(
-        agent_stdout.contains("# 2 shown of 10; more may exist:"),
-        "Default agent output should include pagination footer on stdout, got:\n{}",
-        agent_stdout
+        default_stdout.contains("# key\tstage\tstatus\tpriority\tassignee\ttitle"),
+        "Default compact text output should include TSV header, got:\n{default_stdout}"
+    );
+    assert!(
+        default_stdout.contains("# 2 shown of 10; more may exist:"),
+        "Default compact text output should include pagination footer on stdout, got:\n{default_stdout}"
     );
 
     let text_output = track_in(&dir)
@@ -1596,11 +1574,15 @@ fn test_github_pagination_hint_on_full_page() {
         .get_output()
         .clone();
 
+    let text_stdout = String::from_utf8(text_output.stdout).unwrap();
     let stderr = String::from_utf8(text_output.stderr).unwrap();
+    assert_eq!(
+        text_stdout, default_stdout,
+        "Explicit -o text must match default compact text output"
+    );
     assert!(
-        stderr.contains("results shown"),
-        "Should show pagination hint on stderr in -o text mode, got stderr: {}",
-        stderr
+        stderr.is_empty(),
+        "Pagination footer belongs on stdout in -o text mode, got stderr: {stderr}"
     );
 }
 
@@ -1630,11 +1612,19 @@ fn test_github_no_hint_on_partial_page() {
         .get_output()
         .clone();
 
+    let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
-        !stderr.contains("results shown"),
-        "Should NOT show pagination hint on partial page, got stderr: {}",
-        stderr
+        stdout.contains("# 2 shown, complete"),
+        "Partial page should show complete footer on stdout, got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("more may exist"),
+        "Partial page should NOT show 'more may exist', got:\n{stdout}"
+    );
+    assert!(
+        stderr.is_empty(),
+        "Partial page should keep stderr empty, got: {stderr}"
     );
 }
 

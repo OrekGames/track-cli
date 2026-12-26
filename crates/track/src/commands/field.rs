@@ -1,7 +1,6 @@
 //! Custom field administration command handlers (optional `SchemaAdminPort`).
 
 use anyhow::{Context, Result, anyhow};
-use colored::Colorize;
 use serde::Serialize;
 
 use crate::app::AppContext;
@@ -10,7 +9,7 @@ use crate::domain::{
     AttachFieldToProject, BundleType, CreateBundle, CreateCustomField, CustomFieldDefinition,
     CustomFieldType,
 };
-use crate::output::Presenter;
+use crate::output::{Presenter, clean_inline};
 
 pub fn handle_field(
     ctx: &AppContext<'_>,
@@ -24,20 +23,7 @@ pub fn handle_field(
             let fields = admin
                 .list_field_definitions()
                 .context("Failed to list custom field definitions")?;
-            if presenter.is_json() {
-                presenter.render_json(&fields)
-            } else if fields.is_empty() {
-                presenter.render_text("No custom fields defined.\n")
-            } else {
-                let mut out = format!("{:<40} {:<20} NAME\n{}\n", "ID", "TYPE", "-".repeat(80));
-                for field in fields {
-                    out.push_str(&format!(
-                        "{:<40} {:<20} {}\n",
-                        field.id, field.field_type, field.name
-                    ));
-                }
-                presenter.render_text(&out)
-            }
+            presenter.render_list(&fields)
         }
         FieldCommands::Create { name, field_type } => {
             let ft = CustomFieldType::parse(field_type).ok_or_else(|| {
@@ -51,7 +37,16 @@ pub fn handle_field(
                     field_type: ft,
                 })
                 .context("Failed to create custom field")?;
-            presenter.render_item(&field)
+            if presenter.is_json() {
+                presenter.render_json(&field)
+            } else {
+                presenter.render_text(&format!(
+                    "created field {} | id: {} | type: {}",
+                    clean_inline(&field.name),
+                    clean_inline(&field.id),
+                    clean_inline(&field.field_type)
+                ))
+            }
         }
         FieldCommands::New {
             name,
@@ -124,14 +119,10 @@ pub fn handle_field(
                 presenter.render_json(&result)
             } else {
                 presenter.render_text(&format!(
-                    "{} Created field '{}' with {} values and attached to project '{}'\n  Field ID: {}\n  Bundle ID: {}\n  Values: {}\n",
-                    "✓".green().bold(),
-                    attached.name.cyan(),
-                    values.len(),
-                    project.cyan(),
-                    result.field.id,
-                    result.bundle_id,
-                    values.join(", ")
+                    "created field {} | id: {} | type: {}",
+                    clean_inline(&attached.name),
+                    clean_inline(&result.field.id),
+                    clean_inline(&result.field.field_type)
                 ))
             }
         }

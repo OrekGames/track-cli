@@ -30,26 +30,26 @@ It prints, from the local cache, the real status names, stages, fields required 
 | Comment | `track i cmt KEY -m "text"` · list: `track i comments KEY --all` |
 | Link / unlink | `track i link SRC DST [-t relates_to\|blocks\|duplicates\|parent_of\|child_of]` · `track i ul SRC REL_ID` |
 | Many items at once | `track i ix KEY,KEY --include comments,links,subtasks,history` |
-| Projects, schema, labels | `track p ls` · `track -o json p f PROJ` · `track t ls` |
+| Projects, schema, labels | `track p ls` · `track -o jsonl p f PROJ` · `track t ls` |
 | Long text | `--body-file FILE` (`-` reads stdin) on create, update, comment |
 
 Canonical flags have aliases (`--summary`/`-s`, `--description`/`-d`, `--state`, `--tag`/`-t`). `track <command> -h` lists a command's own options.
 
 ## Output
 
-- Default (`agent`, or `-o agent`): compact text for AI agents. TSV search header `# key\tstage\tstatus\tpriority\tassignee\ttitle`, full bodies and comments, and a footer stating completeness. Pass `-o text` (or `TRACK_OUTPUT=text`) for human-oriented colored text.
-- `-o json` / `-o jsonl`: for parsing. Add `--select key,title,status.stage,status.name,priority,assignees.handle,attributes.Components.value` to keep only what you need (`attributes.<Name>.value` is case-insensitive).
-- stdout is only the result. Warnings, pagination hints and errors go to stderr, in JSON mode too.
-- Exit code 0 is success; 3 not found, 4 not allowed, 5 fix the command, 6 part of a batch failed, 7 retry later, 1 anything else. Failures print `Error:`, a stable `Code:` and often `Hint:` (one JSON object in JSON mode). Follow the hint.
+- Default (`text`, `-o text` / `TRACK_OUTPUT=text`): compact uncolored plain text. TSV lists with `# key\tstage\tstatus\tpriority\tassignee\ttitle` headers and `# N shown, ...` footers; detail blocks with `status:`/`fields:`/`meta:` and 2-space indented `body:`/`comments:`; 1-line `<verb> <key> ...` write receipts.
+- `-o jsonl` (`TRACK_OUTPUT=jsonl`): compact JSON Lines — 1 JSON object per line (single-object commands emit 1 line; list commands and `issue inspect` stream 1 object per line). Add `--select key,title,status.stage,status.name,priority,assignees.handle,attributes.Components.value` to project fields (`attributes.<Name>.value` is case-insensitive).
+- stdout carries only the result (`-o text` includes `# ...` completeness/page footers; `-o jsonl` keeps stdout pure JSONL and writes warnings/errors to stderr).
+- Exit code 0 is success; 3 not found, 4 not allowed, 5 fix the command, 6 part of a batch failed, 7 retry later, 1 anything else. Failures print `Error:`, `Code:` and `Hint:` on stderr (1-line JSON `{"error": ...}` when `-o jsonl` is active). Follow the hint.
 
 ## Rules that prevent mistakes
 
 1. Use `key` (`PROJ-123` or `42` on GitHub/GitLab) in commands, never the internal `id`.
 2. Field names and values are validated before writes. `unknown_field` and `invalid_value` errors list valid choices; fix the command rather than retrying unchanged. `--dry-run` checks without writing.
 3. Transitions run before field patches during `i u` so an invalid transition fails before mutating any field values. `i start` / `i done` target `in_progress` / `done` stages; if ambiguous, pass `--status "<name>"`.
-4. Searches return 20 items by default; `i comments` returns 10. A full page is not complete: read the last line (agent mode) or stderr hint, then use `--cursor`, `--skip`, or `--all`.
+4. Searches return 20 items by default; `i comments` returns 10. A full page is not complete: read the `# ...` footer (`-o text`) and use `--cursor`, `--skip`, or `--all`.
 5. When `body_lossy` is `true` (e.g. Jira ADF), prefer `--append-body` or `{"append": "..."}` in `apply` to avoid losing rich markup.
-6. Partially applied writes still exit 0 with `⚠ Warning:` on stderr. Read stderr after every write.
+6. Partially applied writes still exit 0 with `warning:` on stderr. Read stderr after every write.
 7. Check `status.stage` (`triage|todo|in_progress|blocked|review|done|canceled`) for closedness (`done`/`canceled`), not `resolved_at` (which can be `null` on finished items).
 8. GitHub and GitLab use numeric keys (`42`); use `--status`/`--stage`, `--assignee`, `--label`, and `--milestone` (not `--field`). On GitHub, `not_planned` / `canceled` closes with `state_reason: not_planned`; on GitLab, `canceled` closes the issue.
 9. Do not run `track config trust` or pass `--token`; credentials belong to the user.
@@ -64,8 +64,8 @@ Read the one that matches the task. Each file lives in `references/` beside this
 | `youtrack`, `jira`, `github`, `gitlab`, `linear` | That backend's native query syntax, key format, setup or limits |
 | `queries` | Structured `FilterSpec`, native queries, `-T` templates and workflow packs |
 | `issues` | Attachments, raw v3 JSON payloads, batches, pagination, validation modes |
-| `json` | Parsing `-o json`: `WorkItem`, history, inspect envelopes, `--select` |
-| `output` | Exact stdout/stderr contract, `-o agent`, every error code |
+| `json` | Parsing `-o jsonl`: `WorkItem`, history, streaming `inspect`, `--select` |
+| `output` | Exact 2-format contract (`-o text` / `-o jsonl`), stdout/stderr, every error code |
 | `apply` | Ordered, dependent writes in a `version: 3` declarative plan |
 | `articles` | Knowledge base and wiki pages |
 | `admin` | Projects, labels, YouTrack fields/bundles, link types, all aliases |

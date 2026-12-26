@@ -18,7 +18,7 @@ fn assert_init_rejects_url(url: &str) {
 
     track_in(&temp_dir)
         .args([
-            "--format", "json", "init", "--url", url, "--token", "test", "-b", "youtrack",
+            "--format", "jsonl", "init", "--url", url, "--token", "test", "-b", "youtrack",
             "--global",
         ])
         .assert()
@@ -46,7 +46,7 @@ fn assert_init_rejects_userinfo_url(url: &str) {
 
     let output = track_in(&temp_dir)
         .args([
-            "--format", "json", "init", "--url", url, "--token", "test", "-b", "youtrack",
+            "--format", "jsonl", "init", "--url", url, "--token", "test", "-b", "youtrack",
             "--global",
         ])
         .output()
@@ -78,7 +78,7 @@ fn assert_init_allows_url(url: &str) {
 
     let output = track_in(&temp_dir)
         .args([
-            "--format", "json", "init", "--url", url, "--token", "test", "-b", "youtrack",
+            "--format", "jsonl", "init", "--url", url, "--token", "test", "-b", "youtrack",
             "--global",
         ])
         .assert()
@@ -115,7 +115,37 @@ fn test_help_command() {
         .assert()
         .success()
         .stdout(predicate::str::contains("CLI for issue tracking systems"))
-        .stdout(predicate::str::contains("[default: agent]"));
+        .stdout(predicate::str::contains("[default: text]"));
+}
+
+#[test]
+fn test_two_format_cli_contract_rejects_removed_formats_and_flags() {
+    let dir = canonical_temp_dir();
+
+    for fmt in ["text", "jsonl"] {
+        track_in(&dir)
+            .args(["-o", fmt, "config", "path"])
+            .assert()
+            .success();
+    }
+
+    for removed_fmt in ["json", "agent"] {
+        track_in(&dir)
+            .args(["-o", removed_fmt, "config", "path"])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("[possible values: text, jsonl]"));
+    }
+
+    track_in(&dir)
+        .args(["--color", "never", "config", "path"])
+        .assert()
+        .code(2);
+
+    track_in(&dir)
+        .args(["issue", "inspect", "DEMO-1", "--jsonl"])
+        .assert()
+        .code(2);
 }
 
 #[test]
@@ -195,7 +225,7 @@ fn test_config_file_is_used_for_defaults() {
     let output = track_in(&temp_dir)
         .args(["--config"])
         .arg(&config_path)
-        .args(["--format", "json", "project", "list"])
+        .args(["--format", "jsonl", "project", "list"])
         .timeout(Duration::from_secs(5))
         .assert()
         .success()
@@ -203,9 +233,13 @@ fn test_config_file_is_used_for_defaults() {
         .stdout
         .clone();
 
-    let json: serde_json::Value = serde_json::from_slice(&output).unwrap();
-    assert!(json.is_array());
-    assert_eq!(json[0]["key"], "PROJ");
+    let rows: Vec<serde_json::Value> = String::from_utf8_lossy(&output)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["key"], "PROJ");
 }
 
 /// Write a `TRACK_MOCK_DIR` scenario that answers each `(method, JSON body)`
@@ -265,7 +299,7 @@ fn article_move_json_output_is_only_the_article() {
 
     let json = stdout_json(
         &[
-            "-o", "json", "article", "move", "KB-A-1", "--parent", "KB-A-2",
+            "-o", "jsonl", "article", "move", "KB-A-1", "--parent", "KB-A-2",
         ],
         &mock_dir,
     );
@@ -276,7 +310,7 @@ fn article_move_json_output_is_only_the_article() {
 fn article_delete_json_output_is_json() {
     let mock_dir = write_mock_scenario(&[("delete_doc", "null")]);
 
-    let json = stdout_json(&["-o", "json", "article", "delete", "KB-A-1"], &mock_dir);
+    let json = stdout_json(&["-o", "jsonl", "article", "delete", "KB-A-1"], &mock_dir);
     assert_eq!(json["success"], true);
 }
 
@@ -285,9 +319,9 @@ fn article_delete_json_output_is_json() {
 
 /*
 #[test]
-fn test_json_output_format() {
+fn test_jsonl_output_format() {
     track()
-        .args(["--format", "json", "issue", "get", "PROJ-1"])
+        .args(["--format", "jsonl", "issue", "get", "PROJ-1"])
         .env("YOUTRACK_TOKEN", "test-token")
         .env("YOUTRACK_URL", "https://test.youtrack.cloud")
         .assert()

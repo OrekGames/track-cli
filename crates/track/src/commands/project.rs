@@ -7,7 +7,7 @@ use crate::app::AppContext;
 use crate::cli::ProjectCommands;
 use crate::domain::{AttachFieldToProject, CreateProject};
 use crate::errors::{CliCode, CliError};
-use crate::output::Presenter;
+use crate::output::{Presenter, clean_inline};
 
 pub fn handle_project(
     ctx: &AppContext<'_>,
@@ -59,7 +59,16 @@ pub fn handle_project(
                 })
                 .context("Failed to create project")?;
             ctx.lookup().record_project(&project);
-            presenter.render_item(&project)
+            if presenter.is_json() {
+                presenter.render_json(&project)
+            } else {
+                presenter.render_text(&format!(
+                    "created {}  {} | id: {}",
+                    clean_inline(&project.key),
+                    clean_inline(&project.name),
+                    clean_inline(&project.id)
+                ))
+            }
         }
         ProjectCommands::Fields { id } => {
             let project_key = ctx.lookup().resolve_project_key(id)?;
@@ -95,7 +104,15 @@ pub fn handle_project(
                     format!("Failed to attach field '{field}' to project '{project}'")
                 })?;
             ctx.lookup().invalidate_schema(&project_key);
-            presenter.render_item(&attached)
+            if presenter.is_json() {
+                presenter.render_json(&attached)
+            } else {
+                presenter.render_text(&format!(
+                    "attached {} -> {}",
+                    clean_inline(&attached.name),
+                    clean_inline(project)
+                ))
+            }
         }
     }
 }

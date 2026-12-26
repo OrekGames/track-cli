@@ -247,7 +247,7 @@ to = "DEMO-101"
     );
 
     let output = track_mock(&dir, &scenario)
-        .args(["-o", "json", "apply"])
+        .args(["-o", "jsonl", "apply"])
         .arg(&plan)
         .assert()
         .success()
@@ -293,7 +293,7 @@ fn apply_dry_run_does_not_call_mutating_methods() {
     );
 
     let output = track_mock(&dir, &scenario)
-        .args(["-o", "json", "apply"])
+        .args(["-o", "jsonl", "apply"])
         .arg(&plan)
         .arg("--dry-run")
         .assert()
@@ -333,7 +333,7 @@ fn apply_reads_plan_from_stdin() {
     });
 
     let output = track_mock(&dir, &scenario)
-        .args(["-o", "json", "apply", "-", "--dry-run"])
+        .args(["-o", "jsonl", "apply", "-", "--dry-run"])
         .write_stdin(serde_json::to_string(&plan).unwrap())
         .assert()
         .success()
@@ -371,7 +371,7 @@ fn apply_validation_failure_stops_before_mutation() {
     );
 
     let output = track_mock(&dir, &scenario)
-        .args(["-o", "json", "apply"])
+        .args(["-o", "jsonl", "apply"])
         .arg(&plan)
         .assert()
         .failure()
@@ -449,7 +449,7 @@ key = "DEMO-9"
     );
 
     let output = track_mock(&dir, &scenario)
-        .args(["-o", "json", "apply"])
+        .args(["-o", "jsonl", "apply"])
         .arg(&plan)
         .assert()
         .success()
@@ -519,7 +519,7 @@ key = "DEMO-200"
     let resume = dir.join("state.json");
 
     track_mock(&dir, &scenario)
-        .args(["-o", "json", "apply"])
+        .args(["-o", "jsonl", "apply"])
         .arg(&plan)
         .arg("--resume")
         .arg(&resume)
@@ -560,7 +560,7 @@ key = "DEMO-200"
     .unwrap();
 
     let output = track_mock(&dir, &scenario)
-        .args(["-o", "json", "apply"])
+        .args(["-o", "jsonl", "apply"])
         .arg(&plan)
         .arg("--resume")
         .arg(&resume)
@@ -608,7 +608,7 @@ key = "DEMO-1"
     );
 
     let output = track_mock(&dir, &scenario)
-        .args(["-o", "json", "apply"])
+        .args(["-o", "jsonl", "apply"])
         .arg(&plan)
         .assert()
         .failure()
@@ -629,7 +629,7 @@ key = "DEMO-1"
     );
 
     let output = track_mock(&dir, &scenario)
-        .args(["-o", "json", "apply"])
+        .args(["-o", "jsonl", "apply"])
         .arg(&plan)
         .arg("--allow-delete")
         .assert()
@@ -706,7 +706,7 @@ key = "DEMO-1"
     );
 
     track_mock(&dir, &scenario)
-        .args(["-o", "json", "apply"])
+        .args(["-o", "jsonl", "apply"])
         .arg(&plan)
         .assert()
         .success();
@@ -733,7 +733,7 @@ fn apply_dry_run_validates_planned_item_without_fetching_it() {
     let plan = write_plan(&dir, "plan.json", create_then_patch_plan("Major"));
 
     let output = track_mock(&dir, &scenario)
-        .args(["-o", "json", "apply"])
+        .args(["-o", "jsonl", "apply"])
         .arg(&plan)
         .arg("--dry-run")
         .assert()
@@ -761,7 +761,7 @@ fn apply_dry_run_rejects_invalid_patch_of_planned_item() {
     let plan = write_plan(&dir, "plan.json", create_then_patch_plan("Impossible"));
 
     let output = track_mock(&dir, &scenario)
-        .args(["-o", "json", "apply"])
+        .args(["-o", "jsonl", "apply"])
         .arg(&plan)
         .arg("--dry-run")
         .assert()
@@ -778,4 +778,30 @@ fn apply_dry_run_rejects_invalid_patch_of_planned_item() {
         error.contains("Invalid value 'Impossible'"),
         "planned patch must still be validated, got: {error}"
     );
+}
+
+#[test]
+fn apply_text_output_renders_compact_uncolored_summary() {
+    let dir = temp_dir();
+    let scenario = write_scenario(&dir, &base_manifest(""), &standard_responses());
+    let plan = write_plan(&dir, "plan.json", create_then_patch_plan("Major"));
+
+    let output = track_mock(&dir, &scenario)
+        .arg("apply")
+        .arg(&plan)
+        .arg("--dry-run")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [
+            "dry-run (ok): 2 total, 2 succeeded, 0 skipped, 0 failed",
+            "  [0] create_item [planned ($parent)]",
+            "  [1] patch_item [planned] -> <dry-run:parent>",
+        ]
+    );
+    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+    assert!(!stdout.contains('✓') && !stdout.contains('⚠'), "{stdout}");
 }

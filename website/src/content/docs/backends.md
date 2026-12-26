@@ -75,7 +75,7 @@ matter before you automate a workflow.
     <div class="backend-feature-head">
       <h3>Search and batch reads</h3>
       <p>Fetch large result sets for reports, cleanup, triage, scripting, and aggregated context.</p>
-      <div class="backend-feature-command"><code>track i s "..." --all</code><code>track -o json</code></div>
+      <div class="backend-feature-command"><code>track i s "..." --all</code><code>track -o jsonl</code></div>
     </div>
     <div class="backend-feature-cells">
       <div class="backend-feature-cell" data-status="full"><span>YouTrack</span><strong>Full</strong><em>query language</em></div>
@@ -194,15 +194,15 @@ matter before you automate a workflow.
   <article class="backend-feature-row">
     <div class="backend-feature-head">
       <h3>Automation & scripting</h3>
-      <p>Get structured (JSON) output, cache project details locally, and preview changes from a file before applying them.</p>
-      <div class="backend-feature-command"><code>track -o json</code><code>track cache refresh</code><code>track apply --dry-run</code></div>
+      <p>Get structured JSONL output, cache project details locally, and preview changes from a file before applying them.</p>
+      <div class="backend-feature-command"><code>track -o jsonl</code><code>track cache refresh</code><code>track apply --dry-run</code></div>
     </div>
     <div class="backend-feature-cells">
-      <div class="backend-feature-cell" data-status="full"><span>YouTrack</span><strong>Full</strong><em>JSON + cache</em></div>
-      <div class="backend-feature-cell" data-status="full"><span>Jira</span><strong>Full</strong><em>JSON + cache</em></div>
-      <div class="backend-feature-cell" data-status="full"><span>GitHub</span><strong>Full</strong><em>JSON + cache</em></div>
-      <div class="backend-feature-cell" data-status="full"><span>GitLab</span><strong>Full</strong><em>JSON + cache</em></div>
-      <div class="backend-feature-cell" data-status="full"><span>Linear</span><strong>Full</strong><em>JSON + cache</em></div>
+      <div class="backend-feature-cell" data-status="full"><span>YouTrack</span><strong>Full</strong><em>JSONL + cache</em></div>
+      <div class="backend-feature-cell" data-status="full"><span>Jira</span><strong>Full</strong><em>JSONL + cache</em></div>
+      <div class="backend-feature-cell" data-status="full"><span>GitHub</span><strong>Full</strong><em>JSONL + cache</em></div>
+      <div class="backend-feature-cell" data-status="full"><span>GitLab</span><strong>Full</strong><em>JSONL + cache</em></div>
+      <div class="backend-feature-cell" data-status="full"><span>Linear</span><strong>Full</strong><em>JSONL + cache</em></div>
     </div>
   </article>
 </section>

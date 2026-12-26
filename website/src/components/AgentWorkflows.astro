@@ -6,7 +6,7 @@ const workflows = [
   {
     stat: "--all",
     title: "Backlog-scale reads",
-    body: "Page through matching issues or wiki pages in one command with <code>--all</code>, up to 1000 results by default (<code>TRACK_MAX_RESULTS</code> raises the limit), then pipe JSON into jq, CI checks, reports, or notebooks.",
+    body: "Page through matching issues or wiki pages in one command with <code>--all</code>, up to 1000 results by default (<code>TRACK_MAX_RESULTS</code> raises the limit), then pipe JSON Lines into jq, CI checks, reports, or notebooks.",
   },
   {
     stat: "dry-run",
@@ -19,14 +19,14 @@ const workflows = [
     body: "Run <code>track apply</code> with <code>--resume</code> and a state file path. If the run stops partway, after a network failure or an expired token, run the same plan again with the same state file and it skips the operations already done.",
   },
   {
-    stat: "JSON",
+    stat: "JSONL",
     title: "Predictable output",
-    body: "Commands print JSON or JSON Lines with <code>-o json</code> or <code>-o jsonl</code>. In JSON mode an error is one JSON object on stderr with a code, a hint where one is known, and a retryable flag, and exit codes 1–7 say what kind of failure it was.",
+    body: "Commands emit compact plain text by default (<code>-o text</code>) or JSON Lines with <code>-o jsonl</code> (one JSON object per line, with <code>--select</code> field projection). In <code>-o jsonl</code> mode an error is one JSON object on stderr with a code, a hint where one is known, and a retryable flag, and exit codes 1–7 say what kind of failure it was.",
   },
   {
-    stat: "agent",
+    stat: "prime",
     title: "Ready for coding agents",
-    body: "<code>track agent install</code> sets up Claude Code, Codex, Cursor, Gemini CLI, and other coding agents with a skill for using track, plus a session-start hook and instructions where the agent supports them. <code>track prime</code> briefs the agent on the project's states, fields, and users, and compact <code>agent</code> output is the default.",
+    body: "<code>track agent install</code> sets up Claude Code, Codex, Cursor, Gemini CLI, and other coding agents with a skill for using track, plus a session-start hook and instructions where the agent supports them. <code>track prime</code> briefs the agent on the project's states, fields, and users, and token-efficient compact <code>text</code> output is the default.",
   },
 ];
 ---

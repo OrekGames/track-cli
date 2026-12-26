@@ -8,7 +8,7 @@
 |--------|---------|
 | **Binary** | `track` (or `target/release/track` if not installed) |
 | **Backends** | YouTrack (default), Jira (`-b jira`/`-b j`), GitHub (`-b github`/`-b gh`), GitLab (`-b gitlab`/`-b gl`), Linear (`-b linear`/`-b lin`) |
-| **Output** | Compact agent text (default, `-o agent`), human text (`-o text` / `TRACK_OUTPUT=text`), JSON (`-o json`), or JSON Lines (`-o jsonl`) |
+| **Output** | Compact plain text (default, `-o text` / `TRACK_OUTPUT=text`) or compact JSON Lines (`-o jsonl` / `TRACK_OUTPUT=jsonl`, 1 JSON object per line with `--select`) |
 | **Config** | `.track.toml` (project), `~/.tracker-cli/.track.toml` (global), env vars, or CLI flags |
 | **Cache** | `.tracker-cache/` (project) or `~/.tracker-cli/cache/` (global) - run `track cache refresh` for context |
 | **AI Context** | `track context` - aggregated context in single command |
@@ -256,11 +256,11 @@ a battery of non-mutating checks and reports each as `ok`, `degraded`,
 dead backends before starting work.
 
 ```bash
-track doctor -o json                       # Audit the effective backend
-track doctor --all-backends -o json        # Audit every configured backend
-track -b gitlab doctor -o json             # Audit a specific backend
-track doctor --project PROJ -o json        # Use PROJ for project-scoped checks
-track doctor --write-check -o json         # + local write-payload validation (never mutates)
+track doctor -o jsonl                      # Audit the effective backend
+track doctor --all-backends -o jsonl       # Audit every configured backend
+track -b gitlab doctor -o jsonl            # Audit a specific backend
+track doctor --project PROJ -o jsonl       # Use PROJ for project-scoped checks
+track doctor --write-check -o jsonl        # + local write-payload validation (never mutates)
 track doctor --all-backends --strict       # Non-zero exit if any check or backend failed
 ```
 
@@ -319,7 +319,7 @@ track config get default_project
 | Operation | YouTrack | Jira | GitHub | GitLab |
 |-----------|----------|------|--------|--------|
 | Get issue | `track PROJ-123` | `track -b j PROJ-123` | `track -b gh PROJ-42` | `track -b gl PROJ-42` |
-| Get (JSON) | `track -o json PROJ-123` | `track -b j -o json PROJ-123` | `track -b gh -o json PROJ-42` | `track -b gl -o json PROJ-42` |
+| Get (JSONL) | `track -o jsonl PROJ-123` | `track -b j -o jsonl PROJ-123` | `track -b gh -o jsonl PROJ-42` | `track -b gl -o jsonl PROJ-42` |
 | Get (full) | `track PROJ-123 --full` | `track -b j PROJ-123 --full` | `track -b gh PROJ-42 --full` | `track -b gl PROJ-42 --full` |
 | Create | `track i new -p PROJ -s "Summary"` | `track -b j i new -p PROJ -s "Summary"` | `track -b gh i new -s "Summary"` | `track -b gl i new -s "Summary"` |
 | Update | `track i u PROJ-123 --summary "New"` | `track -b j i u PROJ-123 --summary "New"` | `track -b gh i u PROJ-42 --summary "New"` | `track -b gl i u PROJ-42 --summary "New"` |
@@ -462,47 +462,43 @@ track i del PROJ-1,PROJ-2,PROJ-3
 
 `track issue inspect` (alias `track i ix`) fetches full context for many issues
 in one invocation with per-issue success/failure results — no shell loops
-around `track issue get --full`. A failing issue is recorded in the report's
-`errors` array instead of aborting the run; pass `--strict` to exit non-zero
-after the full report when any issue failed.
+around `track issue get --full`. A failing issue is reported per-item instead
+of aborting the run; pass `--strict` to exit non-zero (`6`, `partial_failure`)
+after inspecting every item when any issue failed.
 
 ```bash
 # Comma-separated IDs with opt-in context (default is fast: issue fields only)
-track i ix PROJ-1,PROJ-2,PROJ-3 --include comments,links -o json
+track i ix PROJ-1,PROJ-2,PROJ-3 --include comments,links
+track i ix PROJ-1,PROJ-2,PROJ-3 --include comments,links -o jsonl
 
 # IDs from a file (one per line; "-" reads stdin), all context
-track i ix --ids ids.txt --include all -o json
+track i ix --ids ids.txt --include all -o jsonl
 
 # Select issues by query or template (same resolution as issue search)
-track i ix --query "project: PROJ #Unresolved" --all --include comments -o json
-track i ix --template unresolved --project PROJ --limit 50 -o json
+track i ix --query "project: PROJ #Unresolved" --all --include comments -o jsonl
+track i ix --template unresolved --project PROJ --limit 50 -o jsonl
 
-# JSON Lines: one result object per line (overrides -o; plain -o jsonl prints
-# the report below on one line)
-track i ix --ids - --include comments --jsonl < ids.txt
+# Stream IDs from stdin, one JSON object per line
+track i ix --ids - --include comments -o jsonl < ids.txt
 ```
 
-The JSON report shape is
-`{"total": N, "succeeded": N, "failed": N, "items": [...], "errors": [{"key", "error", "code?"}]}`.
-`total` counts the results in this report; in query mode a `query_total` field
-carries the backend-reported match count when known (it can exceed `total` if
-the page was truncated by `--limit`; text mode prints a truncation note).
-Each entry in `items` is the work item object plus `comments`/`relations`/`subtasks`/`history`
-arrays for the requested includes; an unsupported include capability becomes a
-structured entry in that item's `warnings` array. Other include fetch failures
-are per-item errors.
-`--all` and `--include comments` honour the `TRACK_MAX_RESULTS` cap and say when
-it cut them short: a capped item set adds `capped_at` (the cap) to the report,
-a stderr hint in JSON/JSONL and a note in the text report; an item whose
-comments were cut gets a `comments` entry in its `warnings`.
-`issue get --full` reads the whole comment thread under the same cap; in JSON mode
-comments are wrapped in `{"items": [...], "capped": bool}`, so when the cap cut
-them `comments.capped` is `true` and the agent view's comment header says the ones
-shown are not the newest.
-`subtasks` is a links-derived view: the subset of issue links whose type is a
-subtask/parent relationship (including types mapped to the canonical `subtask`
-or `parent` keywords via `[backend.link_mappings]`). Positional IDs and
-`--ids` can be combined; the merged list is deduplicated in input order.
+- In `-o text` (default), each inspected item renders as a compact detail block
+  separated by `---`, ending with `# inspected N (S ok, F failed)` (and `# cut
+  at TRACK_MAX_RESULTS=...` if capped).
+- In `-o jsonl`, `inspect` streams one compact JSON object per item:
+  - Success: `{"success": true, ...WorkItem fields..., "comments"?, "relations"?, "subtasks"?, "history"?, "warnings"?}`
+  - Failure: `{"success": false, "key": "PROJ-404", "error": "...", "code": "not_found"}`
+- Unsupported include capabilities or capped comment fetches become structured
+  entries in that item's `warnings` array (`[{"include", "message"}]`); other
+  include fetch failures are per-item errors.
+- `--all` and `--include comments` honour the `TRACK_MAX_RESULTS` cap: when the
+  item set is capped in `-o jsonl`, a `warning:` line goes to stderr so stdout
+  remains pure JSONL. `issue get --full` reads the whole comment thread under
+  the same cap (`comments.capped: true` in `-o jsonl` when cut).
+- `subtasks` is a links-derived view: the subset of issue links whose type is a
+  subtask/parent relationship (including types mapped via `[backend.link_mappings]`).
+  Positional IDs and `--ids` can be combined; the merged list is deduplicated in
+  input order.
 
 ### Declarative Apply Plans (`version: 3`)
 
@@ -511,7 +507,7 @@ Use `track apply <plan.json>` when a workflow needs several dependent operations
 ```bash
 track apply plan.json --dry-run
 track apply plan.json --validate --resume /tmp/track-apply-state.json
-track -o json apply plan.json
+track -o jsonl apply plan.json
 track apply delete-plan.json --allow-delete
 ```
 
@@ -557,7 +553,7 @@ Local refs from `create_item` are written as `$name` and resolve to the created 
 
 ### Batch Output Format
 
-JSON output provides structured results:
+JSONL output (`-o jsonl`) emits a single-line structured summary:
 ```json
 {
   "action": "updated",
@@ -704,22 +700,21 @@ By default, search and list commands return up to 20 results. Use `--limit` / `-
 TRACK_MAX_RESULTS=5000 track i s "project: PROJ" --all
 ```
 
-When `--all` (on `issue search`, `issue comments`, `article list`, `article search` or `article comments`) stops at the cap with more results left, it says so: a hint on stderr (text, JSON and JSONL), and in `-o agent` a last line that names the cap instead of saying `complete`. Comments have no query to narrow, so theirs say only to raise `TRACK_MAX_RESULTS`. For `issue inspect`, see Batch Inspect.
+When `--all` (on `issue search`, `issue comments`, `article list`, `article search` or `article comments`) stops at the cap with more results left, `-o text` puts a `# ...` footer on stdout naming the cap instead of `complete`, while `-o jsonl` writes a `warning:` line to stderr so stdout stays pure JSONL. Comments have no query to narrow, so theirs say only to raise `TRACK_MAX_RESULTS`. For `issue inspect`, see Batch Inspect.
 
 ```
-  ┄┄ 1000 results shown (--all stopped at the 1000-result cap)  ·  more exist: narrow the query or raise TRACK_MAX_RESULTS
 # 1000 shown, cut at TRACK_MAX_RESULTS=1000; more exist: narrow the query or raise TRACK_MAX_RESULTS
 ```
 
-### Pagination hints
+### Pagination footers
 
-When a search fills its page limit, text output prints a hint to stderr with the total count (if known) and the next `--skip` value:
+In `-o text` (default), search and list commands write a `# ...` footer on the last line of stdout with the total count (if known) and the next `--cursor` or `--skip` value:
 
 ```
-  ┄┄ 20 results shown (20 of 847 total)  ·  use --all or --skip 20 for next page
+# 20 shown of 847; more may exist: --skip 20, or --all for everything
 ```
 
-In JSON mode, the `SearchResult` wrapper includes `total` when the backend reports it (Jira, GitHub, GitLab natively; YouTrack via a count API call).
+In `-o jsonl`, `issue search` streams one compact `WorkItem` JSON object per line with zero non-JSON lines on stdout.
 
 ### Examples
 
@@ -733,8 +728,8 @@ track i s "project: PROJ #Unresolved" --limit 20 --skip 20
 # Fetch ALL unresolved issues
 track i s "project: PROJ #Unresolved" --all
 
-# Fetch all issues as JSON (for scripting)
-track -o json i s "project: PROJ #Unresolved" --all
+# Fetch all issues as JSONL (1 JSON object per line, for scripting)
+track -o jsonl i s "project: PROJ #Unresolved" --all
 
 # Fetch all articles in a project
 track article list -p PROJ --all
@@ -748,24 +743,24 @@ track article list -p PROJ --all
 
 ```bash
 # YouTrack
-track PROJ-123                    # Basic info
+track PROJ-123                    # Basic info (compact text)
 track PROJ-123 --full             # With comments, links, subtasks
-track -o json PROJ-123            # JSON for parsing
+track -o jsonl PROJ-123           # 1-line JSONL for parsing
 
 # Jira
 track -b j PROJ-123
 track -b j PROJ-123 --full
-track -b j -o json PROJ-123
+track -b j -o jsonl PROJ-123
 
 # GitHub
 track -b gh PROJ-42
 track -b gh PROJ-42 --full
-track -b gh -o json PROJ-42
+track -b gh -o jsonl PROJ-42
 
 # GitLab
 track -b gl PROJ-42
 track -b gl PROJ-42 --full
-track -b gl -o json PROJ-42
+track -b gl -o jsonl PROJ-42
 ```
 
 ### Create Issue
@@ -867,12 +862,12 @@ per-issue lifecycle reporting. Supported on all backends.
 track i history PROJ-123                       # Full timeline, newest first
 track i history PROJ-123 --field status        # Only status transitions (canonical field)
 track i history PROJ-123 --since 24h            # Window: s/m/h/d/w
-track -o json i history PROJ-123                # {"issue": id, "changes": [{at, author, field, from, to}]}
+track -o jsonl i history PROJ-123               # Streams 1 HistoryEvent JSON object per line
 track -b gh i history 42                        # GitHub/GitLab use numeric ids
 ```
 
-There is no batch form (one call per issue): for board-level metrics, search
-for the candidate issues first, then call `i history` per issue.
+There is no batch form on `i history` directly: for multi-issue history, prefer
+`track i ix PROJ-1,PROJ-2 --include history` (or `-o jsonl`).
 
 `from`/`to` coverage differs by backend. Jira, YouTrack, and Linear carry the
 prior value for every field. The event-based backends (GitHub timeline, GitLab
@@ -962,7 +957,7 @@ track -b gl i ul 42 789
 
 ```bash
 # 1. Verify connection
-track doctor --all-backends -o json  # One command: per-backend capability audit
+track doctor --all-backends -o jsonl  # One command: per-backend capability audit
 track config test                  # Quick single-probe alternative (YouTrack default)
 track -b jira config test          # Jira
 track -b gh config test            # GitHub
@@ -973,26 +968,26 @@ track prime                        # States, required fields, enum values, users
 track prime -p PROJ                # Another cached project
 
 # 3. Full aggregated context, when the briefing is not enough
-track context                      # Full context from cache
+track context                      # Full context from cache (compact text)
 track context --refresh            # Force refresh from API
 track context --include-issues     # Include unresolved issues
-track -o json context              # JSON for parsing
+track -o jsonl context             # 1-line JSONL for parsing
 
 # Alternative: Refresh cache separately
 track cache refresh
 
 # 4. View cached context (includes projects, fields, users, query templates)
-track cache show                   # Text output
-track -o json cache show           # JSON for parsing
+track cache show                   # Compact text output
+track -o jsonl cache show          # 1-line JSONL for parsing
 
-# 5. Get unresolved issues
-track -o json i s "project: PROJ #Unresolved" --limit 20                          # YouTrack
-track -b j -o json i s "project = PROJ AND resolution IS EMPTY" --limit 20        # Jira
-track -b gh -o json i s "is:open" --limit 20                                      # GitHub
-track -b gl -o json i s "state=opened" --limit 20                                 # GitLab
+# 5. Get unresolved issues (compact TSV text by default, or -o jsonl for 1 JSON object per line)
+track -o jsonl i s "project: PROJ #Unresolved" --limit 20                          # YouTrack
+track -b j -o jsonl i s "project = PROJ AND resolution IS EMPTY" --limit 20        # Jira
+track -b gh -o jsonl i s "is:open" --limit 20                                      # GitHub
+track -b gl -o jsonl i s "state=opened" --limit 20                                 # GitLab
 ```
 
-**Tip**: Use `track context -o json` for a single-command context dump optimized for AI sessions.
+**Tip**: Use `track prime` (compact text) or `track -o jsonl context` for a single-command context dump optimized for AI sessions.
 
 ### Cache Freshness
 
@@ -1001,7 +996,7 @@ Check cache age and conditionally refresh:
 ```bash
 # Check cache status (age, freshness, data counts)
 track cache status
-track -o json cache status
+track -o jsonl cache status
 
 # Conditional refresh - only if cache is older than duration
 track cache refresh --if-stale 1h      # Refresh if older than 1 hour
@@ -1041,7 +1036,7 @@ commands:
   ends with `… +N more (<command that lists them>)`.
 - Lines starting with `!` are warnings: no cache yet, a cache written for another backend or
   another instance of it (its data is then not shown), or a cache older than a day.
-- `track -o json prime` gives the same facts as JSON.
+- `track -o jsonl prime` gives the same facts on a single JSON line.
 - `track prime --hook=<agent>` is for session-start hooks (`claude`, the default, `codex`,
   `cursor`, `antigravity`, `gemini`, `orek`). It prints that agent's hook JSON, always exits 0,
   and prints `{}` unless the session's folder has its own `.track.toml` (or `--config` is given).
@@ -1056,7 +1051,7 @@ track context --project PROJ         # Filter to specific project
 track context --refresh              # Force refresh from API
 track context --include-issues       # Include unresolved issues
 track context --issue-limit 25       # Limit included issues (default: 10)
-track -o json context                # JSON output for parsing
+track -o jsonl context               # 1-line JSONL output for parsing
 ```
 
 **Output includes**: Backend info, projects, custom fields with enum values, tags/labels, link types, the selected workflow pack (if any), query templates (pack first, then unshadowed built-ins), assignable users, workflow hints (state transitions), issue counts per project/template, recent issues. Pack queries are marked as higher precedence; shadowed built-in counts are omitted.
@@ -1136,7 +1131,7 @@ without `--state` uses the project's only resolved state when there is exactly o
 
 The CLI automatically verifies issue creation and update operations to detect "silent failures" where the backend ignores a requested field change (common with read-only fields or invalid state transitions).
 
-- **Warnings**: If a requested field change is ignored, the CLI will output a HTTP-success but print a `⚠ Warning:` to `stderr`. This helps AI agents realize that an update failed to apply.
+- **Warnings**: If a requested field change is ignored, the CLI exits 0 but prints `warning:` to `stderr`. This helps AI agents realize that an update failed to apply.
 - **Complete Diffing**: Use the `--verbose` (`-v`) flag on `create` or `update` commands to force an explicit "From -> To" diff of all fields. This diff detects:
   - Requested changes (e.g. `Summary: Old -> New`)
   - Server-side side effects (e.g. `(Side Effect) Stage: Open -> Done`)
@@ -1154,14 +1149,14 @@ track i u PROJ-123 --state "Done" --verbose
 
 ### Workflow Hints
 
-The cache holds each project's state fields and their states, in workflow order, with the resolved ones marked. `track prime` prints them on one line; `track context` has them as JSON.
+The cache holds each project's state fields and their states, in workflow order, with the resolved ones marked. `track prime` prints them on one line; `track context` has them as JSONL.
 
 ```bash
 track prime -p PROJ
 # state field: Stage = Backlog → Develop → Review → Test → Done*   (* = resolved)
 ```
 
-**JSON structure** (from `track -o json context`):
+**JSONL schema fields** (from `track -o jsonl context`):
 ```json
 {
   "workflow_hints": [{
@@ -1187,10 +1182,10 @@ Use the names exactly as listed. No tracker exposes its permitted transitions th
 The cache stores comprehensive tracker context locally for fast lookups and AI context:
 
 ```bash
-track cache refresh       # Fetch and store all cacheable data
-track cache show          # Display cached data (text)
-track -o json cache show  # JSON format (for programmatic use)
-track cache path          # Show cache directory location
+track cache refresh        # Fetch and store all cacheable data
+track cache show           # Display cached data (compact text)
+track -o jsonl cache show  # 1-line JSONL format (for programmatic use)
+track cache path           # Show cache directory location
 ```
 
 **Cache location**:
@@ -1245,39 +1240,33 @@ Replace `{PROJECT}` with the actual project key (e.g., `PROJ`)
 
 ## Output Formats
 
+`track` v3.0 has strictly two output formats (`-o, --format <text|jsonl>`, or `TRACK_OUTPUT=text|jsonl`; an explicit `-o` always wins):
+
 ```bash
-# Text output (default) - human readable
+# Compact plain text (default, -o text / TRACK_OUTPUT=text)
 track PROJ-123
+track -o text PROJ-123
 
-# JSON output - for programmatic parsing
-track -o json PROJ-123
-track --format json p ls
-
-# JSON Lines - the same document, compacted: one issue per line
+# Compact JSON Lines (-o jsonl / TRACK_OUTPUT=jsonl): 1 JSON object per line
+track -o jsonl PROJ-123               # Single-object command: 1 compact JSON line
+track --format jsonl p ls             # List command: 1 project JSON object per line
 track -o jsonl i s "project: PROJ #Unresolved"
-track -o jsonl PROJ-123              # an object prints on a single line
 
-# Projected JSON/JSONL
-track i s --stage in_progress -o json --select key,title,status.stage,attributes.Components.value
+# Projected JSONL (--select)
+track i s --stage in_progress -o jsonl --select key,title,status.stage,attributes.Components.value
 ```
 
-**Always use `-o json` or `-o jsonl` when parsing output programmatically.**
+**Use default compact text (`-o text`) for token-efficient reading, or `-o jsonl` (optionally with `--select`) when parsing JSON programmatically.**
 
-`-o jsonl` works for every command that prints JSON (`completions` rejects it) and prints the
-same document as `-o json`, rendered compactly. List commands such as `issue search` (`i s`),
-`project list` (`p ls`), `issue comments`, and `issue history` return a bare JSON array `[...]`
-under `-o json` (not an object envelope); under `-o jsonl`, each element is one line and an empty
-array prints nothing. Anything else (an object such as `i g`, a batch summary, a report) is a
-single line. Nested arrays stay inside their line. In both modes stdout holds only JSON; warnings,
-progress and errors go to stderr. `issue inspect --jsonl` streams one result per item.
+`-o jsonl` works for every command except `completions`. List commands (`issue search`, `project list`, `tags list`, `issue comments`, `issue history`, `article list`, `article search`) and `issue inspect` stream one compact JSON object per line (and 0 lines when empty). Single-object commands (`issue get`, `project fields`, `context`, `prime`, `doctor`, `apply`, single writes, batch mutation summaries) emit a single compact JSON line. Nested arrays stay inside their line. In `-o jsonl`, stdout holds only JSONL; warnings and errors go to stderr.
 
-`--select` keeps only the listed fields of whatever JSON a command prints: comma-separated
-dotted paths, on any command, with `-o json` or `-o jsonl`. Paths walk into nested arrays, so
-they work on the `--full` and `inspect` envelopes too.
+`--select` keeps only the listed fields of whatever JSONL a command prints: comma-separated
+dotted paths, on any command, with `-o jsonl`. Paths walk into nested arrays, so they work on
+the `--full` envelope and streaming `inspect` lines too.
 
 ```bash
-track -o json i s --stage in_progress --select key,title,status.stage,status.name,priority,assignees.handle,attributes.Components.value
-track -o json PROJ-1 --full --select item.key,item.status.stage,comments.items.body
+track -o jsonl i s --stage in_progress --select key,title,status.stage,status.name,priority,assignees.handle,attributes.Components.value
+track -o jsonl PROJ-1 --full --select item.key,item.status.stage,comments.items.body
 track -o jsonl p ls --select key,name
 ```
 
@@ -1289,15 +1278,12 @@ track -o jsonl p ls --select key,name
 - A path missing from one record is omitted from that record.
 - A selection that matches nothing at all is an error (`select_no_match`, exit 5), not `{}`.
   After a write (create, update, delete, comment, ...) it is a warning on stderr instead: the
-  write is done, so the command prints its whole JSON output and exits 0.
-- Text output (including `-o agent`) rejects the flag.
+  write is done, so the command prints its whole JSONL output and exits 0.
+- Text output (`-o text`) rejects the flag.
 
-### Agent output (default, `-o agent`)
+### Compact text output (default, `-o text`)
 
-`agent` is the default output format: compact text written for an AI agent to read, with no color,
-no decoration, and nothing cut without saying so. Pass `-o text` or set `TRACK_OUTPUT=text` for
-human-oriented colored text (`TRACK_OUTPUT` overrides the default when `-o` is omitted; an explicit
-`-o` always wins, and an empty or unknown value is ignored).
+`text` (`-o text` or `TRACK_OUTPUT=text`) is the default output format: compact plain text with zero ANSI colors, zero decoration, and explicit completeness footers.
 
 ```
 $ track i s --stage todo,in_progress --limit 2
@@ -1307,37 +1293,36 @@ DEMO-2	in_progress	In Progress	High	-	Fix login timeout
 # 2 shown of 57; more may exist: --skip 2, or --all for everything
 ```
 
-| Command | Agent output |
-|---------|--------------|
-| `issue search` | TSV rows (`# key\tstage\tstatus\tpriority\tassignee\ttitle`), then a last line stating completeness |
-| `issue get` | Key and title, status/stage/priority/kind/assignees/milestone/parent, attributes, dates, then full body |
-| `issue get --full` | Same, plus relations (`[id] kind -> target_key`) and comments |
-| `issue create` / `update` / `start` / `done` | One line: what was done and the final status/stage/field values |
-| `issue comments`, `project fields`, batch results | One line per item; `project fields` includes the values |
-| `article list` / `search` | One line per document without body (`article get` prints it whole), then completeness footer |
+| Command | Compact text output (`-o text`) |
+|---------|---------------------------------|
+| `issue search` | TSV rows (`# key\tstage\tstatus\tpriority\tassignee\ttitle`), then a `# N shown, ...` footer |
+| `issue get` | Key and title, `status:` line, optional `fields:` line, `meta:` line, then 2-space indented `body:` |
+| `issue get --full` | Same, plus `relations (N):` (`[kind] id -> target_key`), `subtasks (N):`, and `comments (N):` (indented) |
+| `issue inspect` | `---`-separated item detail blocks, ending with `# inspected N (S ok, F failed)` |
+| `issue create` / `update` / `start` / `done` | 1-line `<verb> <key> ...` receipt showing final status/stage and set fields |
+| `issue comments`, `project fields`, `project list`, `tags list` | TSV rows or indented comment blocks with `# N shown, ...` completeness footer |
+| `article list` / `search` | TSV rows without body (`article get` prints full 2-space indented `body:`), then completeness footer |
 | `context` | The `track prime` briefing (plus unresolved items TSV when `--include-issues`) |
-| everything else | Uncolored plain text |
 
-It is typically a third to a fifth of the size of the JSON for the same data.
+It is typically a third to a fifth of the size of JSONL for the same data.
 
-When a search or list fills its limit, a one-line hint with the next `--cursor` or `--skip` value
-(and a total when one is known) goes to stderr, in JSON and JSONL mode too: a full page of JSON
-otherwise looks exactly like a complete result. `-o agent` puts the verdict on the last line of
-stdout instead, `complete` or how to get the rest, for `issue search`, `article list` and
-`article search` alike.
+In `-o text`, search and list commands put a `# ...` completeness or pagination footer on the last
+line of stdout (`complete`, how to fetch the next page with `--cursor` / `--skip`, or `cut at
+TRACK_MAX_RESULTS=...`). In `-o jsonl`, stdout stays pure JSONL (one JSON object per line), and a
+`warning:` line goes to stderr when `--all` hits `TRACK_MAX_RESULTS`.
 
-`issue start` / `issue complete` JSON reports:
+`issue start` / `issue complete` JSONL reports:
 `{"success": true, "id": "10234", "key": "PROJ-123", "action": "completed", "requested": {"stage": "done"}, "status": {"name": "Done", "stage": "done"}}`.
 
 Subcommand help lists that command's own options. The global options (`-o`, `--select`, `-v`,
-`--color`, `-b`, `--config`, `--url`, `--token`, `--no-cache`, `--error-format`) are documented
-once, in `track --help`, and accepted everywhere.
+`-b`, `--config`, `--url`, `--token`, `--no-cache`, `--error-format`) are documented once, in
+`track --help`, and accepted everywhere.
 
 ---
 
 ## Error Handling
 
-> 2.0 changed exit codes and JSON-mode errors; see "Upgrading to 2.0" in the README.
+> 3.0 builds on 2.0's exit codes and JSON-mode error envelopes; see "Upgrading to 3.0" in the README.
 
 A failure prints up to three lines on stderr and exits with a code that names its kind:
 
@@ -1348,9 +1333,9 @@ Hint: `track prime` lists this project's fields and their values; --no-validate 
 ```
 
 `Code:` is a short, stable name to branch on; `Hint:` is the next step, when one is known.
-With `-o json` or `-o jsonl` the error is one JSON object on one line of stderr instead:
-`{"error": {"code", "message", "hint", "retryable"}}`. `--error-format text|json` (or
-`TRACK_ERROR_FORMAT`) chooses explicitly. `retryable` is true when the same command may work
+With `-o jsonl` the error defaults to one JSON object on one line of stderr instead:
+`{"error": {"code", "message", "hint", "retryable"}}`. `--error-format text|json` (alias `jsonl`,
+or `TRACK_ERROR_FORMAT`) chooses explicitly. `retryable` is true when the same command may work
 if run again later.
 
 The exit code says what kind of failure it was:
@@ -1376,7 +1361,7 @@ The exit code says what kind of failure it was:
 | `invalid_state` | `issue start` / `complete` asked for a state the project does not have |
 | `template_not_found` | No such `-T` template, or it does not apply to this project |
 | `unknown_topic` | `track guide` has no such topic; the message lists the topics |
-| `select_no_match` | `--select` paths are not in this command's JSON (a read; after a write it is a warning) |
+| `select_no_match` | `--select` paths are not in this command's JSONL (a read; after a write it is a warning) |
 | `not_configured`, `token_refused` | No usable config, or a repository config tried to redirect the token |
 | `invalid_input`, `unsupported`, `conflict`, `api` | The tracker refused the request |
 | `rate_limited`, `server`, `network` | Retryable: the tracker is limiting, failing or unreachable |
@@ -1421,8 +1406,8 @@ track config show                  # Show current config (including backend)
 track config keys                  # List all config keys
 
 # === YOUTRACK (when default or with -b yt) ===
-track PROJ-123                     # Get issue
-track -o json PROJ-123             # Get as JSON
+track PROJ-123                     # Get issue (compact text)
+track -o jsonl PROJ-123            # Get as 1-line JSONL
 track i s "project: PROJ #Unresolved" --limit 20  # or --all
 track i new -p PROJ -s "Summary" --priority "Normal"
 track i u PROJ-123 --field "Stage=Done"
@@ -1439,7 +1424,7 @@ track bundle create "Status" -t state --values "Open,Done" --resolved "Done"
 
 # === JIRA (when default or with -b j) ===
 track -b j PROJ-123                # Get issue (or just 'track PROJ-123' if default is jira)
-track -b j -o json PROJ-123        # Get as JSON
+track -b j -o jsonl PROJ-123       # Get as 1-line JSONL
 track -b j i s "project = PROJ AND resolution IS EMPTY" --limit 20
 track -b j i new -p PROJ -s "Summary"
 track -b j i u PROJ-123 --summary "New title"
@@ -1449,7 +1434,7 @@ track -b j p ls                    # List projects
 
 # === GITHUB (when default or with -b gh) ===
 track -b gh PROJ-42                # Get issue by number
-track -b gh -o json PROJ-42        # Get as JSON
+track -b gh -o jsonl PROJ-42       # Get as 1-line JSONL
 track -b gh i s "is:open" --limit 20
 track -b gh i new -s "Summary"     # Create issue (project from config)
 track -b gh i u PROJ-42 --summary "New title"
@@ -1459,7 +1444,7 @@ track -b gh p ls                   # List repos
 
 # === GITLAB (when default or with -b gl) ===
 track -b gl PROJ-42                # Get issue by IID
-track -b gl -o json PROJ-42        # Get as JSON
+track -b gl -o jsonl PROJ-42       # Get as 1-line JSONL
 track -b gl i s "state=opened" --limit 20
 track -b gl i new -s "Summary"     # Create issue (project from config)
 track -b gl i u PROJ-42 --summary "New title"
@@ -1470,7 +1455,7 @@ track -b gl p ls                   # List projects
 
 # === LINEAR (when default or with -b lin) ===
 track -b lin ORE-123               # Get issue by Linear identifier
-track -b lin -o json ORE-123       # Get as JSON
+track -b lin -o jsonl ORE-123      # Get as 1-line JSONL
 track -b lin i s "project: ORE #Unresolved" --limit 20
 track -b lin i new -p ORE -s "Summary" --field "Project=Track CLI"
 track -b lin i u ORE-123 --state Done
@@ -1562,7 +1547,7 @@ default_linear_project = "Track CLI"
 
 1. **Persistent backend**: `track config backend github` sets default permanently
 2. **Backend override**: `-b github`/`-b gh`, `-b gitlab`/`-b gl`, or `-b linear`/`-b lin` overrides per-command
-3. **JSON output**: Always use `-o json` for programmatic parsing
+3. **Output formats**: Default `-o text` emits compact uncolored plain text; pass `-o jsonl` (optionally with `--select`) for 1-JSON-object-per-line output
 4. **Issue shortcut**: `track PROJ-123` = `track issue get PROJ-123`
 5. **Default project**: `track config project PROJ` to skip `-p` flag
 6. **Field discovery**: `track p f PROJ` or `track cache show` lists custom fields with valid values

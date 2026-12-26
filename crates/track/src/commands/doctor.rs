@@ -1,7 +1,6 @@
 //! `track doctor` — non-mutating backend capability and connectivity audit.
 
 use anyhow::{Result, anyhow};
-use colored::Colorize;
 use serde::Serialize;
 
 use crate::app::{AppContext, BackendDiagnostic, CheckResult, CheckStatus, DiagnosticOpts};
@@ -230,37 +229,32 @@ fn render_text(report: &DoctorReport, presenter: &Presenter<'_>) -> Result<()> {
     let mut out = String::new();
     for backend in &report.backends {
         let status_label = match backend.status {
-            CheckStatus::Ok => "ok".green().bold().to_string(),
-            CheckStatus::Degraded => "degraded".yellow().bold().to_string(),
-            CheckStatus::Failed => "failed".red().bold().to_string(),
-            CheckStatus::Skipped => "skipped".dimmed().to_string(),
+            CheckStatus::Ok => "ok",
+            CheckStatus::Degraded => "degraded",
+            CheckStatus::Failed => "failed",
+            CheckStatus::Skipped => "skipped",
         };
-        out.push_str(&format!(
-            "{} [{}]\n",
-            backend.backend.cyan().bold(),
-            status_label
-        ));
+        out.push_str(&format!("backend: {} [{status_label}]\n", backend.backend));
         for check in &backend.checks {
             let tag = match check.status {
-                CheckStatus::Ok => "OK".green().to_string(),
-                CheckStatus::Degraded => "WARN".yellow().to_string(),
-                CheckStatus::Failed => "FAIL".red().to_string(),
-                CheckStatus::Skipped => "SKIP".dimmed().to_string(),
+                CheckStatus::Ok => "ok",
+                CheckStatus::Degraded => "warn",
+                CheckStatus::Failed => "fail",
+                CheckStatus::Skipped => "skip",
             };
             let msg = check
                 .message
                 .as_deref()
-                .map(|m| format!(" — {m}"))
+                .map(|m| format!(" | {m}"))
                 .unwrap_or_default();
-            out.push_str(&format!("  [{tag}] {}{msg}\n", check.name));
+            out.push_str(&format!("  {tag:<4} {}{msg}\n", check.name));
         }
         if let Some(rec) = &backend.recommendation {
-            out.push_str(&format!("  Hint: {rec}\n"));
+            out.push_str(&format!("  hint: {rec}\n"));
         }
-        out.push('\n');
     }
     out.push_str(&format!(
-        "Summary: {} checked ({} ok, {} degraded, {} failed)\n",
+        "# summary: {} checked ({} ok, {} degraded, {} failed)\n",
         report.summary.backends_checked,
         report.summary.ok,
         report.summary.degraded,

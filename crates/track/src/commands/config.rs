@@ -38,13 +38,12 @@ fn effective_value(
         .find_map(|(level, cfg)| (spec.get)(cfg).map(|value| (value, *level)))
 }
 
-/// Colored `[project]` / `[global]` / `[config]` label for a config level.
-fn level_tag(level: &str) -> String {
-    use colored::Colorize;
+/// `[project]` / `[global]` / `[config]` label for a config level.
+fn level_tag(level: &str) -> &'static str {
     match level {
-        "global" => "[global]".yellow().to_string(),
-        "config" => "[config]".magenta().to_string(),
-        _ => "[project]".cyan().to_string(),
+        "global" => "[global]",
+        "config" => "[config]",
+        _ => "[project]",
     }
 }
 
@@ -64,8 +63,6 @@ fn show_config(
     cli_token: Option<&str>,
     presenter: &Presenter<'_>,
 ) -> Result<()> {
-    use colored::Colorize;
-
     // --config / TRACKER_CONFIG replaces both files, so only it is shown.
     let files = match explicit_config {
         Some(path) => vec![ConfigFile {
@@ -91,12 +88,9 @@ fn show_config(
         if presenter.is_json() {
             presenter.render_json(&serde_json::json!({}))?;
         } else {
-            println!("No configuration found.");
-            println!(
-                "Run '{}' or '{}' to create one.",
-                "track init --url <URL> --token <TOKEN>".cyan(),
-                "track init --global --url <URL> --token <TOKEN>".cyan()
-            );
+            presenter.render_text(
+                "No configuration found.\nRun 'track init --url <URL> --token <TOKEN>' or 'track init --global --url <URL> --token <TOKEN>' to create one.",
+            )?;
         }
         return Ok(());
     }
@@ -125,17 +119,21 @@ fn show_config(
             "token_redirect": redirect,
         }))?;
     } else {
-        println!("{}:", "Configuration".white().bold());
+        let mut out = String::from("Configuration:\n");
         for file in &files {
             let Some(path) = &file.path else { continue };
             let status = if file.config.is_some() {
-                "(exists)".green().to_string()
+                "(exists)"
             } else {
-                "(not found)".dimmed().to_string()
+                "(not found)"
             };
-            println!("  {} {} {}", level_tag(file.level), path.display(), status);
+            out.push_str(&format!(
+                "  {} {} {status}\n",
+                level_tag(file.level),
+                path.display()
+            ));
         }
-        println!();
+        out.push('\n');
 
         let mut current_section = None;
         for spec in CONFIG_KEYS {
@@ -146,25 +144,21 @@ fn show_config(
                 Some((section, label)) => {
                     if current_section != Some(section) {
                         current_section = Some(section);
-                        println!();
-                        println!("  {}:", format!("[{section}]").white().bold());
+                        out.push_str(&format!("\n  [{section}]:\n"));
                     }
                     format!("  {label}")
                 }
                 None => spec.key.to_string(),
             };
-            let display = if spec.secret {
-                "(set)".green().to_string()
-            } else {
-                value.cyan().to_string()
-            };
-            println!("  {} {}: {}", level_tag(source), label.dimmed(), display);
+            let display = spec.displayed(&value, HIDDEN_SECRET);
+            out.push_str(&format!("  {} {label}: {display}\n", level_tag(source)));
         }
 
         if let Some(redirect) = &redirect {
-            println!();
-            print_token_redirect(redirect);
+            out.push('\n');
+            out.push_str(&format_token_redirect(redirect));
         }
+        presenter.render_text(&out)?;
     }
     Ok(())
 }
@@ -187,35 +181,26 @@ fn current_token_redirect(
         .flatten()
 }
 
-fn print_token_redirect(redirect: &TokenRedirect) {
-    use colored::Colorize;
+fn format_token_redirect(redirect: &TokenRedirect) -> String {
     let own = redirect
         .own_endpoint
         .as_deref()
         .map(|own| format!(" instead of {own}"))
         .unwrap_or_default();
     if redirect.trusted {
-        println!(
-            "  {} {} sends your {} token to {}{} (trusted with 'track config trust').",
-            "✓".green().bold(),
+        format!(
+            "  trusted: {} sends your {} token to {}{own} (trusted with 'track config trust').\n",
             redirect.project_config.display(),
             redirect.backend,
-            redirect.endpoint.cyan(),
-            own
-        );
+            redirect.endpoint,
+        )
     } else {
-        println!(
-            "  {} {} sends your {} token to {}{}.",
-            "⚠ Warning:".yellow().bold(),
+        format!(
+            "  warning: {} sends your {} token to {}{own}.\n    track refuses to connect until you run 'track config trust' in this directory.\n",
             redirect.project_config.display(),
             redirect.backend,
-            redirect.endpoint.cyan(),
-            own
-        );
-        println!(
-            "    track refuses to connect until you run '{}' in this directory.",
-            "track config trust".cyan()
-        );
+            redirect.endpoint,
+        )
     }
 }
 
@@ -229,18 +214,15 @@ pub fn handle_config_trust(
     effective: &Config,
     presenter: &Presenter<'_>,
 ) -> Result<()> {
-    use colored::Colorize;
-
     let Some(redirect) =
         token_guard::find_token_redirect(explicit_config, backend, cli_url, cli_token, effective)?
     else {
         if presenter.is_json() {
             presenter.render_json(&serde_json::json!({ "trusted": false, "backend": backend }))?;
         } else {
-            println!(
-                "Nothing to trust: this directory's .track.toml does not send your {} token to a URL of its own.",
-                backend
-            );
+            presenter.render_text(&format!(
+                "Nothing to trust: this directory's .track.toml does not send your {backend} token to a URL of its own."
+            ))?;
         }
         return Ok(());
     };
@@ -260,14 +242,12 @@ pub fn handle_config_trust(
         } else {
             "Already trusted:"
         };
-        println!(
-            "{} {} {} to send your {} token to {}.",
-            "✓".green().bold(),
-            verb,
+        presenter.render_text(&format!(
+            "{verb} {} to send your {} token to {}.",
             redirect.project_config.display(),
             redirect.backend,
-            redirect.endpoint.cyan()
-        );
+            redirect.endpoint
+        ))?;
     }
     Ok(())
 }
@@ -287,8 +267,7 @@ pub fn handle_config_backend(
             "backend": backend_name
         }))?;
     } else {
-        use colored::Colorize;
-        println!("Default backend set to: {}", backend_name.cyan().bold());
+        presenter.render_text(&format!("updated backend = {backend_name}"))?;
     }
     Ok(())
 }
@@ -341,50 +320,14 @@ pub fn handle_config_local(
                     .collect();
                 presenter.render_json(&keys)?;
             } else {
-                use colored::Colorize;
-                println!("{}:", "Available Configuration Keys".white().bold());
-                println!();
+                let mut out = String::from("# key\ttype\tdescription\n");
                 for spec in CONFIG_KEYS {
-                    println!(
-                        "  {} ({})",
-                        spec.key.cyan().bold(),
-                        spec.value_type.dimmed()
-                    );
-                    println!("    {}", spec.description);
+                    out.push_str(&format!(
+                        "{}\t{}\t{}\n",
+                        spec.key, spec.value_type, spec.description
+                    ));
                 }
-                println!();
-                println!("{}:", "Example .track.toml file".white().bold());
-                println!(
-                    r#"
-  # Global settings
-  backend = "youtrack"
-  default_project = "PROJ"
-
-  # YouTrack-specific settings
-  [youtrack]
-  url = "https://youtrack.example.com"
-  token = "perm:xxx"
-
-  # Jira-specific settings (used when backend = "jira")
-  [jira]
-  url = "https://company.atlassian.net"
-  email = "user@company.com"
-  token = "api-token"
-
-  # Linear-specific settings (used when backend = "linear")
-  [linear]
-  token = "lin_api_xxx"
-  url = "https://linear.app/company"
-  default_team = "PROJ"
-"#
-                );
-                println!("{}:", "Usage".white().bold());
-                println!(
-                    "  Set a value:  {}",
-                    "track config set <key> <value>".cyan()
-                );
-                println!("  Get a value:  {}", "track config get <key>".cyan());
-                println!("  Show config:  {}", "track config show".cyan());
+                presenter.render_text(&out)?;
             }
             Ok(())
         }
@@ -394,22 +337,17 @@ pub fn handle_config_local(
             let mut cfg = loaded.unwrap_or_default();
             (spec.set)(&mut cfg, value)?;
             cfg.save(&config_path)?;
+            let shown_val = spec.displayed(value, HIDDEN_SECRET);
 
             if presenter.is_json() {
                 presenter.render_json(&serde_json::json!({
                     "success": true,
                     "key": spec.key,
-                    "value": spec.displayed(value, HIDDEN_SECRET),
+                    "value": shown_val,
                     "level": level
                 }))?;
             } else {
-                use colored::Colorize;
-                println!(
-                    "{} Set {} = {}",
-                    level_tag(level),
-                    spec.key.cyan().bold(),
-                    spec.displayed(value, HIDDEN_SECRET).green()
-                );
+                presenter.render_text(&format!("updated {} = {shown_val} ({level})", spec.key))?;
             }
             Ok(())
         }
@@ -444,18 +382,15 @@ pub fn handle_config_local(
                     "global_value": global_value,
                     "project_value": project_value,
                 }))?;
+            } else if let Some((value, source)) = &effective {
+                presenter.render_text(&format!(
+                    "{} {} = {}",
+                    level_tag(source),
+                    spec.key,
+                    spec.displayed(value, HIDDEN_SECRET)
+                ))?;
             } else {
-                use colored::Colorize;
-                if let Some((value, source)) = &effective {
-                    println!(
-                        "{} {} = {}",
-                        level_tag(source),
-                        spec.key.cyan(),
-                        spec.displayed(value, HIDDEN_SECRET).green()
-                    );
-                } else {
-                    println!("{} is not set", spec.key.cyan());
-                }
+                presenter.render_text(&format!("{} is not set (unset)", spec.key))?;
             }
             Ok(())
         }
@@ -476,12 +411,8 @@ pub fn handle_config_local(
                         "message": "Configuration cleared"
                     }))?;
                 } else {
-                    use colored::Colorize;
-                    println!(
-                        "{} {}",
-                        level_tag(level),
-                        "Default project and backend cleared.".green()
-                    );
+                    presenter
+                        .render_text(&format!("cleared default_project, backend ({level})"))?;
                 }
             } else if presenter.is_json() {
                 presenter.render_json(&serde_json::json!({
@@ -490,7 +421,6 @@ pub fn handle_config_local(
                     "message": "No configuration to clear"
                 }))?;
             } else {
-                use colored::Colorize;
                 let file_name = if *global {
                     "~/.tracker-cli/.track.toml".to_string()
                 } else if let Some(path) = explicit_config {
@@ -498,7 +428,7 @@ pub fn handle_config_local(
                 } else {
                     ".track.toml".to_string()
                 };
-                println!("No {} configuration found.", file_name.cyan());
+                presenter.render_text(&format!("No {file_name} configuration found."))?;
             }
             Ok(())
         }
@@ -518,30 +448,31 @@ pub fn handle_config_local(
                 }
                 presenter.render_json(&payload)?;
             } else {
-                use colored::Colorize;
+                let mut out = String::new();
                 if let Some(path) = explicit_config {
                     let status = if path.exists() {
-                        "(exists)".green().to_string()
+                        "(exists)"
                     } else {
-                        "(not found)".dimmed().to_string()
+                        "(not found)"
                     };
-                    println!("Config:  {} {}", path.display(), status);
+                    out.push_str(&format!("Config:  {} {status}\n", path.display()));
                 }
                 if let Some(global) = config::global_config_path() {
                     let status = if global.exists() {
-                        "(exists)".green().to_string()
+                        "(exists)"
                     } else {
-                        "(not found)".dimmed().to_string()
+                        "(not found)"
                     };
-                    println!("Global:  {} {}", global.display(), status);
+                    out.push_str(&format!("Global:  {} {status}\n", global.display()));
                 }
                 let project = config::local_track_config_path()?;
                 let status = if project.exists() {
-                    "(exists)".green().to_string()
+                    "(exists)"
                 } else {
-                    "(not found)".dimmed().to_string()
+                    "(not found)"
                 };
-                println!("Project: {} {}", project.display(), status);
+                out.push_str(&format!("Project: {} {status}\n", project.display()));
+                presenter.render_text(&out)?;
             }
             Ok(())
         }
@@ -549,17 +480,12 @@ pub fn handle_config_local(
             let removed = token_guard::untrust_repository_config()?;
             if presenter.is_json() {
                 presenter.render_json(&serde_json::json!({ "removed": removed }))?;
+            } else if removed == 0 {
+                presenter.render_text("Nothing to untrust for this directory's .track.toml.")?;
             } else {
-                use colored::Colorize;
-                if removed == 0 {
-                    println!("Nothing to untrust for this directory's .track.toml.");
-                } else {
-                    println!(
-                        "{} Removed {} trusted token destination(s) for this directory's .track.toml.",
-                        "✓".green().bold(),
-                        removed
-                    );
-                }
+                presenter.render_text(&format!(
+                    "Removed {removed} trusted token destination(s) for this directory's .track.toml."
+                ))?;
             }
             Ok(())
         }
@@ -601,8 +527,7 @@ pub fn handle_config_online(
                     "default_project": project.key
                 }))?;
             } else {
-                use colored::Colorize;
-                println!("Default project set to: {}", project.key.cyan().bold());
+                presenter.render_text(&format!("updated default_project = {}", project.key))?;
             }
             Ok(())
         }
@@ -630,12 +555,11 @@ pub fn handle_config_online(
                     "projects_count": projects.len()
                 }))?;
             } else {
-                use colored::Colorize;
-                println!("{} Connected to {}", "✓".green().bold(), url.cyan());
-                println!(
-                    "  {} projects accessible",
-                    projects.len().to_string().white().bold()
-                );
+                presenter.render_text(&format!(
+                    "connected {url} | backend: {} | projects: {}",
+                    ctx.backend_name,
+                    projects.len()
+                ))?;
             }
             Ok(())
         }

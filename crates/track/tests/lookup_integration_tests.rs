@@ -331,7 +331,9 @@ fn dry_run_validates_without_writing() {
         .arg("--dry-run")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Dry run OK"));
+        .stdout(predicate::str::contains(
+            "dry-run create DEMO  Fix login timeout bug | ok",
+        ));
     assert!(!take_calls(&scenario).contains(&"create_item".to_string()));
 
     track_mock_demo(&dir, &scenario)
@@ -532,7 +534,7 @@ fn a_dry_run_that_cannot_read_the_schema_fails_instead_of_passing() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!output.status.success(), "{stdout}");
-    assert!(!stdout.contains("Dry run OK"), "{stdout}");
+    assert!(!stdout.contains("dry-run create"), "{stdout}");
     assert!(!take_calls(&scenario).contains(&"create_item".to_string()));
 }
 

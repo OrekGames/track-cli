@@ -1,46 +1,34 @@
-//! Stateless `v3.0` output presenter (`-o text | agent | json | jsonl` + `--select`).
+//! Stateless `v3.0` output presenter (`-o text | jsonl` + `--select`).
 //!
 //! Zero process-global flags: callers pass an immutable [`OutputOpts`] into
 //! [`Presenter`], which buffers stdout through a single `BufWriter<StdoutLock>`
 //! per render call.
 
-use std::io::{BufWriter, IsTerminal, Write};
+use std::io::{BufWriter, Write};
 
-use colored::Colorize;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+use crate::app::IncludeWarning;
 use crate::domain::{
     Attachment, BundleDefinition, Capped, Comment, CustomFieldDefinition, Document, FieldSchemaDef,
-    HistoryEvent, LabelRef, PriorityLevel, Project, WorkItem, unicode_eq_ignore_case,
+    HistoryEvent, LabelRef, Project, Relation, WorkItem, unicode_eq_ignore_case,
 };
 
 /// Environment variable selecting default output format when `-o` is omitted.
 pub const OUTPUT_ENV: &str = "TRACK_OUTPUT";
-/// Value installed by coding-agent hooks (`-o agent`).
-pub const OUTPUT_ENV_VALUE: &str = "agent";
 
-/// Rendering mode selected from `-o` / `TRACK_OUTPUT` (defaults to [`RenderMode::Agent`]).
+/// Rendering mode selected from `-o` / `TRACK_OUTPUT` (defaults to [`RenderMode::Text`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RenderMode {
     #[default]
-    Agent,
     Text,
-    Json,
     Jsonl,
 }
 
 impl RenderMode {
     pub const fn is_json(self) -> bool {
-        matches!(self, Self::Json | Self::Jsonl)
-    }
-
-    pub const fn is_jsonl(self) -> bool {
         matches!(self, Self::Jsonl)
-    }
-
-    pub const fn is_agent(self) -> bool {
-        matches!(self, Self::Agent)
     }
 }
 
@@ -53,7 +41,7 @@ pub struct Selection {
     pub must_match: bool,
 }
 
-/// Immutable output configuration constructed once in `bin/track.rs`.
+/// Immutable output configuration constructed once in `entrypoint.rs`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutputOpts {
     pub mode: RenderMode,
@@ -99,11 +87,7 @@ impl<'a> Presenter<'a> {
         self.opts.mode.is_json()
     }
 
-    pub const fn is_agent(&self) -> bool {
-        self.opts.mode.is_agent()
-    }
-
-    /// Write `value` as pretty JSON or compact JSONL, applying `--select` when set.
+    /// Write `value` as compact JSONL, applying `--select` when set.
     pub fn render_json<T: Serialize + ?Sized>(&self, value: &T) -> anyhow::Result<()> {
         let stdout = std::io::stdout();
         let mut writer = BufWriter::new(stdout.lock());
@@ -112,19 +96,18 @@ impl<'a> Presenter<'a> {
         Ok(())
     }
 
-    /// Serialize `value` into a writer with `--select` and JSON/JSONL formatting.
+    /// Serialize `value` into a writer with `--select` and compact JSONL formatting.
     pub fn write_json_value<W: Write, T: Serialize + ?Sized>(
         &self,
         writer: &mut W,
         value: &T,
     ) -> anyhow::Result<()> {
-        let jsonl = self.opts.mode.is_jsonl();
         let Some(selection) = &self.opts.selection else {
-            return write_json(writer, value, jsonl);
+            return write_json(writer, value);
         };
         let (projected, matched) = select_from(serde_json::to_value(value)?, &selection.paths);
         if matched {
-            return write_json(writer, &projected, jsonl);
+            return write_json(writer, &projected);
         }
         let missed = no_match_message(&selection.paths);
         if selection.must_match {
@@ -138,7 +121,7 @@ impl<'a> Presenter<'a> {
         self.warn(&[format!(
             "{missed}. The command succeeded; its whole JSON output follows, with the field names to select from."
         )]);
-        write_json(writer, value, jsonl)
+        write_json(writer, value)
     }
 
     /// Return a `SelectNoMatch` error using the active `--select` paths, if any.
@@ -154,7 +137,7 @@ impl<'a> Presenter<'a> {
         )
     }
 
-    /// Render one JSONL line for streaming commands (`issue inspect --jsonl`),
+    /// Render one JSONL line for streaming commands (`issue inspect -o jsonl`),
     /// returning `(line, matched)` where `matched` is true when `--select` is
     /// unset or matched at least one field.
     pub fn jsonl_line<T: Serialize + ?Sized>(&self, value: &T) -> anyhow::Result<(String, bool)> {
@@ -168,38 +151,48 @@ impl<'a> Presenter<'a> {
         }
     }
 
-    /// Render a single domain item in Text, Agent, JSON, or JSONL mode.
+    /// Render a single domain item in Text or Jsonl mode.
     pub fn render_item<T: Serialize + Displayable>(&self, item: &T) -> anyhow::Result<()> {
         match self.opts.mode {
-            RenderMode::Json | RenderMode::Jsonl => self.render_json(item),
-            RenderMode::Agent => self.render_text(&item.display_agent()),
+            RenderMode::Jsonl => self.render_json(item),
             RenderMode::Text => self.render_text(&item.display()),
         }
     }
 
-    /// Render a list of domain items through a single buffered `StdoutLock`.
-    pub fn render_list<T: Serialize + Displayable>(&self, items: &[T]) -> anyhow::Result<()> {
+    /// Render domain rows (with optional header, without a `# N shown` footer)
+    /// for paged callers right before `render_page_hint` / `render_cap_notice`.
+    pub fn render_rows<T: Serialize + Displayable>(&self, items: &[T]) -> anyhow::Result<()> {
         match self.opts.mode {
-            RenderMode::Json | RenderMode::Jsonl => self.render_json(items),
-            RenderMode::Agent => {
+            RenderMode::Jsonl => self.render_json(items),
+            RenderMode::Text => {
                 let stdout = std::io::stdout();
                 let mut writer = BufWriter::new(stdout.lock());
-                if let Some(header) = T::agent_list_header().filter(|_| !items.is_empty()) {
+                if let Some(header) = T::list_header().filter(|_| !items.is_empty()) {
                     writeln!(writer, "{header}")?;
                 }
                 for item in items {
-                    writeln!(writer, "{}", item.display_agent_row())?;
+                    writeln!(writer, "{}", item.display_row())?;
                 }
                 writer.flush()?;
                 Ok(())
             }
+        }
+    }
+
+    /// Render a complete unpaged list of domain items through a single buffered `StdoutLock`.
+    pub fn render_list<T: Serialize + Displayable>(&self, items: &[T]) -> anyhow::Result<()> {
+        match self.opts.mode {
+            RenderMode::Jsonl => self.render_json(items),
             RenderMode::Text => {
                 let stdout = std::io::stdout();
                 let mut writer = BufWriter::new(stdout.lock());
-                for item in items {
-                    writeln!(writer, "{}", item.display())?;
-                    writeln!(writer)?;
+                if let Some(header) = T::list_header().filter(|_| !items.is_empty()) {
+                    writeln!(writer, "{header}")?;
                 }
+                for item in items {
+                    writeln!(writer, "{}", item.display_row())?;
+                }
+                writeln!(writer, "# {} shown, complete", items.len())?;
                 writer.flush()?;
                 Ok(())
             }
@@ -215,21 +208,14 @@ impl<'a> Presenter<'a> {
         Ok(())
     }
 
-    /// Write warnings to stderr so stdout remains clean/parseable.
+    /// Write plain lowercase warnings to stderr so stdout remains clean/parseable.
     pub fn warn(&self, warnings: &[String]) {
         for warning in warnings {
-            eprintln!("{} {}", "⚠ Warning:".yellow().bold(), warning);
+            eprintln!("warning: {warning}");
         }
     }
 
-    /// Write a progress note to stderr if in human Text mode on a TTY.
-    pub fn progress(&self, message: &str) {
-        if self.opts.mode == RenderMode::Text && std::io::stdout().is_terminal() {
-            eprintln!("{} {}", "→".cyan().bold(), message);
-        }
-    }
-
-    /// Render pagination/completeness footer (stdout in `-o agent`, stderr otherwise).
+    /// Render pagination/completeness footer (stdout in `-o text`; stderr warning if capped in `-o jsonl`).
     pub fn render_page_hint(
         &self,
         shown: usize,
@@ -239,29 +225,33 @@ impl<'a> Presenter<'a> {
         total: Option<PageTotal>,
         fetched: Fetched,
     ) {
-        let next_skip = next_page_skip(shown, limit, skip, fetched);
-        if self.is_agent() {
-            let line = agent_page_footer(shown, next_skip, next_cursor, total.as_ref(), fetched);
+        if !self.is_json() {
+            let next_skip = next_page_skip(shown, limit, skip, fetched);
+            let line = text_page_footer(shown, next_skip, next_cursor, total.as_ref(), fetched);
             let _ = self.render_text(&line);
         } else if let Fetched::Capped { cap } = fetched {
-            eprintln!("{}", capped_hint(shown, cap, true));
-        } else if next_cursor.is_some() || next_skip.is_some() {
             eprintln!(
-                "{}",
-                page_hint(shown, skip, next_skip, next_cursor, total.as_ref())
+                "warning: {shown} results shown (cut at TRACK_MAX_RESULTS={cap}); more exist: narrow the query or raise TRACK_MAX_RESULTS"
             );
         }
     }
 
-    /// Render `--all` cap notice for non-query lists (comments, etc.).
+    /// Render `--all` completeness / cap notice for non-query lists (comments, etc.).
     pub fn render_cap_notice(&self, shown: usize, fetched: Fetched) {
-        let Fetched::Capped { cap } = fetched else {
-            return;
-        };
-        if self.is_agent() {
-            let _ = self.render_text(&agent_capped_footer(shown, cap, false));
-        } else {
-            eprintln!("{}", capped_hint(shown, cap, false));
+        if !self.is_json() {
+            match fetched {
+                Fetched::Capped { cap } => {
+                    let _ = self.render_text(&text_capped_footer(shown, cap, false));
+                }
+                Fetched::All => {
+                    let _ = self.render_text(&format!("# {shown} shown, complete"));
+                }
+                Fetched::Page => {}
+            }
+        } else if let Fetched::Capped { cap } = fetched {
+            eprintln!(
+                "warning: {shown} results shown (cut at TRACK_MAX_RESULTS={cap}); more exist: raise TRACK_MAX_RESULTS"
+            );
         }
     }
 }
@@ -452,16 +442,7 @@ pub(crate) fn project_value(value: &Value, paths: &[Vec<String>]) -> Value {
     out
 }
 
-fn write_json<W: Write, T: Serialize + ?Sized>(
-    writer: &mut W,
-    value: &T,
-    jsonl: bool,
-) -> anyhow::Result<()> {
-    if !jsonl {
-        serde_json::to_writer_pretty(&mut *writer, value)?;
-        writeln!(writer)?;
-        return Ok(());
-    }
+fn write_json<W: Write, T: Serialize + ?Sized>(writer: &mut W, value: &T) -> anyhow::Result<()> {
     let compact = serde_json::to_vec(value)?;
     for record in jsonl_records(&compact) {
         writer.write_all(record)?;
@@ -508,7 +489,7 @@ fn jsonl_records(compact: &[u8]) -> Vec<&[u8]> {
 }
 
 // ============================================================================
-// Errors, Certificates & Pagination Hints
+// Errors, Certificates & Pagination Footers
 // ============================================================================
 
 /// Render a failure on stderr and return its [`ErrorReport`].
@@ -519,7 +500,7 @@ pub fn output_error(
     use_system_certs: bool,
 ) -> crate::errors::ErrorReport {
     let report = crate::errors::describe_with_context(err, known_project_keys, use_system_certs);
-    eprintln!("{}", crate::errors::render(&report, format, true));
+    eprintln!("{}", crate::errors::render(&report, format));
     report
 }
 
@@ -568,44 +549,6 @@ fn next_page_skip(shown: usize, limit: usize, skip: usize, fetched: Fetched) -> 
     (fetched == Fetched::Page && shown > 0 && shown >= limit).then_some(skip + shown)
 }
 
-fn page_hint(
-    shown: usize,
-    skip: usize,
-    next_skip: Option<usize>,
-    next_cursor: Option<&str>,
-    total: Option<&PageTotal>,
-) -> String {
-    let total_part = match total {
-        Some(PageTotal::Live(total)) => {
-            let reached = next_skip.unwrap_or(skip + shown);
-            format!(" ({reached} of {total} total)")
-        }
-        None => String::new(),
-    };
-    let how = if let Some(cursor) = next_cursor {
-        let cursor_flag = format!("--cursor {cursor}").cyan();
-        if skip == 0 {
-            format!("use {} or {cursor_flag} for next page", "--all".cyan())
-        } else {
-            format!("use {cursor_flag} for next page")
-        }
-    } else if let Some(next_skip) = next_skip {
-        let skip_flag = format!("--skip {next_skip}").cyan();
-        if skip == 0 {
-            format!("use {} or {skip_flag} for next page", "--all".cyan())
-        } else {
-            format!("use {skip_flag} for next page")
-        }
-    } else {
-        format!("use {}", "--all".cyan())
-    };
-    format!(
-        "  {} {shown} results shown{}  ·  {how}",
-        "┄┄".dimmed(),
-        total_part.dimmed()
-    )
-}
-
 fn capped_remedy(query: bool) -> &'static str {
     if query {
         "narrow the query or raise"
@@ -614,24 +557,14 @@ fn capped_remedy(query: bool) -> &'static str {
     }
 }
 
-pub fn capped_hint(shown: usize, cap: usize, query: bool) -> String {
-    format!(
-        "  {} {shown} results shown{}  ·  more exist: {} {}",
-        "┄┄".dimmed(),
-        format!(" (--all stopped at the {cap}-result cap)").dimmed(),
-        capped_remedy(query),
-        "TRACK_MAX_RESULTS".cyan()
-    )
-}
-
-fn agent_capped_footer(shown: usize, cap: usize, query: bool) -> String {
+fn text_capped_footer(shown: usize, cap: usize, query: bool) -> String {
     format!(
         "# {shown} shown, cut at TRACK_MAX_RESULTS={cap}; more exist: {} TRACK_MAX_RESULTS",
         capped_remedy(query)
     )
 }
 
-fn agent_page_footer(
+fn text_page_footer(
     shown: usize,
     next_skip: Option<usize>,
     next_cursor: Option<&str>,
@@ -639,7 +572,7 @@ fn agent_page_footer(
     fetched: Fetched,
 ) -> String {
     if let Fetched::Capped { cap } = fetched {
-        return agent_capped_footer(shown, cap, true);
+        return text_capped_footer(shown, cap, true);
     }
     if next_cursor.is_none() && next_skip.is_none() {
         return format!("# {shown} shown, complete");
@@ -661,12 +594,12 @@ fn agent_page_footer(
 }
 
 // ============================================================================
-// Compact Agent Helpers & Bounded Lists
+// Compact Text Helpers & Bounded Lists
 // ============================================================================
 
 pub const MAX_VALUE_CHARS: usize = 60;
 
-/// Sanitize arbitrary tracker text onto one safe line for agent context.
+/// Sanitize arbitrary tracker text onto one safe line with a character cap.
 pub fn clean(value: &str, max_chars: usize) -> String {
     let mut cleaned = String::with_capacity(value.len());
     let mut last_was_space = true;
@@ -693,6 +626,44 @@ pub fn clean(value: &str, max_chars: usize) -> String {
     let mut cut: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
     cut.push('…');
     cut
+}
+
+/// Strip control characters and collapse tabs/newlines to single spaces for
+/// single-line TSV rows and metadata values without truncating.
+pub fn clean_inline(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut pending_space = false;
+    for ch in value.chars() {
+        if matches!(ch, '\t' | '\r' | '\n' | ' ') {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else if ch.is_control() {
+            // Drop NUL, ESC, and other C0/C1 control characters.
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Prefix every non-empty line in `text` with `prefix` (leaving empty lines empty
+/// so there is never trailing whitespace).
+fn indent_block(text: &str, prefix: &str) -> String {
+    text.lines()
+        .map(|line| {
+            if line.is_empty() {
+                String::new()
+            } else {
+                format!("{prefix}{line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A list bounded to a display budget, explicitly counting hidden entries.
@@ -731,21 +702,17 @@ impl CappedList {
 }
 
 // ============================================================================
-// `Displayable` Implementations for v3.0 Domain Models
+// Unified Compact Text `Displayable` Grammar for v3.0 Domain Models
 // ============================================================================
 
 pub trait Displayable {
     fn display(&self) -> String;
 
-    fn display_agent(&self) -> String {
+    fn display_row(&self) -> String {
         self.display()
     }
 
-    fn display_agent_row(&self) -> String {
-        self.display_agent()
-    }
-
-    fn agent_list_header() -> Option<&'static str>
+    fn list_header() -> Option<&'static str>
     where
         Self: Sized,
     {
@@ -753,34 +720,11 @@ pub trait Displayable {
     }
 }
 
-/// Strip control characters and collapse tabs/newlines to single spaces for
-/// single-line agent rows and metadata values without truncating.
-pub fn clean_inline(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut pending_space = false;
-    for ch in value.chars() {
-        if matches!(ch, '\t' | '\r' | '\n' | ' ') {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-        } else if ch.is_control() {
-            // Drop NUL, ESC, and other C0/C1 control characters.
-        } else {
-            if pending_space {
-                out.push(' ');
-                pending_space = false;
-            }
-            out.push(ch);
-        }
-    }
-    out
-}
+/// Header of `v3.0` `-o text` work item list tables.
+pub const ITEM_HEADER: &str = "# key\tstage\tstatus\tpriority\tassignee\ttitle";
 
-/// Header of `v3.0` `-o agent` work item list tables (`#17` §4.2).
-pub const AGENT_ITEM_HEADER: &str = "# key\tstage\tstatus\tpriority\tassignee\ttitle";
-
-/// One work item row for `-o agent` tables.
-pub fn agent_item_row(item: &WorkItem) -> String {
+/// One work item TSV row for `-o text` tables.
+pub fn item_row(item: &WorkItem) -> String {
     let priority = item
         .priority
         .as_ref()
@@ -805,8 +749,8 @@ pub fn agent_item_row(item: &WorkItem) -> String {
     )
 }
 
-/// Compact one-line write acknowledgement for `-o agent` (`#17` §4.2).
-pub fn agent_item_ack(verb: &str, item: &WorkItem) -> String {
+/// Compact one-line write acknowledgement for `-o text`.
+pub fn item_ack(verb: &str, item: &WorkItem) -> String {
     let mut parts = vec![
         format!(
             "{verb} {}  {}",
@@ -844,107 +788,8 @@ pub fn agent_item_ack(verb: &str, item: &WorkItem) -> String {
     parts.join(" | ")
 }
 
-fn colorize_priority(priority: &crate::domain::Priority) -> String {
-    match priority.level {
-        PriorityLevel::Urgent => priority.name.red().bold().to_string(),
-        PriorityLevel::High => priority.name.red().to_string(),
-        PriorityLevel::Low | PriorityLevel::None => priority.name.dimmed().to_string(),
-        PriorityLevel::Normal => priority.name.clone(),
-    }
-}
-
 impl Displayable for WorkItem {
     fn display(&self) -> String {
-        let status_rendered = if self.status.stage.is_terminal() {
-            self.status.name.green().to_string()
-        } else {
-            self.status.name.clone()
-        };
-
-        let mut output = format!(
-            "{} - {}\n  {}: {} [{}]\n  {}: {}\n  {}: {}\n  {}: {}",
-            self.key.cyan().bold(),
-            self.title.white().bold(),
-            "Status".dimmed(),
-            status_rendered,
-            self.status.stage.as_str().dimmed(),
-            "Project".dimmed(),
-            self.project.key,
-            "Created".dimmed(),
-            self.created_at
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string()
-                .dimmed(),
-            "Updated".dimmed(),
-            self.updated_at
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string()
-                .dimmed()
-        );
-
-        if let Some(resolved) = &self.resolved_at {
-            output.push_str(&format!(
-                "\n  {}: {}",
-                "Resolved".dimmed(),
-                resolved.format("%Y-%m-%d %H:%M:%S").to_string().dimmed()
-            ));
-        }
-        if let Some(priority) = &self.priority {
-            output.push_str(&format!(
-                "\n  {}: {}",
-                "Priority".dimmed(),
-                colorize_priority(priority)
-            ));
-        }
-        if let Some(kind) = &self.kind {
-            output.push_str(&format!("\n  {}: {}", "Kind".dimmed(), kind));
-        }
-        if !self.assignees.is_empty() {
-            let names: Vec<&str> = self.assignees.iter().map(|a| a.handle.as_str()).collect();
-            output.push_str(&format!(
-                "\n  {}: {}",
-                "Assignees".dimmed(),
-                names.join(", ")
-            ));
-        }
-        if let Some(milestone) = &self.milestone {
-            output.push_str(&format!("\n  {}: {}", "Milestone".dimmed(), milestone));
-        }
-        if let Some(parent) = &self.parent_key {
-            output.push_str(&format!("\n  {}: {}", "Parent".dimmed(), parent.cyan()));
-        }
-        if !self.labels.is_empty() {
-            let label_names: Vec<String> = self
-                .labels
-                .iter()
-                .map(|l| l.name.magenta().to_string())
-                .collect();
-            output.push_str(&format!(
-                "\n  {}: {}",
-                "Labels".dimmed(),
-                label_names.join(", ")
-            ));
-        }
-        if let Some(body) = &self.body {
-            let label = if self.body_lossy {
-                "Body (lossy markdown projection)"
-            } else {
-                "Body"
-            };
-            output.push_str(&format!("\n  {}: {}", label.dimmed(), body));
-        }
-        if !self.attributes.is_empty() {
-            output.push_str(&format!("\n  {}:", "Attributes".dimmed()));
-            for (name, val) in &self.attributes {
-                if let Some(text) = val.display_text() {
-                    output.push_str(&format!("\n    {}: {}", name.dimmed(), text));
-                }
-            }
-        }
-        output
-    }
-
-    fn display_agent(&self) -> String {
         let mut output = format!("{}  {}", clean_inline(&self.key), clean_inline(&self.title));
 
         let mut core = vec![format!(
@@ -979,17 +824,17 @@ impl Displayable for WorkItem {
         output.push('\n');
         output.push_str(&core.join(" | "));
 
-        let attrs: Vec<String> = self
+        let fields: Vec<String> = self
             .attributes
             .iter()
             .filter_map(|(k, v)| {
                 v.display_text()
-                    .map(|t| format!("{}: {}", clean_inline(k), clean_inline(&t)))
+                    .map(|t| format!("{}={}", clean_inline(k), clean_inline(&t)))
             })
             .collect();
-        if !attrs.is_empty() {
-            output.push('\n');
-            output.push_str(&attrs.join(" | "));
+        if !fields.is_empty() {
+            output.push_str("\nfields: ");
+            output.push_str(&fields.join(" | "));
         }
 
         let mut meta = vec![format!("project: {}", clean_inline(&self.project.key))];
@@ -1002,7 +847,7 @@ impl Displayable for WorkItem {
         if let Some(resolved) = &self.resolved_at {
             meta.push(format!("resolved: {}", resolved.format("%Y-%m-%d")));
         }
-        output.push('\n');
+        output.push_str("\nmeta: ");
         output.push_str(&meta.join(" | "));
 
         if let Some(body) = self.body.as_deref().map(str::trim_end)
@@ -1015,129 +860,163 @@ impl Displayable for WorkItem {
             } else {
                 output.push_str("\nbody:\n");
             }
-            output.push_str(body);
+            output.push_str(&indent_block(body, "  "));
         }
 
         output
     }
 
-    fn display_agent_row(&self) -> String {
-        agent_item_row(self)
+    fn display_row(&self) -> String {
+        item_row(self)
     }
 
-    fn agent_list_header() -> Option<&'static str> {
-        Some(AGENT_ITEM_HEADER)
+    fn list_header() -> Option<&'static str> {
+        Some(ITEM_HEADER)
     }
 }
 
-fn render_work_item_view(view: &crate::app::WorkItemView, agent: bool) -> String {
-    let mut out = if agent {
-        view.item.display_agent()
-    } else {
-        view.item.display()
-    };
-    let clean_if_agent = |s: &str| {
-        if agent {
-            clean_inline(s)
-        } else {
-            s.to_string()
-        }
-    };
-    if let Some(rels) = &view.relations
+/// Format a work item detail block with optional relations, subtasks, comments,
+/// history, and include warnings (shared by `issue get --full` and `issue inspect`).
+pub fn format_work_item_detail(
+    item: &WorkItem,
+    relations: Option<&[Relation]>,
+    subtasks: Option<&[Relation]>,
+    comments: Option<&[Comment]>,
+    history: Option<&[HistoryEvent]>,
+    warnings: &[IncludeWarning],
+) -> String {
+    let mut out = item.display();
+
+    if let Some(rels) = relations
         && !rels.is_empty()
     {
-        out.push_str("\n\nRelations:");
+        out.push_str(&format!("\nrelations ({}):", rels.len()));
         for r in rels {
-            let title = r
+            let title_part = r
                 .target_title
                 .as_deref()
-                .map(|t| format!(" - {}", clean_if_agent(t)))
+                .map(clean_inline)
+                .filter(|t| !t.is_empty())
+                .map(|t| format!("  {t}"))
                 .unwrap_or_default();
             out.push_str(&format!(
-                "\n  [{}] {} -> {}{title}",
-                clean_if_agent(&r.id),
+                "\n  [{}] {} -> {}{title_part}",
+                clean_inline(&r.id),
                 r.kind,
-                clean_if_agent(&r.target_key)
+                clean_inline(&r.target_key)
             ));
         }
     }
-    if let Some(comments) = &view.comments
-        && !comments.items.is_empty()
+
+    if let Some(subs) = subtasks
+        && !subs.is_empty()
     {
-        out.push_str(&format!("\n\nComments ({}):", comments.items.len()));
-        for c in &comments.items {
-            let rendered = if agent {
-                c.display_agent()
+        let keys = subs
+            .iter()
+            .map(|s| clean_inline(&s.target_key))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("\nsubtasks ({}): {keys}", subs.len()));
+    }
+
+    if let Some(cs) = comments
+        && !cs.is_empty()
+    {
+        out.push_str(&format!("\ncomments ({}):", cs.len()));
+        for c in cs {
+            let author = c
+                .author
+                .as_ref()
+                .map(|a| clean_inline(&a.handle))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_string());
+            let date = c
+                .created_at
+                .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| "unknown date".to_string());
+            let body = c.body.trim_end();
+            if body.is_empty() {
+                out.push_str(&format!("\n  [{date}] {author}:"));
             } else {
-                c.display()
-            };
-            out.push_str(&format!("\n  {rendered}"));
+                out.push_str(&format!(
+                    "\n  [{date}] {author}:\n{}",
+                    indent_block(body, "    ")
+                ));
+            }
         }
     }
-    let label = if agent { "warning" } else { "Warning" };
-    for w in &view.warnings {
+
+    if let Some(hs) = history
+        && !hs.is_empty()
+    {
+        out.push_str(&format!("\nhistory ({}):", hs.len()));
+        for h in hs {
+            out.push_str(&format!("\n  {}", h.display_row()));
+        }
+    }
+
+    for w in warnings {
         out.push_str(&format!(
-            "\n{label} ({}): {}",
+            "\nwarning ({}): {}",
             w.include,
-            clean_if_agent(&w.message)
+            clean_inline(&w.message)
         ));
     }
+
     out
 }
 
 impl Displayable for crate::app::WorkItemView {
     fn display(&self) -> String {
-        render_work_item_view(self, false)
-    }
-
-    fn display_agent(&self) -> String {
-        render_work_item_view(self, true)
+        format_work_item_detail(
+            &self.item,
+            self.relations.as_deref(),
+            None,
+            self.comments.as_ref().map(|c| c.items.as_slice()),
+            None,
+            &self.warnings,
+        )
     }
 }
 
 impl Displayable for Project {
     fn display(&self) -> String {
-        let mut output = format!(
-            "{} ({}) - {}",
-            self.key.cyan().bold(),
-            self.id.dimmed(),
-            self.name.white().bold()
-        );
-        if let Some(desc) = &self.description {
-            output.push_str(&format!("\n  {}: {}", "Description".dimmed(), desc));
+        match self
+            .description
+            .as_deref()
+            .map(|d| clean(d, 120))
+            .filter(|d| !d.is_empty())
+        {
+            Some(desc) => format!(
+                "{}  {} | {desc}",
+                clean_inline(&self.key),
+                clean_inline(&self.name)
+            ),
+            None => format!("{}  {}", clean_inline(&self.key), clean_inline(&self.name)),
         }
-        output
     }
 
-    fn display_agent(&self) -> String {
-        match &self.description {
-            Some(desc) if !desc.trim().is_empty() => format!(
-                "{}  {} | {}",
-                clean_inline(&self.key),
-                clean_inline(&self.name),
-                clean(desc, 120)
-            ),
-            _ => format!("{}  {}", clean_inline(&self.key), clean_inline(&self.name)),
-        }
+    fn display_row(&self) -> String {
+        let desc = self
+            .description
+            .as_deref()
+            .map(|d| clean(d, 120))
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| "-".to_string());
+        format!(
+            "{}\t{}\t{desc}",
+            clean_inline(&self.key),
+            clean_inline(&self.name)
+        )
+    }
+
+    fn list_header() -> Option<&'static str> {
+        Some("# key\tname\tdescription")
     }
 }
 
 impl Displayable for FieldSchemaDef {
     fn display(&self) -> String {
-        let required = if self.required_on_create {
-            " (required)".yellow().to_string()
-        } else {
-            String::new()
-        };
-        format!(
-            "{} [{:?}]{}",
-            self.name.white().bold(),
-            self.value_type,
-            required
-        )
-    }
-
-    fn display_agent(&self) -> String {
         let mut kind = format!("{:?}", self.value_type).to_lowercase();
         if self.required_on_create {
             kind.push_str(", required");
@@ -1153,30 +1032,71 @@ impl Displayable for FieldSchemaDef {
             format!("{} ({kind}): {}", clean_inline(&self.name), vals.join(", "))
         }
     }
+
+    fn display_row(&self) -> String {
+        let type_lower = format!("{:?}", self.value_type).to_lowercase();
+        let req = if self.required_on_create { "yes" } else { "no" };
+        let vals = if self.allowed_values.is_empty() {
+            "-".to_string()
+        } else {
+            self.allowed_values
+                .iter()
+                .map(|v| clean_inline(v))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!("{}\t{type_lower}\t{req}\t{vals}", clean_inline(&self.name))
+    }
+
+    fn list_header() -> Option<&'static str> {
+        Some("# field\ttype\trequired\tvalues")
+    }
 }
 
 impl Displayable for LabelRef {
     fn display(&self) -> String {
-        match &self.id {
-            Some(id) => format!("{} ({})", self.name.magenta(), id.dimmed()),
-            None => self.name.magenta().to_string(),
+        let mut parts = vec![clean_inline(&self.name)];
+        if let Some(c) = self
+            .color
+            .as_deref()
+            .map(clean_inline)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("color: {c}"));
         }
+        if let Some(d) = self
+            .description
+            .as_deref()
+            .map(clean_inline)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(d);
+        }
+        parts.join(" | ")
     }
 
-    fn display_agent(&self) -> String {
-        let name = clean_inline(&self.name);
-        match (&self.color, &self.description) {
-            (Some(c), Some(d)) => format!("{name} ({}) - {}", clean_inline(c), clean_inline(d)),
-            (Some(c), None) => format!("{name} ({})", clean_inline(c)),
-            (None, Some(d)) => format!("{name} - {}", clean_inline(d)),
-            (None, None) => name,
-        }
+    fn display_row(&self) -> String {
+        let color = self
+            .color
+            .as_deref()
+            .map(clean_inline)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".to_string());
+        let desc = self
+            .description
+            .as_deref()
+            .map(|d| clean(d, 120))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".to_string());
+        format!("{}\t{color}\t{desc}", clean_inline(&self.name))
+    }
+
+    fn list_header() -> Option<&'static str> {
+        Some("# name\tcolor\tdescription")
     }
 }
 
-const DOC_PREVIEW_CHARS: usize = 200;
-
-fn doc_agent_meta(doc: &Document) -> Vec<String> {
+fn doc_meta(doc: &Document) -> Vec<String> {
     let mut meta = vec![format!("project: {}", clean_inline(&doc.project.key))];
     if let Some(parent) = &doc.parent {
         meta.push(format!("parent: {}", clean_inline(&parent.key)));
@@ -1196,53 +1116,11 @@ fn doc_agent_meta(doc: &Document) -> Vec<String> {
 impl Displayable for Document {
     fn display(&self) -> String {
         let mut output = format!(
-            "{} - {}\n  {}: {}\n  {}: {}\n  {}: {}",
-            self.key.cyan().bold(),
-            self.title.white().bold(),
-            "Project".dimmed(),
-            self.project.key,
-            "Created".dimmed(),
-            self.created_at
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string()
-                .dimmed(),
-            "Updated".dimmed(),
-            self.updated_at
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string()
-                .dimmed()
+            "{}  {}\nmeta: {}",
+            clean_inline(&self.key),
+            clean_inline(&self.title),
+            doc_meta(self).join(" | ")
         );
-        if let Some(parent) = &self.parent {
-            output.push_str(&format!("\n  {}: {}", "Parent".dimmed(), parent.key.cyan()));
-        }
-        if self.has_children {
-            output.push_str(&format!(
-                "\n  {}: {}",
-                "Has children".dimmed(),
-                "yes".green()
-            ));
-        }
-        if !self.labels.is_empty() {
-            let names: Vec<String> = self
-                .labels
-                .iter()
-                .map(|l| l.name.magenta().to_string())
-                .collect();
-            output.push_str(&format!("\n  {}: {}", "Labels".dimmed(), names.join(", ")));
-        }
-        if let Some(body) = &self.body {
-            let mut chars = body.chars();
-            let preview: String = chars.by_ref().take(DOC_PREVIEW_CHARS).collect();
-            let ellipsis = if chars.next().is_some() { "..." } else { "" };
-            output.push_str(&format!("\n  {}: {preview}{ellipsis}", "Body".dimmed()));
-        }
-        output
-    }
-
-    fn display_agent(&self) -> String {
-        let mut output = format!("{}  {}", clean_inline(&self.key), clean_inline(&self.title));
-        output.push('\n');
-        output.push_str(&doc_agent_meta(self).join(" | "));
         if let Some(body) = self.body.as_deref().map(str::trim_end)
             && !body.trim().is_empty()
         {
@@ -1253,18 +1131,23 @@ impl Displayable for Document {
             } else {
                 output.push_str("\nbody:\n");
             }
-            output.push_str(body);
+            output.push_str(&indent_block(body, "  "));
         }
         output
     }
 
-    fn display_agent_row(&self) -> String {
+    fn display_row(&self) -> String {
         format!(
-            "{}  {} | {}",
+            "{}\t{}\t{}\t{}",
             clean_inline(&self.key),
-            clean_inline(&self.title),
-            doc_agent_meta(self).join(" | ")
+            clean_inline(&self.project.key),
+            self.updated_at.format("%Y-%m-%d"),
+            clean_inline(&self.title)
         )
+    }
+
+    fn list_header() -> Option<&'static str> {
+        Some("# key\tproject\tupdated\ttitle")
     }
 }
 
@@ -1282,36 +1165,56 @@ fn format_attachment_size(size: i64) -> String {
 
 impl Displayable for Attachment {
     fn display(&self) -> String {
-        let mut output = format!(
-            "{} ({}) - {}",
-            self.name.white().bold(),
-            self.mime_type.as_deref().unwrap_or("unknown").dimmed(),
-            format_attachment_size(self.size).dimmed()
-        );
-        if let Some(comment_id) = &self.comment_id {
-            output.push_str(&format!("\n  {}: {}", "Comment".dimmed(), comment_id));
-        }
-        if let Some(url) = &self.url {
-            output.push_str(&format!("\n  {}: {}", "URL".dimmed(), url));
-        }
-        if let Some(markdown) = &self.markdown {
-            output.push_str(&format!("\n  {}: {}", "Markdown".dimmed(), markdown));
-        }
-        output
-    }
-
-    fn display_agent(&self) -> String {
         let mut parts = vec![clean_inline(&self.name), format_attachment_size(self.size)];
-        if let Some(mime) = &self.mime_type {
-            parts.push(clean_inline(mime));
+        if let Some(mime) = self
+            .mime_type
+            .as_deref()
+            .map(clean_inline)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(mime);
         }
-        if let Some(comment_id) = &self.comment_id {
-            parts.push(format!("comment: {}", clean_inline(comment_id)));
+        if let Some(comment_id) = self
+            .comment_id
+            .as_deref()
+            .map(clean_inline)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("comment: {comment_id}"));
         }
-        if let Some(url) = &self.url {
-            parts.push(clean_inline(url));
+        if let Some(url) = self
+            .url
+            .as_deref()
+            .map(clean_inline)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(url);
         }
         parts.join(" | ")
+    }
+
+    fn display_row(&self) -> String {
+        let mime = self
+            .mime_type
+            .as_deref()
+            .map(clean_inline)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".to_string());
+        let url = self
+            .url
+            .as_deref()
+            .map(clean_inline)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".to_string());
+        format!(
+            "{}\t{}\t{mime}\t{url}",
+            clean_inline(&self.name),
+            format_attachment_size(self.size)
+        )
+    }
+
+    fn list_header() -> Option<&'static str> {
+        Some("# name\tsize\tmime\turl")
     }
 }
 
@@ -1320,84 +1223,60 @@ impl Displayable for Comment {
         let author = self
             .author
             .as_ref()
-            .map(|a| a.name.as_deref().unwrap_or(&a.handle))
-            .unwrap_or("Unknown");
-        let date = self
-            .created_at
-            .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
-            .unwrap_or_else(|| "Unknown date".to_string());
-        format!("[{}] {} - {}", date.dimmed(), author.cyan(), self.body)
-    }
-
-    fn display_agent(&self) -> String {
-        let author = self
-            .author
-            .as_ref()
             .map(|a| clean_inline(&a.handle))
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "unknown".to_string());
         let date = self
             .created_at
             .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_else(|| "unknown date".to_string());
-        format!("[{date}] {author}: {}", self.body.trim_end())
+        let body = self.body.trim_end();
+        if body.is_empty() {
+            format!("[{date}] {author}:")
+        } else {
+            format!("[{date}] {author}:\n{}", indent_block(body, "  "))
+        }
     }
 }
 
 impl Displayable for HistoryEvent {
     fn display(&self) -> String {
-        let author = self
-            .author
-            .as_ref()
-            .map(|a| a.name.as_deref().unwrap_or(&a.handle))
-            .unwrap_or("Unknown");
-        let date = self.at.format("%Y-%m-%d %H:%M").to_string();
-        let from = self.from.as_deref().unwrap_or("∅");
-        let to = self.to.as_deref().unwrap_or("∅");
-        format!(
-            "[{}] {} {}: {} → {}",
-            date.dimmed(),
-            author.cyan(),
-            self.field.yellow(),
-            from,
-            to
-        )
+        self.display_row()
     }
 
-    fn display_agent(&self) -> String {
+    fn display_row(&self) -> String {
         let author = self
             .author
             .as_ref()
             .map(|a| clean_inline(&a.handle))
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "unknown".to_string());
         let date = self.at.format("%Y-%m-%d %H:%M").to_string();
         let from = self
             .from
             .as_deref()
             .map(clean_inline)
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "-".to_string());
         let to = self
             .to
             .as_deref()
             .map(clean_inline)
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "-".to_string());
         format!(
-            "[{date}] {author} {}: {from} -> {to}",
+            "{date}\t{author}\t{}\t{from} -> {to}",
             clean_inline(&self.field)
         )
+    }
+
+    fn list_header() -> Option<&'static str> {
+        Some("# at\tauthor\tfield\tchange")
     }
 }
 
 impl Displayable for CustomFieldDefinition {
     fn display(&self) -> String {
-        format!(
-            "{} [{}] ({})",
-            self.name.white().bold(),
-            self.field_type.dimmed(),
-            self.id.dimmed()
-        )
-    }
-
-    fn display_agent(&self) -> String {
         format!(
             "{}  {} | type: {}",
             clean_inline(&self.id),
@@ -1405,29 +1284,25 @@ impl Displayable for CustomFieldDefinition {
             clean_inline(&self.field_type)
         )
     }
+
+    fn display_row(&self) -> String {
+        format!(
+            "{}\t{}\t{}",
+            clean_inline(&self.id),
+            clean_inline(&self.name),
+            clean_inline(&self.field_type)
+        )
+    }
+
+    fn list_header() -> Option<&'static str> {
+        Some("# id\tname\ttype")
+    }
 }
 
 impl Displayable for BundleDefinition {
     fn display(&self) -> String {
-        let values: Vec<&str> = self.values.iter().map(|v| v.name.as_str()).collect();
-        let values_str = if values.is_empty() {
-            "(no values)".dimmed().to_string()
-        } else {
-            values.join(", ")
-        };
-        format!(
-            "{} [{}] ({})\n  {}: {}",
-            self.name.white().bold(),
-            self.bundle_type.dimmed(),
-            self.id.dimmed(),
-            "Values".dimmed(),
-            values_str
-        )
-    }
-
-    fn display_agent(&self) -> String {
         let values_str = if self.values.is_empty() {
-            "(no values)".to_string()
+            "-".to_string()
         } else {
             self.values
                 .iter()
@@ -1442,13 +1317,36 @@ impl Displayable for BundleDefinition {
             clean_inline(&self.bundle_type)
         )
     }
+
+    fn display_row(&self) -> String {
+        let values_or_dash = if self.values.is_empty() {
+            "-".to_string()
+        } else {
+            self.values
+                .iter()
+                .map(|v| clean_inline(&v.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "{}\t{}\t{}\t{values_or_dash}",
+            clean_inline(&self.id),
+            clean_inline(&self.name),
+            clean_inline(&self.bundle_type)
+        )
+    }
+
+    fn list_header() -> Option<&'static str> {
+        Some("# id\tname\ttype\tvalues")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::{
-        ActorRef, AttributeValue, Priority, ProjectRef, StageCategory, WorkflowStatus,
+        ActorRef, AttributeValue, Priority, PriorityLevel, ProjectRef, RelationKind, StageCategory,
+        WorkflowStatus,
     };
     use chrono::{TimeZone, Utc};
     use std::collections::BTreeMap;
@@ -1473,7 +1371,7 @@ mod tests {
             kind: Some("Bug".into()),
             milestone: Some("v3.0".into()),
             title: "Fix login timeout".into(),
-            body: Some("Reproduces when SSL_CERT_FILE is set.".into()),
+            body: Some("Reproduces when SSL_CERT_FILE is set.\n\nSecond paragraph.".into()),
             body_lossy: false,
             status: WorkflowStatus {
                 name: "In Progress".into(),
@@ -1556,7 +1454,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_wire_format_renders_stage_status_multi_assignees_and_lossy_body() {
+    fn compact_text_grammar_renders_fields_meta_indented_body_and_detail_sections() {
         let mut item = sample_work_item();
         item.priority = Some(Priority {
             name: "Major".into(),
@@ -1565,26 +1463,94 @@ mod tests {
         item.body_lossy = true;
 
         assert_eq!(
-            agent_item_row(&item),
+            item_row(&item),
             "PROJ-123\tin_progress\tIn Progress\tMajor\tjdoe,bob\tFix login timeout"
         );
 
-        let detail = item.display_agent();
+        let detail = item.display();
+        assert!(!detail.contains('\x1b'));
         assert!(detail.contains("PROJ-123  Fix login timeout"));
         assert!(detail.contains("status: In Progress [in_progress] | priority: Major [high]"));
-        assert!(detail.contains("Components: TLS, Auth | Story Points: 3"));
-        assert!(
-            detail.contains("body (lossy markdown projection; prefer --append-body on update):")
-        );
+        assert!(detail.contains("\nfields: Components=TLS, Auth | Story Points=3\n"));
+        assert!(detail.contains(
+            "\nmeta: project: PROJ | labels: networking | created: 2026-05-01 | updated: 2026-05-01\n"
+        ));
+        assert!(detail.contains(
+            "body (lossy markdown projection; prefer --append-body on update):\n  Reproduces when SSL_CERT_FILE is set.\n\n  Second paragraph."
+        ));
 
-        let ack = agent_item_ack("updated", &item);
+        let ack = item_ack("updated", &item);
         assert!(ack.starts_with(
             "updated PROJ-123  Fix login timeout | status: In Progress [in_progress]"
         ));
+
+        let ts = Utc.with_ymd_and_hms(2026, 5, 2, 9, 30, 0).unwrap();
+        let rel = Relation {
+            id: "rel-1".into(),
+            kind: RelationKind::Blocks,
+            direction: None,
+            target_key: "PROJ-124".into(),
+            target_id: None,
+            target_title: Some("Follow-up".into()),
+            native_type: None,
+        };
+        let sub = Relation {
+            id: "sub-1".into(),
+            kind: RelationKind::ParentOf,
+            direction: None,
+            target_key: "PROJ-125".into(),
+            target_id: None,
+            target_title: None,
+            native_type: None,
+        };
+        let comment = Comment {
+            id: "c-1".into(),
+            author: Some(ActorRef {
+                id: None,
+                handle: "jdoe".into(),
+                name: None,
+            }),
+            body: "Line one\n\nLine two".into(),
+            created_at: Some(ts),
+        };
+        let hist = HistoryEvent {
+            at: ts,
+            author: Some(ActorRef {
+                id: None,
+                handle: "bob".into(),
+                name: None,
+            }),
+            field: "status".into(),
+            from: Some("Open".into()),
+            to: Some("In Progress".into()),
+        };
+        let warn = IncludeWarning {
+            include: "history",
+            message: "partial".into(),
+        };
+        let full = format_work_item_detail(
+            &item,
+            Some(&[rel]),
+            Some(&[sub]),
+            Some(&[comment]),
+            Some(&[hist]),
+            &[warn],
+        );
+        assert!(full.contains("\nrelations (1):\n  [rel-1] blocks -> PROJ-124  Follow-up"));
+        assert!(full.contains("\nsubtasks (1): PROJ-125"));
+        assert!(
+            full.contains(
+                "\ncomments (1):\n  [2026-05-02 09:30] jdoe:\n    Line one\n\n    Line two"
+            )
+        );
+        assert!(
+            full.contains("\nhistory (1):\n  2026-05-02 09:30\tbob\tstatus\tOpen -> In Progress")
+        );
+        assert!(full.contains("\nwarning (history): partial"));
     }
 
     #[test]
-    fn presenter_write_json_value_supports_jsonl_and_select_no_match() {
+    fn presenter_write_json_value_supports_jsonl_empty_arrays_and_select_no_match() {
         let opts = OutputOpts::new(
             RenderMode::Jsonl,
             Some(Selection {
@@ -1601,8 +1567,17 @@ mod tests {
             "{\"key\":\"PROJ-123\",\"title\":\"Fix login timeout\"}\n"
         );
 
+        // Empty top-level array emits 0 lines in JSONL mode
+        let plain_jsonl = OutputOpts::new(RenderMode::Jsonl, None);
+        let mut empty_buf = Vec::new();
+        let empty: Vec<WorkItem> = Vec::new();
+        Presenter::new(&plain_jsonl)
+            .write_json_value(&mut empty_buf, &empty)
+            .unwrap();
+        assert!(empty_buf.is_empty());
+
         let bad_opts = OutputOpts::new(
-            RenderMode::Json,
+            RenderMode::Jsonl,
             Some(Selection {
                 paths: parse_select_paths("nonexistent"),
                 must_match: true,

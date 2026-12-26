@@ -3,7 +3,6 @@
 pub mod adapters;
 pub mod app;
 pub(crate) mod cli;
-pub(crate) mod color;
 pub(crate) mod commands;
 pub(crate) mod config;
 pub mod domain;

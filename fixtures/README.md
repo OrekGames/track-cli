@@ -270,19 +270,19 @@ The evaluation system integrates with CI pipelines via exit codes and batch comm
 
 ```bash
 # Run with minimum score threshold (exit 1 if below)
-track eval run ./fixtures/scenarios/basic-workflow --min-score 80
+track-agent evaluate ./fixtures/scenarios/basic-workflow --min-score 80
 
 # Strict mode: require all expected outcomes
-track eval run ./fixtures/scenarios/basic-workflow --strict
+track-agent evaluate ./fixtures/scenarios/basic-workflow --strict
 
 # Run all scenarios at once
-track eval run-all --path ./fixtures/scenarios --min-score 70
+track-agent evaluate-all --path ./fixtures/scenarios --min-score 70
 
 # Fail fast on first failure
-track eval run-all --path ./fixtures/scenarios --fail-fast
+track-agent evaluate-all --path ./fixtures/scenarios --fail-fast
 
 # JSON output for parsing
-track eval run ./fixtures/scenarios/basic-workflow -o json
+track-agent evaluate ./fixtures/scenarios/basic-workflow -o json
 ```
 
 ### Integration Tests

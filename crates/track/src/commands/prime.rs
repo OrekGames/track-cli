@@ -12,7 +12,7 @@ use serde::Deserialize;
 use crate::app::{ContextPackService, PrimeCacheStatus, PrimeContext, PrimeOpts};
 use crate::cli::{AgentScope, AgentTool, Backend, HookAgent, PrimeArgs};
 use crate::config::{Config, WorkflowPackState, load_workflow_pack};
-use crate::output::{MAX_VALUE_CHARS, OUTPUT_ENV, OUTPUT_ENV_VALUE, Presenter, clean};
+use crate::output::{MAX_VALUE_CHARS, Presenter, clean};
 use crate::ports::MetadataCachePort;
 
 /// Largest hook input read from stdin.
@@ -120,7 +120,6 @@ pub fn hook_payload(agent: HookAgent, text: &str) -> String {
         }
         HookAgent::Cursor => serde_json::json!({
             "additional_context": text,
-            "env": { OUTPUT_ENV: OUTPUT_ENV_VALUE },
         }),
         HookAgent::Antigravity => serde_json::json!({
             "injectSteps": [{ "systemMessage": { "systemMessage": text } }],
@@ -173,9 +172,6 @@ pub fn handle_prime(
     );
 
     if let Some(agent) = args.hook {
-        if agent == HookAgent::Claude {
-            let _ = export_to_claude_env_file();
-        }
         println!("{}", hook_payload(agent, &render_prime_text(&context)));
         return Ok(());
     }
@@ -379,26 +375,6 @@ fn claude_session_in_cursor(hook_input: Option<&HookInput>) -> bool {
             .any(|scope| super::agent::hook_installed(scope, AgentTool::Cursor))
 }
 
-fn export_to_claude_env_file() -> std::io::Result<()> {
-    let Some(path) = crate::config::env_path("CLAUDE_ENV_FILE") else {
-        return Ok(());
-    };
-    let line = format!("export {OUTPUT_ENV}={OUTPUT_ENV_VALUE}");
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    if existing.lines().any(|l| l.trim() == line) {
-        return Ok(());
-    }
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        writeln!(file)?;
-    }
-    writeln!(file, "{line}")
-}
-
 fn age_label(seconds: i64) -> String {
     if seconds < 60 {
         format!("{seconds}s")
@@ -442,7 +418,7 @@ mod tests {
         let cursor: serde_json::Value =
             serde_json::from_str(&hook_payload(HookAgent::Cursor, "hi")).unwrap();
         assert_eq!(cursor["additional_context"], "hi");
-        assert_eq!(cursor["env"][OUTPUT_ENV], OUTPUT_ENV_VALUE);
+        assert!(cursor.get("env").is_none());
         let ag: serde_json::Value =
             serde_json::from_str(&hook_payload(HookAgent::Antigravity, "hi")).unwrap();
         assert_eq!(ag["injectSteps"][0]["systemMessage"]["systemMessage"], "hi");

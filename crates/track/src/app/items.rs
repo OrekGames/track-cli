@@ -304,7 +304,7 @@ impl<'a> WorkItemService<'a> {
     }
 
     /// Inspect multiple work items, invoking `on_outcome` immediately for each
-    /// item (streaming zero-buffer path for `--jsonl`).
+    /// item (streaming zero-buffer path for `-o jsonl`).
     pub fn inspect_stream<F>(
         &self,
         selector: InspectSelector,

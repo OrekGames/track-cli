@@ -20,7 +20,7 @@ use crate::domain::{
     RelationKind, StageCategory, TransitionTarget, WorkItem, WorkItemPatch,
 };
 use crate::errors::{self, CliCode, CliError};
-use crate::output::{Fetched, PageTotal, Presenter, agent_item_ack};
+use crate::output::{Fetched, PageTotal, Presenter, clean_inline, item_ack};
 
 use super::resolve_body;
 
@@ -224,8 +224,9 @@ fn handle_create(
             }));
         }
         return presenter.render_text(&format!(
-            "Dry run OK: create '{}' in {}",
-            draft.title, draft.project_key
+            "dry-run create {}  {} | ok",
+            clean_inline(&draft.project_key),
+            clean_inline(&draft.title)
         ));
     }
 
@@ -483,10 +484,7 @@ fn handle_update(
     let patch_ref = (!patch_draft.is_empty()).then_some(&patch_draft);
 
     if ids.len() == 1 {
-        let want_diff = presenter.is_verbose()
-            && !presenter.is_json()
-            && !presenter.is_agent()
-            && !args.dry_run;
+        let want_diff = presenter.is_verbose() && !presenter.is_json() && !args.dry_run;
         let before = want_diff
             .then(|| scoped.backend.get_item(&ids[0]).ok())
             .flatten();
@@ -504,7 +502,7 @@ fn handle_update(
                     "warnings": receipt.warnings,
                 }));
             }
-            return presenter.render_text(&format!("Dry run OK: updated {}", ids[0]));
+            return presenter.render_text(&format!("dry-run update {}  ok", clean_inline(&ids[0])));
         }
         let item = receipt
             .item
@@ -560,7 +558,7 @@ fn handle_search(
     };
 
     let res = ctx.search().search(&query, paging)?;
-    presenter.render_list(&res.items)?;
+    presenter.render_rows(&res.items)?;
 
     let fetched = if args.all {
         match res.capped_at {
@@ -599,7 +597,7 @@ fn handle_delete(
                 "action": "deleted",
             }));
         }
-        return presenter.render_text(&format!("Deleted {}", ids[0]));
+        return presenter.render_text(&format!("deleted {}", clean_inline(&ids[0])));
     }
 
     let summary = ctx.items().delete_batch(&ids, ExecMode::Execute);
@@ -624,12 +622,14 @@ fn handle_delete(
             "errors": errors,
         }))?;
     } else {
-        presenter.render_text(&format!(
-            "Deleted {} of {} work items ({} failed)",
-            summary.succeeded,
-            ids.len(),
-            summary.failed
-        ))?;
+        for key in &deleted {
+            presenter.render_text(&format!("deleted {}", clean_inline(key)))?;
+        }
+        for outcome in &summary.outcomes {
+            if let Err(e) = &outcome.result {
+                eprintln!("error deleting {}: {} ({})", outcome.key, e.message, e.code);
+            }
+        }
     }
 
     if summary.failed > 0 {
@@ -691,7 +691,22 @@ fn handle_comment(
         ctx.backend.add_comment(&args.id, &body)?
     };
 
-    presenter.render_item(&comment)
+    if presenter.is_json() {
+        presenter.render_json(&comment)
+    } else {
+        let author = comment
+            .author
+            .as_ref()
+            .map(|a| clean_inline(&a.handle))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        presenter.render_text(&format!(
+            "commented {} | id: {} | author: {author} | chars: {}",
+            clean_inline(&args.id),
+            clean_inline(&comment.id),
+            comment.body.chars().count()
+        ))
+    }
 }
 
 fn handle_comments(
@@ -710,7 +725,7 @@ fn handle_comments(
             )?;
             Ok((page.items, page.next_cursor))
         })?;
-        presenter.render_list(&capped.items)?;
+        presenter.render_rows(&capped.items)?;
         presenter.render_cap_notice(capped.items.len(), Fetched::from_all(Some(&capped)));
         return Ok(());
     }
@@ -719,7 +734,7 @@ fn handle_comments(
         id,
         PageReq::new(limit).with_cursor(cursor.map(str::to_string)),
     )?;
-    presenter.render_list(&page.items)?;
+    presenter.render_rows(&page.items)?;
     presenter.render_page_hint(
         page.items.len(),
         limit,
@@ -764,7 +779,11 @@ fn handle_link(
             "to": target,
         }));
     }
-    presenter.render_text(&format!("Linked {source} --({kind})--> {target}"))
+    presenter.render_text(&format!(
+        "linked {} -> {} | kind: {kind}",
+        clean_inline(source),
+        clean_inline(target)
+    ))
 }
 
 fn handle_unlink(
@@ -790,7 +809,11 @@ fn handle_unlink(
             "relation_id": link_id,
         }));
     }
-    presenter.render_text(&format!("Unlinked relation '{link_id}' from {source}"))
+    presenter.render_text(&format!(
+        "unlinked {} | relation: {}",
+        clean_inline(source),
+        clean_inline(link_id)
+    ))
 }
 
 #[derive(Serialize)]
@@ -844,16 +867,7 @@ fn handle_transition_shortcut(
                 status: &item.status,
             });
         }
-        if presenter.is_agent() {
-            return presenter.render_text(&agent_item_ack(action_verb, item));
-        }
-        return presenter.render_text(&format!(
-            "{} {} -> {} [{}]",
-            action_verb,
-            item.key,
-            item.status.name,
-            item.status.stage.as_str()
-        ));
+        return presenter.render_text(&item_ack(action_verb, item));
     }
 
     let summary = ctx
@@ -867,10 +881,7 @@ fn render_single_mutation(verb: &str, item: &WorkItem, presenter: &Presenter<'_>
     if presenter.is_json() {
         return presenter.render_json(item);
     }
-    if presenter.is_agent() {
-        return presenter.render_text(&agent_item_ack(verb, item));
-    }
-    presenter.render_item(item)
+    presenter.render_text(&item_ack(verb, item))
 }
 
 fn batch_failure_error<T>(verb: &str, summary: &BatchSummary<T>) -> anyhow::Error {
@@ -941,29 +952,26 @@ fn render_batch_mutation(
             }))?;
         }
     } else if dry_run {
+        let dry_verb = if verb == "updated" { "update" } else { verb };
         for key in &dry_run_keys {
-            presenter.render_text(&format!("Dry run OK: {verb} {key}"))?;
+            presenter.render_text(&format!("dry-run {dry_verb} {}  ok", clean_inline(key)))?;
         }
         for outcome in &summary.outcomes {
             if let Err(err) = &outcome.result {
                 eprintln!(
-                    "Error updating {}: {} ({})",
+                    "error updating {}: {} ({})",
                     outcome.key, err.message, err.code
                 );
             }
         }
     } else {
         for item in &succeeded_items {
-            if presenter.is_agent() {
-                presenter.render_text(&agent_item_ack(verb, item))?;
-            } else {
-                presenter.render_text(&format!("{verb} {} - {}", item.key, item.title))?;
-            }
+            presenter.render_text(&item_ack(verb, item))?;
         }
         for outcome in &summary.outcomes {
             if let Err(err) = &outcome.result {
                 eprintln!(
-                    "Error updating {}: {} ({})",
+                    "error updating {}: {} ({})",
                     outcome.key, err.message, err.code
                 );
             }

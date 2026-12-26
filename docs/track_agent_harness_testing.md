@@ -285,8 +285,8 @@ Scenario: basic-workflow
 Max turns: 20
 Track binary: /path/to/target/debug/track
 
-Executing: track issue get DEMO-1 -o json
-Output: { "id": "2-1", "key": "DEMO-1", ... }
+Executing: track issue get DEMO-1 -o jsonl
+Output: {"id":"2-1","key":"DEMO-1", ...}
 
 Agent: Issue DEMO-1 is in "Open" state. Adding comment and updating state.
 

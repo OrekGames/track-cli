@@ -131,14 +131,14 @@ track config untrust            # Revoke trust
 ### Doctor (Capability Audit)
 
 ```bash
-track doctor -o json
-track doctor --all-backends -o json
-track -b gitlab doctor -o json
+track doctor -o jsonl
+track doctor --all-backends -o jsonl
+track -b gitlab doctor -o jsonl
 track doctor --project PROJ --write-check
 track doctor --all-backends --strict
 ```
 
 `track doctor` combines static **`capabilities`** (`filter`, `deletable_items`, `relation_kinds`, `unlink`, `knowledge_base`, `knowledge_hierarchy`, `knowledge_comments`, `history`, `item_attachments`, `comment_attachments`, `atomic_batch`, `label_write`, `schema_ddl`, `optimistic_locking`) with live non-mutating probes. Unsupported ports immediately report `skipped` without firing failing HTTP requests.
 
-JSON shape:
+JSONL shape (1 compact line):
 `{"summary": {"backends_checked", "ok", "degraded", "failed"}, "backends": [{"backend", "status", "capabilities": {...}, "checks": [{"name", "status", "message?", "sample_count?"}], "recommendation?"}]}`.

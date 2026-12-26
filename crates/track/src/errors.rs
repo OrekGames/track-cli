@@ -16,7 +16,6 @@
 
 use std::fmt;
 
-use colored::Colorize;
 use serde::Serialize;
 
 use crate::domain::{DomainError, ErrorCode, FieldProblem, nearest};
@@ -492,26 +491,18 @@ pub enum ErrorFormat {
     #[default]
     Text,
     /// One JSON object on one line: `{"error": {"code", "message", "hint", "retryable"}}`
+    #[value(alias = "jsonl")]
     Json,
 }
 
 /// Render an [`ErrorReport`] for stderr.
-pub fn render(report: &ErrorReport, format: ErrorFormat, styled: bool) -> String {
+pub fn render(report: &ErrorReport, format: ErrorFormat) -> String {
     match format {
         ErrorFormat::Json => serde_json::json!({ "error": report }).to_string(),
         ErrorFormat::Text => {
-            let (error, code, hint) = if styled {
-                (
-                    "Error".red().bold().to_string(),
-                    "Code".dimmed().to_string(),
-                    "Hint".yellow().to_string(),
-                )
-            } else {
-                ("Error".to_string(), "Code".to_string(), "Hint".to_string())
-            };
-            let mut text = format!("{error}: {}\n{code}: {}", report.message, report.code);
+            let mut text = format!("Error: {}\nCode: {}", report.message, report.code);
             if let Some(text_hint) = &report.hint {
-                text.push_str(&format!("\n{hint}: {text_hint}"));
+                text.push_str(&format!("\nHint: {text_hint}"));
             }
             text
         }
@@ -522,6 +513,7 @@ pub fn render(report: &ErrorReport, format: ErrorFormat, styled: bool) -> String
 mod tests {
     use super::*;
     use crate::domain::ValidationReport;
+    use clap::ValueEnum;
 
     #[test]
     fn first_typed_cause_decides_code_and_exit() {
@@ -605,6 +597,8 @@ mod tests {
 
     #[test]
     fn text_and_json_renderings() {
+        assert_eq!(ErrorFormat::from_str("json", false), Ok(ErrorFormat::Json));
+        assert_eq!(ErrorFormat::from_str("jsonl", false), Ok(ErrorFormat::Json));
         let report = ErrorReport {
             code: "unknown_field",
             message: "Unknown field 'Prio'.".to_string(),
@@ -613,10 +607,10 @@ mod tests {
             exit_code: EXIT_INVALID,
         };
         assert_eq!(
-            render(&report, ErrorFormat::Text, false),
+            render(&report, ErrorFormat::Text),
             "Error: Unknown field 'Prio'.\nCode: unknown_field\nHint: See `track prime`."
         );
-        let json = render(&report, ErrorFormat::Json, true);
+        let json = render(&report, ErrorFormat::Json);
         assert!(!json.contains('\n'));
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["error"]["code"], "unknown_field");

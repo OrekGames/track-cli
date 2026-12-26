@@ -1,7 +1,8 @@
-//! `-o agent`: compact text that never drops data without saying so, plus
-//! v3.0 JSON `--select` and transition receipt output checks.
+//! Compact `-o text` (the default) and `-o jsonl` (`--select` + streaming
+//! JSON Lines) output contract tests for `track-cli` v3.0.
 
 use predicates::prelude::*;
+use serde_json::Value;
 use std::fs;
 
 mod common;
@@ -9,14 +10,25 @@ use common::{copy_scenario, mock_call_methods, stdout_of, temp_dir, track_in, tr
 
 const SEARCH: [&str; 3] = ["issue", "search", "project: DEMO #Unresolved"];
 
+fn parse_jsonl(stdout: &str) -> Vec<Value> {
+    stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("invalid JSONL line ({e}): {line}"))
+        })
+        .collect()
+}
+
 #[test]
-fn agent_search_is_one_line_per_issue_with_a_verdict_on_completeness() {
+fn text_search_is_one_line_per_issue_with_a_verdict_on_completeness() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "issue-search-templates");
 
     let stdout = stdout_of(
         track_mock_demo(&dir, &scenario)
-            .args(["-o", "agent"])
+            .args(["-o", "text"])
             .args(SEARCH),
     );
     assert_eq!(
@@ -29,10 +41,21 @@ fn agent_search_is_one_line_per_issue_with_a_verdict_on_completeness() {
         ]
     );
 
+    // JSONL emits one JSON object per line with no wrapper array or footer.
+    let jsonl = stdout_of(
+        track_mock_demo(&dir, &scenario)
+            .args(["-o", "jsonl"])
+            .args(SEARCH),
+    );
+    let rows = parse_jsonl(&jsonl);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["key"], "DEMO-1");
+    assert_eq!(rows[1]["key"], "DEMO-2");
+
     // A full page is not presented as the whole result.
     let stdout = stdout_of(
         track_mock_demo(&dir, &scenario)
-            .args(["-o", "agent"])
+            .args(["-o", "text"])
             .args(SEARCH)
             .args(["--limit", "2"]),
     );
@@ -43,29 +66,37 @@ fn agent_search_is_one_line_per_issue_with_a_verdict_on_completeness() {
 }
 
 #[test]
-fn agent_article_lists_are_one_line_each_with_a_verdict_on_completeness() {
+fn list_commands_emit_tsv_headers_and_footers_including_empty_lists() {
     let dir = temp_dir();
-    let scenario = copy_scenario(&dir, "article-workflow");
+    let article_scenario = copy_scenario(&dir, "article-workflow");
 
-    let stdout = stdout_of(
-        track_mock_demo(&dir, &scenario).args(["-o", "agent", "article", "list", "-p", "DEMO"]),
+    let articles = stdout_of(
+        track_mock_demo(&dir, &article_scenario)
+            .args(["-o", "text", "article", "list", "-p", "DEMO"]),
     );
     assert_eq!(
-        stdout.lines().collect::<Vec<_>>(),
+        articles.lines().collect::<Vec<_>>(),
         [
-            "KB-A-1  Getting Started | project: DEMO | created: 2024-01-01 | updated: 2024-01-15",
-            "KB-A-2  API Reference | project: DEMO | created: 2024-01-05 | updated: 2024-01-10",
+            "# key\tproject\tupdated\ttitle",
+            "KB-A-1\tDEMO\t2024-01-15\tGetting Started",
+            "KB-A-2\tDEMO\t2024-01-10\tAPI Reference",
             "# 2 shown, complete",
         ]
     );
+
+    let articles_jsonl = stdout_of(
+        track_mock_demo(&dir, &article_scenario)
+            .args(["-o", "jsonl", "article", "list", "-p", "DEMO"]),
+    );
+    assert_eq!(parse_jsonl(&articles_jsonl).len(), 2);
 
     for list in [
         &["article", "list", "-p", "DEMO", "--limit", "2"][..],
         &["article", "search", "docs", "--limit", "1"],
     ] {
         let stdout = stdout_of(
-            track_mock_demo(&dir, &scenario)
-                .args(["-o", "agent"])
+            track_mock_demo(&dir, &article_scenario)
+                .args(["-o", "text"])
                 .args(list),
         );
         let skip = list.last().unwrap();
@@ -82,6 +113,59 @@ fn agent_article_lists_are_one_line_each_with_a_verdict_on_completeness() {
             "no article content in a list: {stdout}"
         );
     }
+
+    let full_scenario = copy_scenario(&dir, "issue-get-full");
+    let projects = stdout_of(track_mock_demo(&dir, &full_scenario).args(["project", "list"]));
+    assert_eq!(
+        projects.lines().collect::<Vec<_>>(),
+        [
+            "# key\tname\tdescription",
+            "DEMO\tDemo Project\tA demo project for testing",
+            "OTHER\tAnother Project\tAnother project",
+            "# 2 shown, complete",
+        ]
+    );
+    assert_eq!(
+        parse_jsonl(&stdout_of(
+            track_mock_demo(&dir, &full_scenario).args(["-o", "jsonl", "project", "list"])
+        ))
+        .len(),
+        2
+    );
+
+    let tags = stdout_of(track_mock_demo(&dir, &full_scenario).args(["tags", "list"]));
+    assert_eq!(
+        tags.lines().collect::<Vec<_>>(),
+        [
+            "# name\tcolor\tdescription",
+            "backend\t#4CAF50\t-",
+            "frontend\t#2196F3\t-",
+            "urgent\t#F44336\t-",
+            "# 3 shown, complete",
+        ]
+    );
+
+    let comments =
+        stdout_of(track_mock_demo(&dir, &full_scenario).args(["issue", "comments", "DEMO-1"]));
+    assert_eq!(
+        comments.lines().collect::<Vec<_>>(),
+        [
+            "[2024-01-12 10:00] john.doe:",
+            "  First comment",
+            "# 1 shown, complete",
+        ]
+    );
+
+    // Empty lists emit `# 0 shown, complete` in `-o text` and 0 lines in `-o jsonl`.
+    fs::write(full_scenario.join("responses/list_tags.json"), "[]").unwrap();
+    let empty_text = stdout_of(track_mock_demo(&dir, &full_scenario).args(["tags", "list"]));
+    assert_eq!(empty_text, "# 0 shown, complete\n");
+    let empty_jsonl =
+        stdout_of(track_mock_demo(&dir, &full_scenario).args(["-o", "jsonl", "tags", "list"]));
+    assert!(
+        empty_jsonl.is_empty(),
+        "expected 0 JSONL lines, got: {empty_jsonl:?}"
+    );
 }
 
 #[test]
@@ -90,14 +174,17 @@ fn a_select_that_misses_after_a_write_does_not_fail_the_write() {
 
     let scenario = copy_scenario(&dir, "cache-efficiency");
     let output = track_mock_demo(&dir, &scenario)
-        .args(["-o", "json", "--select", "idReadable"])
+        .args(["-o", "jsonl", "--select", "idReadable"])
         .args(["issue", "create", "--title", "Fix login timeout bug"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("--select matched nothing"), "{stderr}");
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        stderr.contains("warning: --select matched nothing"),
+        "{stderr}"
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["key"], "DEMO-10", "{json}");
     assert_eq!(
         mock_call_methods(&scenario)
@@ -109,19 +196,19 @@ fn a_select_that_misses_after_a_write_does_not_fail_the_write() {
 
     let scenario = copy_scenario(&dir, "basic-workflow");
     let output = track_mock_demo(&dir, &scenario)
-        .args(["-o", "json", "--select", "idReadable"])
+        .args(["-o", "jsonl", "--select", "idReadable"])
         .args(["issue", "update", "DEMO-1", "--title", "x"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["key"], "DEMO-1", "{json}");
 
     // A read that selects nothing still fails: nothing was done.
     track_mock_demo(&dir, &scenario)
         .args([
             "-o",
-            "json",
+            "jsonl",
             "--select",
             "idReadable",
             "issue",
@@ -138,13 +225,12 @@ fn selecting_a_nullable_field_the_item_has_gives_null() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
     let path = scenario.join("responses").join("get_issue_DEMO-1.json");
-    let mut item: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    item["priority"] = serde_json::Value::Null;
+    let mut item: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    item["priority"] = Value::Null;
     fs::write(&path, item.to_string()).unwrap();
 
-    let get = ["-o", "json", "issue", "get", "DEMO-1", "--select"];
-    let json: serde_json::Value = serde_json::from_str(&stdout_of(
+    let get = ["-o", "jsonl", "issue", "get", "DEMO-1", "--select"];
+    let json: Value = serde_json::from_str(&stdout_of(
         track_mock_demo(&dir, &scenario)
             .args(get)
             .arg("priority.name"),
@@ -161,52 +247,75 @@ fn selecting_a_nullable_field_the_item_has_gives_null() {
 }
 
 #[test]
-fn agent_get_full_carries_everything_in_fewer_bytes() {
+fn text_get_full_and_inspect_render_fields_meta_and_indented_sections() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "issue-get-full");
-    let full = ["issue", "get", "DEMO-1", "--full"];
+    let item_path = scenario.join("responses/get_issue_DEMO-1.json");
+    let mut item: Value = serde_json::from_str(&fs::read_to_string(&item_path).unwrap()).unwrap();
+    item["attributes"] = serde_json::json!({
+        "Component": { "kind": "enum", "value": "Auth" }
+    });
+    fs::write(&item_path, item.to_string()).unwrap();
 
-    let agent = stdout_of(
+    let full = ["issue", "get", "DEMO-1", "--full"];
+    let text = stdout_of(
         track_mock_demo(&dir, &scenario)
-            .args(["-o", "agent"])
+            .args(["-o", "text"])
             .args(full),
     );
     assert_eq!(
-        agent.lines().collect::<Vec<_>>(),
+        text.lines().collect::<Vec<_>>(),
         [
             "DEMO-1  Implement user authentication",
             "status: Open [todo] | priority: Normal [normal]",
-            "project: DEMO | labels: backend | created: 2024-01-10 | updated: 2024-01-15",
+            "fields: Component=Auth",
+            "meta: project: DEMO | labels: backend | created: 2024-01-10 | updated: 2024-01-15",
             "body:",
-            "Add login/logout functionality",
-            "",
-            "Relations:",
-            "  [link-1] relates_to -> DEMO-2 - Related issue",
-            "",
-            "Comments (1):",
-            "  [2024-01-12 10:00] john.doe: First comment",
+            "  Add login/logout functionality",
+            "relations (1):",
+            "  [link-1] relates_to -> DEMO-2  Related issue",
+            "comments (1):",
+            "  [2024-01-12 10:00] john.doe:",
+            "    First comment",
         ]
     );
 
-    let json = stdout_of(
+    let jsonl = stdout_of(
         track_mock_demo(&dir, &scenario)
-            .args(["-o", "json"])
+            .args(["-o", "jsonl"])
             .args(full),
     );
+    assert_eq!(jsonl.lines().count(), 1);
     assert!(
-        agent.len() * 2 < json.len(),
-        "agent {} bytes, json {} bytes",
-        agent.len(),
-        json.len()
+        text.len() < jsonl.len(),
+        "text {} bytes, jsonl {} bytes",
+        text.len(),
+        jsonl.len()
     );
-    assert!(!agent.contains('\u{1b}'), "no colour codes in agent output");
+    assert!(!text.contains('\u{1b}'), "no colour codes in text output");
+
+    // `issue inspect -o jsonl` streams 1 JSON object per item (without any --jsonl flag).
+    let inspect_jsonl = stdout_of(track_mock_demo(&dir, &scenario).args([
+        "-o",
+        "jsonl",
+        "issue",
+        "inspect",
+        "DEMO-1",
+        "--include",
+        "comments,relations",
+    ]));
+    let inspected = parse_jsonl(&inspect_jsonl);
+    assert_eq!(inspected.len(), 1);
+    assert_eq!(inspected[0]["success"], true);
+    assert_eq!(inspected[0]["key"], "DEMO-1");
+    assert_eq!(inspected[0]["comments"].as_array().unwrap().len(), 1);
 }
 
 #[test]
-fn agent_get_full_renders_all_comments_without_truncating_bodies() {
+fn text_get_full_renders_all_comments_without_truncating_bodies() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "issue-get-full");
-    let comments: Vec<serde_json::Value> = (1..=25)
+    let comments: Vec<Value> = (1..=25)
         .map(|n| {
             serde_json::json!({
                 "id": format!("c{n}"),
@@ -226,24 +335,27 @@ fn agent_get_full_renders_all_comments_without_truncating_bodies() {
         }
     }
 
-    let agent = stdout_of(
+    let text = stdout_of(
         track_mock_demo(&dir, &scenario)
-            .args(["-o", "agent"])
+            .args(["-o", "text"])
             .args(["issue", "get", "DEMO-1", "--full"]),
     );
 
-    assert!(agent.contains("Comments (25):"), "{agent}");
-    assert!(agent.contains("comment 25 line 1\nline 2\nline 3\nline 4\nline 5"));
+    assert!(text.contains("comments (25):"), "{text}");
+    assert!(
+        text.contains("    comment 25 line 1\n    line 2\n    line 3\n    line 4\n    line 5"),
+        "{text}"
+    );
 }
 
 #[test]
-fn agent_writes_are_acknowledged_in_one_line() {
+fn text_writes_are_acknowledged_in_one_line() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "cache-efficiency");
 
     let stdout = stdout_of(track_mock_demo(&dir, &scenario).args([
         "-o",
-        "agent",
+        "text",
         "issue",
         "create",
         "--title",
@@ -255,21 +367,31 @@ fn agent_writes_are_acknowledged_in_one_line() {
     ]));
 
     assert!(
-        stdout.starts_with("created DEMO-10") && stdout.contains("Fix login timeout bug"),
+        stdout.starts_with("created DEMO-10  Fix login timeout bug | status: "),
         "{stdout}"
     );
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
 }
 
 #[test]
-fn agent_project_fields_include_the_values() {
+fn project_fields_include_the_values_in_text_and_jsonl() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "issue-get-full");
 
-    let stdout = stdout_of(
-        track_mock_demo(&dir, &scenario).args(["-o", "json", "project", "fields", "DEMO"]),
+    let text = stdout_of(track_mock_demo(&dir, &scenario).args(["project", "fields", "DEMO"]));
+    assert!(
+        text.starts_with("# field\ttype\trequired\tvalues\n") || text == "# 0 shown, complete\n",
+        "{text}"
     );
-    let schema: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        text.lines().last().unwrap().ends_with("shown, complete"),
+        "{text}"
+    );
+
+    let stdout = stdout_of(
+        track_mock_demo(&dir, &scenario).args(["-o", "jsonl", "project", "fields", "DEMO"]),
+    );
+    let schema: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(schema["project_key"], "DEMO");
     assert!(
         schema["states"]
@@ -288,185 +410,136 @@ fn agent_project_fields_include_the_values() {
 }
 
 #[test]
-fn bare_invocation_defaults_to_agent_output_without_color() {
+fn default_equals_text_format_and_track_output_env_precedence() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "issue-search-templates");
 
-    // Bare `track` (no -o and no TRACK_OUTPUT) emits compact agent TSV + footer
-    // and suppresses ANSI color codes even when --color always is passed.
-    let search_stdout = stdout_of(
-        track_mock_demo(&dir, &scenario)
-            .args(["--color", "always"])
-            .args(SEARCH),
-    );
-    assert_eq!(
-        search_stdout.lines().collect::<Vec<_>>(),
-        [
-            "# key\tstage\tstatus\tpriority\tassignee\ttitle",
-            "DEMO-1\ttodo\tOpen\t-\t-\tImplement user authentication",
-            "DEMO-2\ttodo\tOpen\t-\t-\tFix login timeout",
-            "# 2 shown, complete",
-        ]
-    );
-    assert!(
-        !search_stdout.contains('\u{1b}'),
-        "default agent output must disable ANSI color: {search_stdout:?}"
-    );
-
-    // Compact detail view is also active by default on `issue get --full`.
-    let detail_dir = temp_dir();
-    let detail_scenario = copy_scenario(&detail_dir, "issue-get-full");
-    let detail_stdout = stdout_of(
-        track_mock_demo(&detail_dir, &detail_scenario)
-            .args(["--color", "always", "issue", "get", "DEMO-1", "--full"]),
-    );
-    assert_eq!(
-        detail_stdout.lines().collect::<Vec<_>>(),
-        [
-            "DEMO-1  Implement user authentication",
-            "status: Open [todo] | priority: Normal [normal]",
-            "project: DEMO | labels: backend | created: 2024-01-10 | updated: 2024-01-15",
-            "body:",
-            "Add login/logout functionality",
-            "",
-            "Relations:",
-            "  [link-1] relates_to -> DEMO-2 - Related issue",
-            "",
-            "Comments (1):",
-            "  [2024-01-12 10:00] john.doe: First comment",
-        ]
-    );
-    assert!(
-        !detail_stdout.contains('\u{1b}'),
-        "default agent detail output must disable ANSI color: {detail_stdout:?}"
-    );
-}
-
-#[test]
-fn text_format_opt_in_via_flag_or_env_and_precedence() {
-    let dir = temp_dir();
-    let scenario = copy_scenario(&dir, "issue-search-templates");
-
-    // `-o text` switches to human-oriented output (no TSV header or agent footer)
-    // and honors `--color always`.
-    let from_flag = stdout_of(
+    let bare = stdout_of(track_mock_demo(&dir, &scenario).args(SEARCH));
+    let explicit_text = stdout_of(
         track_mock_demo(&dir, &scenario)
             .args(["-o", "text"])
             .args(SEARCH),
     );
-    assert!(from_flag.starts_with("DEMO-1"), "{from_flag}");
-    assert!(!from_flag.contains("# key\tstage\tstatus"), "{from_flag}");
-    assert!(!from_flag.contains("# 2 shown, complete"), "{from_flag}");
-
-    let colored_text = stdout_of(
-        track_mock_demo(&dir, &scenario)
-            .args(["-o", "text", "--color", "always"])
-            .args(SEARCH),
-    );
-    assert!(
-        colored_text.contains('\u{1b}'),
-        "-o text --color always should emit ANSI color codes: {colored_text:?}"
-    );
-
-    // `TRACK_OUTPUT=text` switches to human-oriented text when `-o` is omitted.
-    let from_env = stdout_of(
+    let env_text = stdout_of(
         track_mock_demo(&dir, &scenario)
             .env("TRACK_OUTPUT", "text")
             .args(SEARCH),
     );
-    assert!(from_env.starts_with("DEMO-1"), "{from_env}");
-    assert!(!from_env.contains("# key\tstage\tstatus"), "{from_env}");
+    assert_eq!(bare, explicit_text);
+    assert_eq!(bare, env_text);
+    assert!(!bare.contains('\u{1b}'), "{bare:?}");
 
-    // CLI `-o text` overrides `TRACK_OUTPUT=agent`.
-    let text_flag_overrides_agent_env = stdout_of(
+    // `TRACK_OUTPUT=jsonl` selects JSONL when `-o` is omitted.
+    let env_jsonl = stdout_of(
         track_mock_demo(&dir, &scenario)
-            .env("TRACK_OUTPUT", "agent")
+            .env("TRACK_OUTPUT", "jsonl")
+            .args(SEARCH),
+    );
+    assert_eq!(parse_jsonl(&env_jsonl).len(), 2);
+
+    // CLI `-o` flag overrides `TRACK_OUTPUT` in both directions.
+    let text_overrides_jsonl = stdout_of(
+        track_mock_demo(&dir, &scenario)
+            .env("TRACK_OUTPUT", "jsonl")
             .args(["-o", "text"])
             .args(SEARCH),
     );
-    assert!(
-        text_flag_overrides_agent_env.starts_with("DEMO-1"),
-        "{text_flag_overrides_agent_env}"
-    );
-    assert!(
-        !text_flag_overrides_agent_env.contains("# key\tstage\tstatus"),
-        "{text_flag_overrides_agent_env}"
-    );
+    assert_eq!(text_overrides_jsonl, bare);
 
-    // CLI `-o agent` overrides `TRACK_OUTPUT=text`.
-    let agent_flag_overrides_text_env = stdout_of(
+    let jsonl_overrides_text = stdout_of(
         track_mock_demo(&dir, &scenario)
             .env("TRACK_OUTPUT", "text")
-            .args(["-o", "agent"])
+            .args(["-o", "jsonl"])
             .args(SEARCH),
     );
-    assert!(
-        agent_flag_overrides_text_env.starts_with("# key\tstage\tstatus"),
-        "{agent_flag_overrides_text_env}"
-    );
-}
+    assert_eq!(jsonl_overrides_text, env_jsonl);
 
-#[test]
-fn track_output_env_sets_the_default_and_the_flag_wins() {
-    let dir = temp_dir();
-    let scenario = copy_scenario(&dir, "issue-search-templates");
-
-    let from_env = stdout_of(
-        track_mock_demo(&dir, &scenario)
-            .env("TRACK_OUTPUT", "text")
-            .args(SEARCH),
-    );
-    assert!(from_env.starts_with("DEMO-1"), "{from_env}");
-
-    let flag_wins = stdout_of(
-        track_mock_demo(&dir, &scenario)
-            .env("TRACK_OUTPUT", "agent")
-            .args(["-o", "json"])
-            .args(SEARCH),
-    );
-    assert!(flag_wins.trim_start().starts_with('['), "{flag_wins}");
-
-    // Empty or unknown TRACK_OUTPUT values are ignored and fall back to the default (agent).
+    // Empty or unrecognized TRACK_OUTPUT values fall back to default (`text`).
     for value in ["", "nonsense"] {
         let out = stdout_of(
             track_mock_demo(&dir, &scenario)
                 .env("TRACK_OUTPUT", value)
                 .args(SEARCH),
         );
-        assert!(
-            out.starts_with("# key\tstage\tstatus"),
-            "TRACK_OUTPUT={value:?}: {out}"
+        assert_eq!(out, bare, "TRACK_OUTPUT={value:?}");
+    }
+}
+
+#[test]
+fn clap_rejects_removed_formats_and_flags_and_error_format_accepts_jsonl_alias() {
+    let dir = temp_dir();
+
+    // Removed `-o json`, `-o agent`, `--color`, and `issue inspect --jsonl` exit 2.
+    for bad_args in [
+        &["-o", "json", "workflow", "list"][..],
+        &["-o", "agent", "workflow", "list"],
+        &["--color", "always", "workflow", "list"],
+        &["issue", "inspect", "DEMO-1", "--jsonl"],
+    ] {
+        track_in(&dir).args(bad_args).assert().code(2);
+    }
+
+    // `--error-format` accepts `text`, `json`, and alias `jsonl`, and defaults to JSON under `-o jsonl`.
+    let text_err = track_in(&dir)
+        .args(["--error-format", "text", "guide", "nope"])
+        .output()
+        .unwrap();
+    assert_eq!(text_err.status.code(), Some(3));
+    let stderr_str = String::from_utf8(text_err.stderr).unwrap();
+    assert!(stderr_str.contains("Code: unknown_topic"), "{stderr_str}");
+
+    for json_err_args in [
+        &["--error-format", "json", "guide", "nope"][..],
+        &["--error-format", "jsonl", "guide", "nope"],
+        &["-o", "jsonl", "guide", "nope"],
+    ] {
+        let out = track_in(&dir).args(json_err_args).output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{json_err_args:?}");
+        let err_json: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(
+            err_json["error"]["code"], "unknown_topic",
+            "{json_err_args:?}"
         );
     }
 }
 
 #[test]
-fn select_is_refused_for_text_output_including_agent() {
+fn select_is_refused_for_text_output() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "issue-search-templates");
 
-    for format in ["text", "agent"] {
-        track_mock_demo(&dir, &scenario)
-            .args(["-o", format, "--select", "id"])
-            .args(SEARCH)
-            .assert()
-            .failure()
-            .stdout(predicate::str::is_empty())
-            .stderr(predicate::str::contains("--select needs JSON output"));
-    }
+    track_mock_demo(&dir, &scenario)
+        .args(["--select", "key"])
+        .args(SEARCH)
+        .assert()
+        .code(5)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "--select needs JSON output: add -o jsonl",
+        ));
+
+    track_mock_demo(&dir, &scenario)
+        .args(["-o", "text", "--select", "key"])
+        .args(SEARCH)
+        .assert()
+        .code(5)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "--select needs JSON output: add -o jsonl",
+        ));
 }
 
 #[test]
-fn transition_json_reports_what_the_tracker_did() {
+fn transition_jsonl_reports_what_the_tracker_did() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "issue-start-complete");
 
     let output = track_mock_demo(&dir, &scenario)
-        .args(["-o", "json", "issue", "complete", "DEMO-3"])
+        .args(["-o", "jsonl", "issue", "complete", "DEMO-3"])
         .output()
         .unwrap();
     assert!(output.status.success());
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
 
     assert_eq!(json["success"], true);
     assert_eq!(json["key"], "DEMO-3");
@@ -488,7 +561,7 @@ fn subcommand_help_lists_its_own_options_only() {
     assert!(!help.contains("--token <TOKEN>"), "{help}");
     assert!(
         help.contains(
-            "Global options (-o, --select, -v, --color, -b, --config, --url, --token, --no-cache, --error-format)"
+            "Global options (-o, --select, -v, -b, --config, --url, --token, --no-cache, --error-format)"
         ),
         "{help}"
     );
@@ -499,7 +572,7 @@ fn subcommand_help_lists_its_own_options_only() {
         assert!(top.contains(flag), "top-level help must list {flag}");
     }
     track_in(&dir)
-        .args(["workflow", "list", "-o", "json", "-b", "github"])
+        .args(["workflow", "list", "-o", "jsonl", "-b", "github"])
         .assert()
         .success();
 

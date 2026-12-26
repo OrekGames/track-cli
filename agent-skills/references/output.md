@@ -1,16 +1,18 @@
-# Output modes, streams and errors
+# Output formats, streams and errors
 
-Read for the exact output contract: what goes to stdout and stderr, `-o agent`, and every error code.
+Read for the exact 2-format output contract (`-o text` and `-o jsonl`), stdout/stderr stream rules, and every error code.
 
 ## Exit Codes & Output Streams
 
-- **Exit code**: `0` = success; failures exit `1`–`7` by kind (see Errors). A partially applied write (some fields ignored by the backend) still exits `0` with a warning on stderr.
-- **stdout** carries only the result: pretty-printed JSON in `-o json`, or compact JSON Lines in `-o jsonl`. JSONL is root-aware: top-level arrays (`i s`, `p ls`, `i comments`, `i history`) print one element per line (empty array prints nothing); single objects print on one line. Nested arrays remain inside their line. `completions` rejects `-o jsonl`.
-- **stderr** carries ALL diagnostics — warnings, pagination hints, progress, and errors (one JSON object on a single line in JSON/JSONL mode). Never parse stdout for error objects; check the exit code and read stderr.
+- **Exit code**: `0` = success; failures exit `1`–`7` by kind (see Errors). A partially applied write (some fields ignored by the backend) still exits `0` with `warning: ...` on stderr.
+- **Two output formats** (`-o, --format <text|jsonl>`, or `TRACK_OUTPUT=text|jsonl`; explicit `-o` always wins):
+  1. **`text`** (default): Compact plain text with zero ANSI colors, TSV tables (`# key\t...`) + `# N shown, ...` completeness footers on stdout, 2-space indented `body:` / `comments:` blocks, and 1-line `<verb> <key> ...` write receipts.
+  2. **`jsonl`**: Compact JSON Lines — 1 JSON object per line. Top-level arrays (`i s`, `p ls`, `t ls`, `i comments`, `i history`, `a ls`, `a s`) and `issue inspect` stream one compact JSON object per line (empty lists emit 0 lines); single-object commands (`i g`, `p f`, `context`, `prime`, `doctor`, `apply`, single writes, batch mutation summaries) emit 1 compact JSON line. Nested arrays stay inside their line. `completions` rejects `-o jsonl`.
+- **stderr** carries diagnostics — warnings (`warning: ...`), `TRACK_MAX_RESULTS` cap warnings in `-o jsonl`, and errors (3-line plain text in `-o text`, or 1-line `{"error": ...}` JSON when `-o jsonl` is active). Never parse stdout for error objects; check the exit code and read stderr.
 
-## Agent output (default, `-o agent`)
+## Compact text output (default, `-o text`)
 
-`agent` is the default output format in `track` v3.0: compact text written for AI agents with no color, no decoration, and explicit completeness footers. Pass `-o text` or set `TRACK_OUTPUT=text` for human-oriented colored text (`TRACK_OUTPUT` overrides the default when `-o` is omitted; an explicit `-o` always wins, and empty or unknown values are ignored).
+`text` is the default output format in `track` v3.0: uncolored compact plain text designed for both humans and AI agents, with explicit completeness footers and zero decoration.
 
 ```text
 $ track i s --stage todo,in_progress --limit 2
@@ -26,28 +28,29 @@ Single-item detail (`track PROJ-123`):
 ```text
 PROJ-123  Fix login timeout under proxy
 status: In Progress [in_progress] | priority: Major [high] | kind: Bug | assignees: jdoe | milestone: v3.0 | parent: PROJ-100
-Components: TLS, Auth | Story Points: 3
-project: PROJ | labels: networking | created: 2026-05-01 | updated: 2026-05-01
+fields: Components=TLS, Auth | Story Points=3
+meta: project: PROJ | labels: networking | created: 2026-05-01 | updated: 2026-05-01
 body:
-Reproduces when `SSL_CERT_FILE` is set.
+  Reproduces when `SSL_CERT_FILE` is set.
 ```
-When `body_lossy` is `true`, the body heading reads: `body (lossy markdown projection; prefer --append-body on update):`.
+`fields:` is omitted when `attributes` has no displayable values. When `body_lossy` is `true`, the body heading reads: `body (lossy markdown projection; prefer --append-body on update):`.
 
-Write acknowledgement (`track i u ...`, `i start`, `i done`, `i new`):
+Write receipts (`track i u ...`, `i start`, `i done`, `i new`):
 ```text
 updated PROJ-123  Fix login timeout under proxy | status: Done [done] | priority: Major | assignees: jdoe | Components: TLS, Auth
 ```
 
-| Command | Agent output |
-|---------|--------------|
-| `issue search` | TSV rows with header `# key\tstage\tstatus\tpriority\tassignee\ttitle`, then completeness footer |
-| `issue get` | Key + title, core metadata line, attributes line, project/labels/dates line, then full body |
-| `issue get --full` | Same, plus `Relations:` (`[id] kind -> target_key`) and `Comments (N):` |
-| `issue create` / `update` / `start` / `done` | Single-line acknowledgement showing final status, stage, and set fields |
-| `issue comments`, `project fields`, batch results | One compact line per item |
-| `article list` / `search` | One line per document without body (`article get` prints full body), plus completeness footer |
+| Command | Compact text output (`-o text`) |
+|---------|---------------------------------|
+| `issue search` | TSV rows with header `# key\tstage\tstatus\tpriority\tassignee\ttitle`, then `# N shown, ...` footer |
+| `issue get` | Key + title, `status:` line, optional `fields:` line, `meta:` line, then 2-space indented `body:` |
+| `issue get --full` | Same, plus `relations (N):` (`[kind] id -> target_key`), `subtasks (N):`, and `comments (N):` (indented) |
+| `issue inspect` | `---`-separated item detail blocks (with requested includes), ending with `# inspected N (S ok, F failed)` |
+| `issue create` / `update` / `start` / `done` | 1-line `<verb> <key> ...` receipt showing final status, stage, and set fields |
+| `issue link` / `unlink` / `delete` / `comment` | 1-line lowercase receipt (`linked ...`, `unlinked ...`, `deleted ...`, `commented ...`) |
+| `project list` / `tags list` / `project fields` | TSV rows (`# key\t...`, `# name\t...`, `# field\t...`) + `# N shown, complete` footer |
+| `article list` / `search` | TSV rows (`# key\tproject\tupdated\ttitle`) without body (`article get` prints full 2-space indented `body:`), plus completeness footer |
 | `context` | `track prime` briefing (plus unresolved items TSV when `--include-issues`) |
-| everything else | Uncolored plain text |
 
 ## Errors
 
@@ -59,13 +62,13 @@ Code: unknown_field
 Hint: `track prime` lists this project's fields and their values; --no-validate sends the fields as given.
 ```
 
-With `-o json` or `-o jsonl`, stderr receives one single-line JSON object:
+With `-o jsonl`, stderr defaults to one single-line JSON object:
 `{"error": {"code": "...", "message": "...", "hint": "...", "retryable": false}}`.
-`--error-format text|json` (or `TRACK_ERROR_FORMAT`) overrides explicitly.
+`--error-format text|json` (alias `jsonl`, or `TRACK_ERROR_FORMAT`) overrides explicitly.
 
 | Exit | Meaning | Codes |
 |------|---------|-------|
-| 0 | Success (partially applied writes emit `⚠ Warning:` on stderr) | |
+| 0 | Success (partially applied writes emit `warning:` on stderr) | |
 | 1 | Any other failure | `api`, `parse`, `io`, `pagination_stalled`, `error` |
 | 2 | Usage: command line did not parse | (clap's own message) |
 | 3 | Not found | `item_not_found`, `project_not_found`, `not_found`, `template_not_found`, `unknown_topic` |

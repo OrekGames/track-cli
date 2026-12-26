@@ -28,12 +28,12 @@ fn parse_priority_level(raw: &str) -> Result<PriorityLevel, String> {
 #[derive(Parser, Debug)]
 #[command(name = "track", version, about = "CLI for issue tracking systems")]
 pub struct Cli {
-    /// Output format (agent: compact text for AI agents [default]; text: human-oriented colored text; json; jsonl: compact JSON Lines).
+    /// Output format (text: compact plain text [default]; jsonl: compact JSON Lines).
     /// TRACK_OUTPUT overrides the default when -o is omitted.
-    #[arg(long, short = 'o', value_enum, global = true, default_value_t = CliFormat::Agent)]
+    #[arg(long, short = 'o', value_enum, global = true, default_value_t = CliFormat::Text)]
     pub format: CliFormat,
 
-    /// Comma-separated dotted field paths to keep in JSON/JSONL output, e.g.
+    /// Comma-separated dotted field paths to keep in -o jsonl output, e.g.
     /// key,title,priority,attributes.Components.value (quote names holding '.' or ',')
     #[arg(long, global = true, value_name = "PATHS")]
     pub select: Option<String>,
@@ -41,10 +41,6 @@ pub struct Cli {
     /// Verbose output (shows detailed changes and additional context)
     #[arg(long, short = 'v', global = true)]
     pub verbose: bool,
-
-    /// When to colorize output
-    #[arg(long, value_enum, global = true, default_value_t = ColorChoice::Auto)]
-    pub color: ColorChoice,
 
     /// Backend to use (youtrack, jira, github, gitlab, linear). Defaults to config or youtrack.
     #[arg(long, short = 'b', value_enum, global = true, env = "TRACKER_BACKEND")]
@@ -161,29 +157,19 @@ impl std::fmt::Display for Backend {
 /// CLI output format. Maps directly onto [`crate::output::RenderMode`].
 #[derive(ValueEnum, Clone, Debug, Copy, Default, PartialEq, Eq)]
 pub enum CliFormat {
-    /// Compact text for AI agents (default; also: TRACK_OUTPUT=agent)
+    /// Compact plain text (default; also: TRACK_OUTPUT=text)
     #[default]
-    Agent,
-    /// Human-oriented colored text (also: TRACK_OUTPUT=text)
     Text,
-    /// One pretty-printed JSON document
-    Json,
-    /// Compact JSON Lines (one element per line for top-level arrays)
+    /// Compact JSON Lines: one JSON object per line (also: TRACK_OUTPUT=jsonl)
     Jsonl,
 }
 
 impl CliFormat {
-    pub fn render_mode(self) -> crate::output::RenderMode {
+    pub const fn render_mode(self) -> crate::output::RenderMode {
         match self {
             Self::Text => crate::output::RenderMode::Text,
-            Self::Agent => crate::output::RenderMode::Agent,
-            Self::Json => crate::output::RenderMode::Json,
             Self::Jsonl => crate::output::RenderMode::Jsonl,
         }
-    }
-
-    pub fn is_agent(self) -> bool {
-        matches!(self, Self::Agent)
     }
 }
 
@@ -191,19 +177,9 @@ impl std::fmt::Display for CliFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Text => f.write_str("text"),
-            Self::Json => f.write_str("json"),
             Self::Jsonl => f.write_str("jsonl"),
-            Self::Agent => f.write_str("agent"),
         }
     }
-}
-
-#[derive(ValueEnum, Clone, Debug, Copy, Default)]
-pub enum ColorChoice {
-    #[default]
-    Auto,
-    Always,
-    Never,
 }
 
 /// Pre-write schema validation flags shared by `issue create`, `issue update`, and `apply`.
@@ -924,9 +900,6 @@ pub struct IssueInspectArgs {
         value_name = "KIND"
     )]
     pub include: Vec<String>,
-    /// Emit one JSON object per item result (JSON Lines)
-    #[arg(long)]
-    pub jsonl: bool,
     /// Exit non-zero if any item fails to inspect
     #[arg(long)]
     pub strict: bool,
@@ -1480,19 +1453,23 @@ mod tests {
     }
 
     #[test]
-    fn format_defaults_to_agent_and_accepts_text_override() {
-        assert_eq!(CliFormat::default(), CliFormat::Agent);
+    fn format_defaults_to_text_and_accepts_jsonl_override() {
+        assert_eq!(CliFormat::default(), CliFormat::Text);
         assert_eq!(
             Cli::parse_from(["track", "project", "list"]).format,
-            CliFormat::Agent
+            CliFormat::Text
         );
         assert_eq!(
             Cli::parse_from(["track", "-o", "text", "project", "list"]).format,
             CliFormat::Text
         );
         assert_eq!(
-            Cli::parse_from(["track", "--format", "json", "project", "list"]).format,
-            CliFormat::Json
+            Cli::parse_from(["track", "--format", "jsonl", "project", "list"]).format,
+            CliFormat::Jsonl
         );
+        assert!(Cli::try_parse_from(["track", "-o", "agent", "project", "list"]).is_err());
+        assert!(Cli::try_parse_from(["track", "-o", "json", "project", "list"]).is_err());
+        assert!(Cli::try_parse_from(["track", "--color", "never", "project", "list"]).is_err());
+        assert!(Cli::try_parse_from(["track", "issue", "inspect", "PROJ-1", "--jsonl"]).is_err());
     }
 }

@@ -355,7 +355,7 @@ track doctor --all-backends           # Check every configured service
 track -b github doctor                # Check one service, chosen with -b
 track doctor --project PROJ           # Use a project for scoped checks
 track doctor --write-check            # Local schema validation only; nothing is written to the service
-track doctor --all-backends --strict -o json
+track doctor --all-backends --strict -o jsonl
 ```
 
 `doctor` reports `ok`, `degraded`, `failed`, or `skipped` per check. A

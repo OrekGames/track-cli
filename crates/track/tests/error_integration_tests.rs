@@ -105,19 +105,19 @@ fn other_cli_failures_have_codes_too() {
 
     let lines = stderr_lines(
         track_mock(&dir, "issue-get-full")
-            .args(["-o", "json", "issue", "get", "DEMO-1", "--select", "nope"]),
+            .args(["-o", "jsonl", "issue", "get", "DEMO-1", "--select", "nope"]),
         5,
     );
-    // JSON output gets JSON errors, on one line.
+    // JSONL output gets JSON errors on stderr by default, on one line.
     assert_eq!(lines.len(), 1, "{lines:?}");
     let error: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
     assert_eq!(error["error"]["code"], "select_no_match");
 
-    // Asking for text errors alongside JSON output still works.
+    // Asking for text errors alongside JSONL output still works.
     let lines = stderr_lines(
         track_mock(&dir, "issue-get-full").args([
             "-o",
-            "json",
+            "jsonl",
             "--error-format",
             "text",
             "issue",
@@ -130,12 +130,16 @@ fn other_cli_failures_have_codes_too() {
     );
     assert_eq!(lines[1], "Code: select_no_match");
 
-    // No configuration at all.
+    // No configuration at all; default text error is plain uncolored text.
     let output = track_in(&dir)
         .args(["issue", "search", "x"])
         .output()
         .unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        !stderr.contains('\x1b'),
+        "errors must be uncolored: {stderr:?}"
+    );
     assert!(stderr.contains("\nCode: not_configured"), "{stderr}");
     assert_eq!(output.status.code(), Some(4));
 }
@@ -144,12 +148,17 @@ fn other_cli_failures_have_codes_too() {
 fn json_error_format_is_one_object_on_stderr() {
     let dir = temp_dir();
 
-    for from_env in [false, true] {
+    for (from_env, spelling) in [
+        (false, "json"),
+        (false, "jsonl"),
+        (true, "json"),
+        (true, "jsonl"),
+    ] {
         let mut cmd = track_mock(&dir, "cache-efficiency");
         if from_env {
-            cmd.env("TRACK_ERROR_FORMAT", "json");
+            cmd.env("TRACK_ERROR_FORMAT", spelling);
         } else {
-            cmd.args(["--error-format", "json"]);
+            cmd.args(["--error-format", spelling]);
         }
         let lines = stderr_lines(
             cmd.args(["issue", "create", "--title", "x", "--field", "Prio=High"]),
@@ -177,7 +186,7 @@ fn batch_failures_carry_a_code_per_issue() {
     std::fs::write(&manifest_path, patched).unwrap();
 
     let output = common::track_mock_demo(&dir, &scenario)
-        .args(["-o", "json", "issue", "delete", "DEMO-1,DEMO-999"])
+        .args(["-o", "jsonl", "issue", "delete", "DEMO-1,DEMO-999"])
         .output()
         .unwrap();
 

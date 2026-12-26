@@ -8,7 +8,7 @@ Read for project and label management, YouTrack field/bundle administration, lin
 |-----------|---------|
 | List | `track p ls` (add `-b gh`/`-b gl` for other backends) |
 | Get | `track p g PROJ` |
-| Schema & States | `track -o json p f PROJ` (full `ProjectSchema`: states, stages, priorities, kinds, fields, values) |
+| Schema & States | `track -o jsonl p f PROJ` (full `ProjectSchema`: states, stages, priorities, kinds, fields, values) |
 | Create | `track p new -n "Name" --key "KEY" [-l "leader"]` (YouTrack only; alias `-s` for `--short-name`) |
 | Attach field | `track p attach-field PROJ -f <FIELD_ID> --bundle <BUNDLE_ID> [--required]` (YouTrack only) |
 
@@ -23,7 +23,7 @@ track t update "regression" --new-name "reg" --tag-color d73a4a
 track t rm "regression"
 ```
 
-**Careful**: label color flag is `--tag-color` (alias `--label-color`); `--color` is the global terminal-color mode (`auto|always|never`).
+**Note**: label color flag is `--tag-color` (alias `--label-color`).
 
 ## Custom Field & Bundle Admin (YouTrack Only)
 
@@ -65,7 +65,7 @@ depends = "is_blocked_by"   # Default: "blocks"
 depends = "blocks"          # Default: "blocks"
 ```
 
-**Finding a `relation_id` for `unlink`**: `track -o json PROJ-1 --full` → `relations[].id`. GitHub supports `parent_of` sub-issues only and does not support `unlink`.
+**Finding a `relation_id` for `unlink`**: `track -o jsonl PROJ-1 --full` → `relations[].id`. GitHub supports `parent_of` sub-issues only and does not support `unlink`.
 
 ## Command Aliases
 
@@ -97,7 +97,7 @@ depends = "blocks"          # Default: "blocks"
 ## Other Commands
 
 ```bash
-track open PROJ-123        # Open in browser (no key = dashboard); -o json returns {"success":bool,"url":...}
+track open PROJ-123        # Open in browser (no key = dashboard); -o jsonl returns {"success":bool,"url":...}
 track completions zsh      # Shell completions (bash|zsh|fish|powershell|elvish); offline
 track guide <topic>        # Print embedded reference topic (offline)
 ```

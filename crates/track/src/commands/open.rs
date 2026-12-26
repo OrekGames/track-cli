@@ -1,7 +1,6 @@
 //! `track open` and `track <KEY> [--full]` shortcut handlers.
 
 use anyhow::Result;
-use colored::Colorize;
 
 use crate::app::AppContext;
 use crate::errors::{CliCode, CliError};
@@ -34,13 +33,9 @@ pub fn handle_open(
     }
 
     if opened {
-        if let Some(item_key) = id {
-            presenter.render_text(&format!("Opening {} in browser...", item_key.cyan().bold()))?;
-        } else {
-            presenter.render_text("Opening dashboard in browser...")?;
-        }
+        presenter.render_text(&format!("opened {url}"))?;
     } else {
-        presenter.render_text(&format!("Could not open browser. URL: {}", url.cyan()))?;
+        presenter.render_text(&format!("could not open browser: {url}"))?;
     }
     Ok(())
 }

@@ -13,7 +13,7 @@ Read when searching across backends, filtering portably, or configuring `[workfl
    track i s --status "In Progress" --assignee unassigned
    ```
    Flags: `--stage`, `--status` (alias `--state`), `--priority` (`urgent|high|normal|low|none`), `--kind`, `--assignee` (`me|unassigned|<handle>`), `--label` (alias `--tag`, repeatable, ALL must match), `--milestone`, `--text`, `--project` (`-p`).
-   Each backend declares `FilterCaps` (visible in `track doctor -o json`). Requesting an unsupported predicate (for example `is_ready` on SaaS trackers or `--milestone` on YouTrack) fails fast with `unsupported_filter` (exit `5`).
+   Each backend declares `FilterCaps` (visible in `track doctor -o jsonl`). Requesting an unsupported predicate (for example `is_ready` on SaaS trackers or `--milestone` on YouTrack) fails fast with `unsupported_filter` (exit `5`).
 
 2. **Native Query — passed verbatim**:
    Pass a positional query string to `track i s "<query>"`. Each backend executes it in its native syntax.

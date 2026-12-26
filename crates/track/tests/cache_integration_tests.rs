@@ -162,19 +162,22 @@ fn test_cache_refresh_text_output() {
         .args(["cache", "refresh"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Cache refreshed"))
-        .stdout(predicate::str::contains("Projects"))
-        .stdout(predicate::str::contains("Labels"));
+        .stdout(predicate::str::contains("refreshed cache"))
+        .stdout(predicate::str::contains("backend: youtrack"))
+        .stdout(predicate::str::contains("projects:"))
+        .stdout(predicate::str::contains("labels:"));
 }
 
 #[test]
-fn test_cache_refresh_json_output() {
+fn test_cache_refresh_jsonl_output() {
     let dir = temp_dir();
-    track_in(&dir)
-        .args(["-o", "json", "cache", "refresh"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(r#""success": true"#));
+    let output = track_in(&dir)
+        .args(["-o", "jsonl", "cache", "refresh"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["success"], true);
 }
 
 // =============================================================================
@@ -189,7 +192,7 @@ fn test_cache_status_empty() {
         .args(["cache", "status"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("empty"));
+        .stdout(predicate::str::contains("cache: empty"));
 }
 
 #[test]
@@ -201,18 +204,18 @@ fn test_cache_status_after_refresh() {
         .args(["cache", "status"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Cache status"))
-        .stdout(predicate::str::contains("Projects"))
-        .stdout(predicate::str::contains("Labels"));
+        .stdout(predicate::str::contains("cache: usable"))
+        .stdout(predicate::str::contains("projects:"))
+        .stdout(predicate::str::contains("labels:"));
 }
 
 #[test]
-fn test_cache_status_json_output() {
+fn test_cache_status_jsonl_output() {
     let dir = temp_dir();
     populate_cache(&dir);
 
     let output = track_in(&dir)
-        .args(["-o", "json", "cache", "status"])
+        .args(["-o", "jsonl", "cache", "status"])
         .output()
         .unwrap();
 
@@ -232,12 +235,12 @@ fn test_cache_status_json_output() {
 // =============================================================================
 
 #[test]
-fn test_cache_show_json_contains_snapshot_and_runtime() {
+fn test_cache_show_jsonl_contains_snapshot_and_runtime() {
     let dir = temp_dir();
     populate_cache(&dir);
 
     let output = track_in(&dir)
-        .args(["-o", "json", "cache", "show"])
+        .args(["-o", "jsonl", "cache", "show"])
         .output()
         .unwrap();
 
@@ -269,8 +272,8 @@ fn test_cache_show_text_output() {
         .args(["cache", "show"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("DEMO"))
-        .stdout(predicate::str::contains("Demo Project"));
+        .stdout(predicate::str::contains("cache: youtrack"))
+        .stdout(predicate::str::contains("DEMO (Demo Project)"));
 }
 
 // =============================================================================
@@ -326,17 +329,17 @@ fn test_cache_dir_env_overrides_project_and_global_cache() {
 }
 
 #[test]
-fn test_cache_path_json_output() {
+fn test_cache_path_jsonl_output() {
     let dir = temp_dir();
 
     let output = track_in_no_mock(&dir)
-        .args(["cache", "path", "-o", "json"])
+        .args(["cache", "path", "-o", "jsonl"])
         .output()
         .unwrap();
 
     assert!(output.status.success());
     let json: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .unwrap_or_else(|e| panic!("cache path -o json must print JSON ({e}): {output:?}"));
+        .unwrap_or_else(|e| panic!("cache path -o jsonl must print JSON ({e}): {output:?}"));
     let path = json["path"].as_str().unwrap();
     assert!(
         std::path::Path::new(path).ends_with(".tracker-cache/youtrack"),
@@ -357,16 +360,17 @@ fn test_cache_refresh_if_stale_skips_fresh_cache() {
         .args(["cache", "refresh", "--if-stale", "1d"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("fresh"));
+        .stdout(predicate::str::contains("cache: fresh"))
+        .stdout(predicate::str::contains("skipped refresh"));
 }
 
 #[test]
-fn test_cache_refresh_if_stale_json_output() {
+fn test_cache_refresh_if_stale_jsonl_output() {
     let dir = temp_dir();
     populate_cache(&dir);
 
     let output = track_in(&dir)
-        .args(["-o", "json", "cache", "refresh", "--if-stale", "1d"])
+        .args(["-o", "jsonl", "cache", "refresh", "--if-stale", "1d"])
         .output()
         .unwrap();
 
@@ -384,7 +388,7 @@ fn test_cache_refresh_if_stale_refreshes_a_cache_for_another_instance() {
     let snap = mark_cache_as_another_instance(&dir);
 
     let output = track_in(&dir)
-        .args(["-o", "json", "cache", "refresh", "--if-stale", "1d"])
+        .args(["-o", "jsonl", "cache", "refresh", "--if-stale", "1d"])
         .output()
         .unwrap();
 
@@ -407,34 +411,35 @@ fn test_context_loads_from_cache() {
     let dir = temp_dir();
     let scenario = warm_cache(&dir);
 
-    // Default `agent` output renders the compact prime briefing from cache.
-    common::track_mock(&dir, &scenario)
-        .env("TRACKER_DEFAULT_PROJECT", "DEMO")
-        .args(["context"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("DEMO"))
-        .stdout(predicate::str::contains("project: DEMO"));
+    // Both default and explicit `-o text` render the compact prime briefing from cache.
+    let default_out = common::stdout_of(
+        common::track_mock(&dir, &scenario)
+            .env("TRACKER_DEFAULT_PROJECT", "DEMO")
+            .args(["context"]),
+    );
+    assert!(
+        default_out.contains("track prime: youtrack"),
+        "{default_out}"
+    );
+    assert!(default_out.contains("project: DEMO"), "{default_out}");
 
-    // `-o text` renders the human-oriented context view from cache.
-    common::track_mock(&dir, &scenario)
-        .env("TRACKER_DEFAULT_PROJECT", "DEMO")
-        .args(["-o", "text", "context"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("DEMO"))
-        .stdout(predicate::str::contains("Projects"));
+    let text_out = common::stdout_of(
+        common::track_mock(&dir, &scenario)
+            .env("TRACKER_DEFAULT_PROJECT", "DEMO")
+            .args(["-o", "text", "context"]),
+    );
+    assert_eq!(default_out, text_out);
     assert_answered_from_cache(&scenario);
 }
 
 #[test]
-fn test_context_json_output_from_cache() {
+fn test_context_jsonl_output_from_cache() {
     let dir = temp_dir();
     let scenario = warm_cache(&dir);
 
     let output = common::track_mock(&dir, &scenario)
         .env("TRACKER_DEFAULT_PROJECT", "DEMO")
-        .args(["-o", "json", "context"])
+        .args(["-o", "jsonl", "context"])
         .output()
         .unwrap();
 
@@ -455,7 +460,7 @@ fn test_context_project_filter() {
 
     let output = common::track_mock(&dir, &scenario)
         .env("TRACKER_DEFAULT_PROJECT", "DEMO")
-        .args(["-o", "json", "context", "--project", "DEMO"])
+        .args(["-o", "jsonl", "context", "--project", "DEMO"])
         .output()
         .unwrap();
 
@@ -475,7 +480,7 @@ fn test_context_refetches_a_cache_written_for_another_instance() {
     let snap = mark_cache_as_another_instance(&dir);
 
     let output = track_in(&dir)
-        .args(["-o", "json", "context"])
+        .args(["-o", "jsonl", "context"])
         .output()
         .unwrap();
 
@@ -524,7 +529,7 @@ fn test_issue_access_updates_runtime_without_modifying_snapshot() {
     assert_eq!(recent[0]["key"], "DEMO-1");
 
     let output = common::track_mock(&dir, &scenario)
-        .args(["-o", "json", "cache", "show"])
+        .args(["-o", "jsonl", "cache", "show"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -540,7 +545,7 @@ fn test_corrupted_snapshot_does_not_crash_status_or_show() {
     fs::write(cache_root(&dir).join("snapshot.json"), "not valid json {{{").unwrap();
 
     let status = track_in(&dir)
-        .args(["-o", "json", "cache", "status"])
+        .args(["-o", "jsonl", "cache", "status"])
         .output()
         .unwrap();
     assert!(status.status.success());
@@ -548,7 +553,7 @@ fn test_corrupted_snapshot_does_not_crash_status_or_show() {
     assert_eq!(json["exists"], false);
 
     track_in(&dir)
-        .args(["-o", "json", "cache", "show"])
+        .args(["-o", "jsonl", "cache", "show"])
         .assert()
         .success();
 }
@@ -561,5 +566,5 @@ fn test_missing_cache_directory_shows_empty() {
         .args(["cache", "status"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("empty"));
+        .stdout(predicate::str::contains("cache: empty"));
 }

@@ -137,7 +137,7 @@ fn an_unknown_certificate_authority_is_rejected_by_default() {
 #[test]
 fn json_errors_carry_the_certificate_advice_in_their_one_object() {
     let proxy = InspectingProxy::start();
-    let output = proxy.track().args(["-o", "json"]).output().unwrap();
+    let output = proxy.track().args(["-o", "jsonl"]).output().unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
     // One JSON object on one line, and nothing after it.

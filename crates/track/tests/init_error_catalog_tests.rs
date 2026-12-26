@@ -18,11 +18,9 @@ const FIXTURE_REPO: &str = "widgets";
 const FIXTURE_PROJECT: &str = "acme/widgets";
 const DUMMY_CREDENTIAL: &str = "test-token";
 
-/// [`common::track_in`] with color off, so messages compare as plain text.
+/// [`common::track_in`]: errors render plain uncolored text by default.
 fn track_with_home(temp_home: &Path) -> assert_cmd::Command {
-    let mut cmd = track_in(temp_home);
-    cmd.args(["--color", "never"]);
-    cmd
+    track_in(temp_home)
 }
 
 /// A server that answers one request with `status reason`, `extra_headers`
@@ -96,6 +94,10 @@ fn failed_stderr_hiding(output: &Output, extra_forbidden: &[&str]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !stderr.contains('\x1b'),
+        "stderr must be plain uncolored text by default:\n{stderr:?}"
+    );
     for fragment in std::iter::once(DUMMY_CREDENTIAL).chain(extra_forbidden.iter().copied()) {
         assert!(
             !stderr.contains(fragment),

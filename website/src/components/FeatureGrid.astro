@@ -24,12 +24,12 @@ const features = [
   {
     icon: "🤖",
     title: "Rich Context",
-    body: "<code>track context</code> gathers projects, custom fields, users, query templates, and workflow hints in one call, and JSON output gives humans and automation a clear picture before they act.",
+    body: "<code>track context</code> gathers projects, custom fields, users, query templates, and workflow hints in one call, and <code>-o jsonl</code> gives automation a clear structured picture before it acts.",
   },
   {
     icon: "🧰",
-    title: "Agent, Text, or JSON Output",
-    body: "Compact <code>agent</code> output by default, <code>-o text</code> for colored human output, and <code>-o json</code> or <code>-o jsonl</code> for scripts (trim fields with <code>--select</code>). <code>TRACK_OUTPUT</code> overrides the default.",
+    title: "Compact Text or JSONL Output",
+    body: "Token-efficient compact plain text (<code>-o text</code>) by default — TSV lists, lowercase <code>fields:</code>/<code>meta:</code> details, and 1-line receipts — or <code>-o jsonl</code> for scripts and pipelines (1 JSON object per line, trimmed with <code>--select</code>). <code>TRACK_OUTPUT</code> overrides the default.",
   },
 ];
 ---

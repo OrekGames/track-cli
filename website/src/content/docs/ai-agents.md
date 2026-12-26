@@ -10,16 +10,18 @@ summarizes the agent-friendly features. For the exhaustive guide, see
 [`docs/agent_guide.md`](https://github.com/OrekGames/track-cli/blob/main/docs/agent_guide.md)
 in the repository.
 
-## JSON output
+## JSONL output (`-o jsonl`)
 
-Every command supports machine-readable JSON via `-o json` (or
-`--format json`). Use it whenever a program — or an agent — needs to parse the
-result. Search queries on this page are written in YouTrack's syntax; see
-[Query Syntax](/track-cli/query-syntax/) for what each service accepts:
+Every command (except `completions`) supports machine-readable JSON Lines via
+`-o jsonl` (or `--format jsonl` / `TRACK_OUTPUT=jsonl`). Single-object commands
+emit one compact JSON line; list commands and `issue inspect` stream one compact
+JSON object per line (and 0 lines when empty). Search queries on this page are
+written in YouTrack's syntax; see [Query Syntax](/track-cli/query-syntax/) for
+what each service accepts:
 
 ```bash
-track -o json PROJ-123
-track -o json i s "project: PROJ #Unresolved" --all
+track -o jsonl PROJ-123
+track -o jsonl i s "project: PROJ #Unresolved" --all
 ```
 
 ## Session briefing
@@ -33,7 +35,7 @@ cache:
 track prime                # Compact briefing: states, required fields, values, users, templates
 track prime -p PROJ        # Brief on another cached project
 track prime --max-values 5 # Tighter cap per field (default 12)
-track -o json prime        # The same facts as JSON
+track -o jsonl prime       # The same facts as 1-line JSONL
 track prime --hook=claude  # For session hooks (claude, codex, cursor, antigravity, gemini, orek)
 ```
 
@@ -56,13 +58,13 @@ templates (pack queries first, then unshadowed built-ins), workflow hints
 (valid state transitions), issue counts, and recently accessed issues.
 
 ```bash
-track context                  # Aggregated context
+track context                  # Aggregated context (compact text)
 track context --project PROJ   # Scope to one project
-track -o json context          # JSON for parsing
+track -o jsonl context         # 1-line JSONL for parsing
 track context --include-issues # Include unresolved issues
 ```
 
-The JSON reports how old its data is (`cache_updated_at`,
+The JSONL payload reports how old its data is (`cache_updated_at`,
 `cache_age_seconds`, `stale`) and, where the service reports it, the
 `current_user` the token belongs to.
 
@@ -105,11 +107,11 @@ project-specific query syntax.
 Run `track doctor` at session start when you need to know which operations you
 can rely on with the selected service and your token. It audits the selected
 service, or every configured service with `--all-backends`, and reports
-per-check statuses in text or JSON.
+per-check statuses in compact text or JSONL.
 
 ```bash
-track doctor -o json
-track doctor --all-backends -o json
+track doctor -o jsonl
+track doctor --all-backends -o jsonl
 track doctor --all-backends --strict
 ```
 
@@ -138,23 +140,27 @@ parent/subtask verification, recent-comment review, and preflight checks before
 bulk updates.
 
 ```bash
-# Capture specific issues with comments and links
-track i ix PROJ-1,PROJ-2,PROJ-3 --include comments,links -o json
+# Capture specific issues with comments and links (compact text or streaming JSONL)
+track i ix PROJ-1,PROJ-2,PROJ-3 --include comments,links
+track i ix PROJ-1,PROJ-2,PROJ-3 --include comments,links -o jsonl
 
 # Inspect a query-selected backlog slice
-track i ix --query "project: PROJ #Unresolved" --all --include comments,links -o json
+track i ix --query "project: PROJ #Unresolved" --all --include comments,links -o jsonl
 
 # Read issue IDs from stdin, e.g. a list another program wrote
-track i ix --ids - --include all --jsonl < ids.txt
+track i ix --ids - --include all -o jsonl < ids.txt
 ```
 
-Unlike a shell loop around `track issue get --full`, `inspect` returns one
-stable report with `total`, `succeeded`, `failed`, `issues`, and `errors`.
-Individual issue failures do not abort the run unless `--strict` is passed, so
-agents can report partial results without losing successful context. Requested
-include context is explicit via `--include comments,links,subtasks,history,all`;
-unsupported include capabilities are warnings, while real include fetch
-failures are per-issue errors.
+Unlike a shell loop around `track issue get --full`, `inspect` handles multiple
+items in one invocation: `-o text` prints `---`-separated item detail blocks
+ending with `# inspected N (S ok, F failed)`, while `-o jsonl` streams one
+compact JSON object per item (`{"success": true, ...}` or
+`{"success": false, "key", "error", "code?"}`). Individual issue failures do
+not abort the run unless `--strict` is passed, so agents can report partial
+results without losing successful context. Requested include context is explicit
+via `--include comments,links,subtasks,history,all`; unsupported include
+capabilities are recorded in `warnings`, while real include fetch failures are
+per-issue errors.
 
 ### Plan files (`track apply`)
 
@@ -206,10 +212,10 @@ Orek's user config folder is `$OREK_HOME/config/` when that is set, else
   `.track.toml` it hands the project briefing to the agent in that tool's hook format; anywhere
   else it adds nothing. It reads the session's folder from the hook input, so it briefs the
   project the agent opened.
-- **Agent output.** `agent` is already `track`'s default format; in addition, the Claude Code hook
-  sets `TRACK_OUTPUT=agent` for the session's shell commands, Cursor's hook returns it, and Codex
-  gets it in `config.toml` (`[shell_environment_policy] set`) so agent sessions stay compact even
-  if you set `TRACK_OUTPUT=text` in your personal shell.
+- **Compact text by default.** Compact uncolored text (`-o text`) is `track`'s unconditional
+  default output format, so `track agent install` and session hooks manage only skills, hooks,
+  and instruction blocks — no `TRACK_OUTPUT` environment variable or Codex `config.toml` edits
+  are needed.
 - **Codex** runs a hook only after you trust it: open `/hooks` in Codex once.
 - **Cursor** also runs Claude Code's hooks. When both are installed, the Claude Code one stays
   quiet inside Cursor so the briefing arrives once.
@@ -255,12 +261,12 @@ written for, and `workflow list` / `-T` resolution only use templates for the
 selected service — a cache refreshed for another service is ignored, not mixed
 in.
 
-## Agent output (default, `-o agent`)
+## Compact text output (default, `-o text`)
 
-`agent` is the default output format: compact text written for an AI agent to read, with no colour,
-no decoration, and nothing cut without saying so. Pass `-o text` or set `TRACK_OUTPUT=text` for
-human-oriented coloured text (`TRACK_OUTPUT` overrides the default when `-o` is omitted; an explicit
-`-o` always wins, and an empty or unknown value is ignored).
+`text` (`-o text` or `TRACK_OUTPUT=text`) is the default output format: compact uncolored plain
+text written for both AI agents and humans, with zero ANSI decoration and explicit completeness
+footers. Pass `-o jsonl` or set `TRACK_OUTPUT=jsonl` for compact JSON Lines (`TRACK_OUTPUT` sets
+the format when `-o` is omitted; an explicit `-o` always wins).
 
 ```
 $ track i s --stage todo,in_progress --limit 2
@@ -270,28 +276,28 @@ DEMO-2	in_progress	In Progress	High	-	Fix login timeout
 # 2 shown of 57; more may exist: --skip 2, or --all for everything
 ```
 
-| Command | Agent output |
-|---------|--------------|
-| `issue search` | TSV rows (`# key\tstage\tstatus\tpriority\tassignee\ttitle`), then a last line stating completeness |
-| `issue get` | Key and title, status/stage/priority/kind/assignees/milestone/parent, attributes, dates, then full body |
-| `issue get --full` | Same, plus relations (`[id] kind -> target_key`) and comments |
-| `issue create` / `update` / `start` / `done` | One line: what was done and the final status/stage/field values |
-| `issue comments`, `project fields`, batch results | One line per item; `project fields` includes the values |
-| `article list` / `search` (also `wiki list` / `search`) | One line per document without body (`article get` prints it whole), then completeness footer |
+| Command | Compact text output (`-o text`) |
+|---------|---------------------------------|
+| `issue search` | TSV rows (`# key\tstage\tstatus\tpriority\tassignee\ttitle`), then a `# N shown, ...` footer |
+| `issue get` | Key and title, `status:` line, optional `fields:` line, `meta:` line, then 2-space indented `body:` |
+| `issue get --full` | Same, plus `relations (N):` (`[kind] id -> target_key`), `subtasks (N):`, and `comments (N):` (indented) |
+| `issue inspect` | `---`-separated item detail blocks, ending with `# inspected N (S ok, F failed)` |
+| `issue create` / `update` / `start` / `done` | 1-line `<verb> <key> ...` receipt showing final status/stage and set fields |
+| `issue comments`, `project fields`, `project list`, `tags list` | TSV rows or indented comment blocks with `# N shown, ...` completeness footer |
+| `article list` / `search` (also `wiki list` / `search`) | TSV rows without body (`article get` prints full 2-space indented `body:`), then completeness footer |
 | `context` | The `track prime` briefing (plus unresolved items TSV when `--include-issues`) |
-| everything else | Uncolored plain text |
 
-It is typically a third to a fifth of the size of the JSON for the same data.
+It is typically a third to a fifth of the size of JSONL for the same data.
 
 ## Selecting fields (`--select`)
 
-`--select` keeps only the listed fields of whatever JSON a command prints: comma-separated
-dotted paths, on any command, with `-o json` or `-o jsonl`. Paths walk into nested arrays, so
-they work on the `--full` and `inspect` envelopes too.
+`--select` keeps only the listed fields of whatever JSONL a command prints: comma-separated
+dotted paths, on any command, with `-o jsonl`. Paths walk into nested arrays, so they work on
+the `--full` envelope and streaming `inspect` lines too.
 
 ```bash
-track -o json i s --stage in_progress --select key,title,status.stage,status.name,priority,assignees.handle,attributes.Components.value
-track -o json PROJ-1 --full --select item.key,item.status.stage,comments.items.body
+track -o jsonl i s --stage in_progress --select key,title,status.stage,status.name,priority,assignees.handle,attributes.Components.value
+track -o jsonl PROJ-1 --full --select item.key,item.status.stage,comments.items.body
 track -o jsonl p ls --select key,name
 ```
 
@@ -303,16 +309,15 @@ track -o jsonl p ls --select key,name
 - A path missing from one record is omitted from that record.
 - A selection that matches nothing at all is an error (`select_no_match`, exit 5), not `{}`.
   After a write (create, update, delete, comment, ...) it is a warning on stderr instead: the
-  write is done, so the command prints its whole JSON output and exits 0.
-- Text output (including `-o agent`) rejects the flag.
+  write is done, so the command prints its whole JSONL output and exits 0.
+- Text output (`-o text`) rejects the flag.
 
-When a search or list fills its limit, a one-line hint with the next `--cursor` or `--skip` value
-(and a total when one is known) goes to stderr, in JSON and JSONL mode too: a full page of JSON
-otherwise looks exactly like a complete result. `-o agent` puts the verdict on the last line of
-stdout instead, `complete` or how to get the rest, for `issue search`, `article list` and
-`article search` alike.
+In `-o text`, search and list commands put a `# ...` verdict on the last line of stdout (`complete`,
+the next `--cursor` or `--skip` value, or `cut at TRACK_MAX_RESULTS=...`). In `-o jsonl`, stdout
+stays pure JSONL (one JSON object per line), and a `warning:` line goes to stderr when `--all` hits
+`TRACK_MAX_RESULTS`.
 
-`issue start` / `issue complete` JSON reports:
+`issue start` / `issue complete` JSONL reports:
 `{"success": true, "id": "10234", "key": "PROJ-123", "action": "completed", "requested": {"stage": "done"}, "status": {"name": "Done", "stage": "done"}}`.
 
 ## Errors
@@ -326,9 +331,9 @@ Hint: `track prime` lists this project's fields and their values; --no-validate 
 ```
 
 `Code:` is a short, stable name to branch on; `Hint:` is the next step, when one is known.
-With `-o json` or `-o jsonl` the error is one JSON object on one line of stderr instead:
-`{"error": {"code", "message", "hint", "retryable"}}`. `--error-format text|json` (or
-`TRACK_ERROR_FORMAT`) chooses explicitly. `retryable` is true when the same command may work
+With `-o jsonl` the error defaults to one JSON object on one line of stderr instead:
+`{"error": {"code", "message", "hint", "retryable"}}`. `--error-format text|json` (alias `jsonl`,
+or `TRACK_ERROR_FORMAT`) chooses explicitly. `retryable` is true when the same command may work
 if run again later.
 
 The exit code says what kind of failure it was:

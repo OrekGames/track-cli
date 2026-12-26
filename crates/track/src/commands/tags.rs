@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use crate::app::AppContext;
 use crate::cli::TagCommands;
 use crate::domain::UpsertLabel;
-use crate::output::Presenter;
+use crate::output::{Presenter, clean_inline};
 
 pub fn handle_tags(
     ctx: &AppContext<'_>,
@@ -43,7 +43,11 @@ pub fn handle_tags(
                 .create_label(&cmd)
                 .context("Failed to create label")?;
             ctx.lookup().record_label(&created);
-            presenter.render_item(&created)
+            if presenter.is_json() {
+                presenter.render_json(&created)
+            } else {
+                presenter.render_text(&format!("created tag {}", clean_inline(&created.name)))
+            }
         }
         TagCommands::Delete { name } => {
             let writer = ctx.require_label_write()?;
@@ -57,8 +61,7 @@ pub fn handle_tags(
                     "deleted": name,
                 }))
             } else {
-                eprintln!("Deleted label: {name}");
-                Ok(())
+                presenter.render_text(&format!("deleted tag {}", clean_inline(name)))
             }
         }
         TagCommands::Update {
@@ -82,7 +85,11 @@ pub fn handle_tags(
                 ctx.lookup().remove_label(name);
             }
             ctx.lookup().record_label(&updated);
-            presenter.render_item(&updated)
+            if presenter.is_json() {
+                presenter.render_json(&updated)
+            } else {
+                presenter.render_text(&format!("updated tag {}", clean_inline(&updated.name)))
+            }
         }
     }
 }

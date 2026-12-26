@@ -19,7 +19,7 @@ All issues should have Priority=Normal and Type=Bug.
 """
 hints = """
 - Use 'track cache show' to see available project fields
-- Use JSON output mode (-o json) for parsing
+- Default compact text (-o text) or JSONL (-o jsonl) can be used for parsing
 - Avoid redundant API calls by reusing information
 """
 default_project = "DEMO"

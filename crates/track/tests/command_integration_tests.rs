@@ -111,6 +111,19 @@ fn write_paginated_comments_response(scenario: &Path, page1_count: usize, page2_
     .unwrap();
 }
 
+fn parse_jsonl_stdout(output: &std::process::Output) -> Vec<serde_json::Value> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line).unwrap_or_else(|e| {
+                panic!("each JSONL line must be one JSON value ({e}): {line:?}\n{stdout}")
+            })
+        })
+        .collect()
+}
+
 // =============================================================================
 // config keys
 // =============================================================================
@@ -122,6 +135,7 @@ fn test_config_keys_text_output() {
         .args(["config", "keys"])
         .assert()
         .success()
+        .stdout(predicate::str::contains("# key\ttype\tdescription"))
         .stdout(predicate::str::contains("backend"))
         .stdout(predicate::str::contains("url"))
         .stdout(predicate::str::contains("token"))
@@ -142,7 +156,8 @@ fn test_config_backend_accepts_linear_alias() {
     track_in(&dir)
         .args(["config", "backend", "lin"])
         .assert()
-        .success();
+        .success()
+        .stdout(predicate::str::contains("updated backend = linear"));
 
     let content = fs::read_to_string(dir.join(".track.toml")).unwrap();
     assert!(content.contains("backend = \"linear\""));
@@ -179,12 +194,12 @@ fn test_issue_comments_all_fetches_multiple_pages() {
     write_paginated_comments_response(&scenario, 100, 50);
 
     let output = track_mock(&dir, &scenario)
-        .args(["-o", "json", "issue", "comments", "DEMO-1", "--all"])
+        .args(["-o", "jsonl", "issue", "comments", "DEMO-1", "--all"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    let comments = parse_json_stdout(&output);
-    assert_eq!(comments.as_array().unwrap().len(), 150);
+    let comments = parse_jsonl_stdout(&output);
+    assert_eq!(comments.len(), 150);
 
     let methods = mock_call_methods(&scenario);
     let list_comments_calls = methods
@@ -201,13 +216,12 @@ fn test_issue_comments_all_fetches_multiple_pages() {
 fn test_config_keys_json_output() {
     let dir = temp_dir();
     let output = track_in(&dir)
-        .args(["-o", "json", "config", "keys"])
+        .args(["-o", "jsonl", "config", "keys"])
         .output()
         .unwrap();
 
     assert!(output.status.success());
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let keys = json.as_array().unwrap();
+    let keys = parse_jsonl_stdout(&output);
     assert!(keys.len() >= 10, "Should list many config keys");
 
     // Verify structure
@@ -232,7 +246,7 @@ fn test_config_set_and_get_round_trip() {
         .args(["config", "set", "default_project", "MYPROJ"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("MYPROJ"));
+        .stdout(predicate::str::contains("updated default_project = MYPROJ"));
 
     // Get the value back
     track_in(&dir)
@@ -248,15 +262,17 @@ fn test_config_set_and_get_json_output() {
     write_config(&dir, "");
 
     // Set
-    track_in(&dir)
-        .args(["-o", "json", "config", "set", "url", "https://example.com"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(r#""success": true"#));
+    let set_output = track_in(&dir)
+        .args(["-o", "jsonl", "config", "set", "url", "https://example.com"])
+        .output()
+        .unwrap();
+    assert!(set_output.status.success());
+    let set_json = parse_json_stdout(&set_output);
+    assert_eq!(set_json["success"], true);
 
     // Get
     let output = track_in(&dir)
-        .args(["-o", "json", "config", "get", "url"])
+        .args(["-o", "jsonl", "config", "get", "url"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -355,9 +371,9 @@ fn test_config_get_shows_token_in_json() {
     let dir = temp_dir();
     write_config(&dir, "token = \"super-secret-token\"\n");
 
-    // JSON output should mask the actual value
+    // JSONL output should mask the actual value
     let output = track_in(&dir)
-        .args(["-o", "json", "config", "get", "token"])
+        .args(["-o", "jsonl", "config", "get", "token"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -406,7 +422,7 @@ fn test_config_show_json_output() {
     );
 
     let output = track_in(&dir)
-        .args(["-o", "json", "config", "show"])
+        .args(["-o", "jsonl", "config", "show"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -637,7 +653,7 @@ fn test_init_json_output() {
     let output = track_in(&dir)
         .args([
             "-o",
-            "json",
+            "jsonl",
             "init",
             "--url",
             "https://yt.test",
@@ -860,7 +876,7 @@ fn test_init_with_skills_json_is_one_document() {
     let output = track_in(&dir)
         .args([
             "-o",
-            "json",
+            "jsonl",
             "init",
             "--url",
             "https://yt.test",
@@ -1008,7 +1024,7 @@ fn test_issue_shortcut_json_output() {
     let scenario = copy_scenario(&dir, "basic-workflow");
 
     let output = track_mock(&dir, &scenario)
-        .args(["-o", "json"])
+        .args(["-o", "jsonl"])
         .arg("DEMO-1")
         .output()
         .unwrap();
@@ -1097,7 +1113,7 @@ fn test_config_set_gitlab_keys() {
         .success();
 
     let output = track_in(&dir)
-        .args(["-o", "json", "config", "get", "gitlab.project_id"])
+        .args(["-o", "jsonl", "config", "get", "gitlab.project_id"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -1149,7 +1165,7 @@ token = "ghp_tok"
     );
 
     let output = track_in(&dir)
-        .args(["-o", "json", "config", "show"])
+        .args(["-o", "jsonl", "config", "show"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -1195,7 +1211,7 @@ fn test_config_clear_json_output() {
     write_config(&dir, "backend = \"youtrack\"\ndefault_project = \"PROJ\"\n");
 
     let output = track_in(&dir)
-        .args(["-o", "json", "config", "clear"])
+        .args(["-o", "jsonl", "config", "clear"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -1480,7 +1496,7 @@ fn test_issue_update_validate_dry_run_does_not_update_single_issue() {
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Dry run OK"));
+        .stdout(predicate::str::contains("dry-run update DEMO-1  ok"));
 
     let methods = mock_call_methods(&scenario);
     assert!(
@@ -1497,10 +1513,10 @@ fn test_issue_update_validate_dry_run_does_not_update_batch() {
     let scenario = copy_scenario(&dir, "basic-workflow");
     add_second_basic_issue(&scenario);
 
-    track_mock(&dir, &scenario)
+    let output = track_mock(&dir, &scenario)
         .args([
             "-o",
-            "json",
+            "jsonl",
             "issue",
             "update",
             "DEMO-1,DEMO-2",
@@ -1515,9 +1531,13 @@ fn test_issue_update_validate_dry_run_does_not_update_batch() {
             "--validate",
             "--dry-run",
         ])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("\"succeeded\": 2"));
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let json = parse_json_stdout(&output);
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["valid"], true);
+    assert_eq!(json["succeeded"], 2);
 
     let methods = mock_call_methods(&scenario);
     assert!(
@@ -1579,20 +1599,16 @@ fn test_issue_inspect_positional_ids_json_shape() {
             "--include",
             "comments,links",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
     assert!(output.status.success(), "expected success: {output:?}");
 
-    let report = parse_json_stdout(&output);
-    assert_eq!(report["total"], 1);
-    assert_eq!(report["succeeded"], 1);
-    assert_eq!(report["failed"], 0);
-    assert!(report["errors"].as_array().unwrap().is_empty());
-    assert!(report.get("query_total").is_none());
-
-    let item = &report["items"][0];
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 1);
+    let item = &rows[0];
+    assert_eq!(item["success"], true);
     assert_eq!(item["key"], "DEMO-1");
     assert_eq!(item["title"], "Implement user authentication");
     assert_eq!(item["comments"].as_array().unwrap().len(), 1);
@@ -1618,17 +1634,17 @@ fn test_issue_inspect_ids_file() {
     let output = track_mock(&dir, &scenario)
         .args(["issue", "inspect", "--ids"])
         .arg(&ids_file)
-        .args(["-o", "json"])
+        .args(["-o", "jsonl"])
         .output()
         .unwrap();
     assert!(output.status.success(), "expected success: {output:?}");
 
-    let report = parse_json_stdout(&output);
-    assert_eq!(report["total"], 2);
-    assert_eq!(report["succeeded"], 2);
-    assert_eq!(report["failed"], 0);
-    assert_eq!(report["items"][0]["key"], "DEMO-1");
-    assert_eq!(report["items"][1]["key"], "DEMO-2");
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["success"], true);
+    assert_eq!(rows[0]["key"], "DEMO-1");
+    assert_eq!(rows[1]["success"], true);
+    assert_eq!(rows[1]["key"], "DEMO-2");
 }
 
 #[test]
@@ -1648,7 +1664,7 @@ fn test_issue_inspect_positional_ids_combine_with_ids_file() {
     let output = track_mock(&dir, &scenario)
         .args(["issue", "inspect", "DEMO-1", "--ids"])
         .arg(&ids_file)
-        .args(["-o", "json"])
+        .args(["-o", "jsonl"])
         .output()
         .unwrap();
     assert!(
@@ -1656,11 +1672,12 @@ fn test_issue_inspect_positional_ids_combine_with_ids_file() {
         "positional IDs must combine with --ids: {output:?}"
     );
 
-    let report = parse_json_stdout(&output);
-    assert_eq!(report["total"], 2);
-    assert_eq!(report["succeeded"], 2);
-    assert_eq!(report["items"][0]["key"], "DEMO-1");
-    assert_eq!(report["items"][1]["key"], "DEMO-2");
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["success"], true);
+    assert_eq!(rows[0]["key"], "DEMO-1");
+    assert_eq!(rows[1]["success"], true);
+    assert_eq!(rows[1]["key"], "DEMO-2");
 }
 
 #[test]
@@ -1669,15 +1686,16 @@ fn test_issue_inspect_ids_stdin() {
     let scenario = copy_scenario(&dir, "basic-workflow");
 
     let output = track_mock(&dir, &scenario)
-        .args(["issue", "inspect", "--ids", "-", "-o", "json"])
+        .args(["issue", "inspect", "--ids", "-", "-o", "jsonl"])
         .write_stdin("DEMO-1\n")
         .output()
         .unwrap();
     assert!(output.status.success(), "expected success: {output:?}");
 
-    let report = parse_json_stdout(&output);
-    assert_eq!(report["total"], 1);
-    assert_eq!(report["items"][0]["key"], "DEMO-1");
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["success"], true);
+    assert_eq!(rows[0]["key"], "DEMO-1");
 }
 
 #[test]
@@ -1694,18 +1712,18 @@ fn test_issue_inspect_query_uses_search_not_get() {
             "--limit",
             "10",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
     assert!(output.status.success(), "expected success: {output:?}");
 
-    let report = parse_json_stdout(&output);
-    assert_eq!(report["total"], 2);
-    assert_eq!(report["succeeded"], 2);
-    assert_eq!(report["items"][0]["key"], "DEMO-1");
-    assert_eq!(report["items"][1]["key"], "DEMO-2");
-    assert!(report.get("query_total").is_none());
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["success"], true);
+    assert_eq!(rows[0]["key"], "DEMO-1");
+    assert_eq!(rows[1]["success"], true);
+    assert_eq!(rows[1]["key"], "DEMO-2");
 
     let methods = mock_call_methods(&scenario);
     assert!(methods.iter().any(|m| m == "search_items"));
@@ -1716,7 +1734,7 @@ fn test_issue_inspect_query_uses_search_not_get() {
 }
 
 #[test]
-fn test_issue_inspect_query_total_reports_backend_match_count() {
+fn test_issue_inspect_query_paged_response_streams_items_and_text_footer() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
 
@@ -1738,15 +1756,18 @@ fn test_issue_inspect_query_total_reports_backend_match_count() {
             "--limit",
             "2",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
     assert!(output.status.success(), "expected success: {output:?}");
 
-    let report = parse_json_stdout(&output);
-    assert_eq!(report["total"], 2);
-    assert_eq!(report["query_total"], 42);
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["success"], true);
+    assert_eq!(rows[0]["key"], "DEMO-1");
+    assert_eq!(rows[1]["success"], true);
+    assert_eq!(rows[1]["key"], "DEMO-2");
 
     track_mock(&dir, &scenario)
         .args([
@@ -1759,7 +1780,7 @@ fn test_issue_inspect_query_total_reports_backend_match_count() {
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("42"));
+        .stdout(predicate::str::contains("# inspected 2 (2 ok, 0 failed)"));
 }
 
 #[test]
@@ -1768,7 +1789,7 @@ fn test_issue_inspect_partial_failure_exits_zero() {
     let scenario = copy_scenario(&dir, "basic-workflow");
 
     let output = track_mock(&dir, &scenario)
-        .args(["issue", "inspect", "DEMO-1,NOTFOUND-999", "-o", "json"])
+        .args(["issue", "inspect", "DEMO-1,NOTFOUND-999", "-o", "jsonl"])
         .output()
         .unwrap();
     assert!(
@@ -1776,20 +1797,18 @@ fn test_issue_inspect_partial_failure_exits_zero() {
         "partial failure must exit 0 without --strict: {output:?}"
     );
 
-    let report = parse_json_stdout(&output);
-    assert_eq!(report["total"], 2);
-    assert_eq!(report["succeeded"], 1);
-    assert_eq!(report["failed"], 1);
-    assert_eq!(report["items"].as_array().unwrap().len(), 1);
-    assert_eq!(report["items"][0]["key"], "DEMO-1");
-    let errors = report["errors"].as_array().unwrap();
-    assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0]["key"], "NOTFOUND-999");
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["success"], true);
+    assert_eq!(rows[0]["key"], "DEMO-1");
+
+    assert_eq!(rows[1]["success"], false);
+    assert_eq!(rows[1]["key"], "NOTFOUND-999");
     assert!(
-        errors[0]["error"].as_str().unwrap().contains("not found")
-            || errors[0]["error"].as_str().unwrap().contains("404"),
+        rows[1]["error"].as_str().unwrap().contains("not found")
+            || rows[1]["error"].as_str().unwrap().contains("404"),
         "error should describe the failure: {}",
-        errors[0]["error"]
+        rows[1]["error"]
     );
 }
 
@@ -1805,7 +1824,7 @@ fn test_issue_inspect_strict_reports_all_then_fails() {
             "DEMO-1,NOTFOUND-999",
             "--strict",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
@@ -1814,9 +1833,12 @@ fn test_issue_inspect_strict_reports_all_then_fails() {
         "--strict with a failed item must exit non-zero"
     );
 
-    let report = parse_json_stdout(&output);
-    assert_eq!(report["succeeded"], 1);
-    assert_eq!(report["failed"], 1);
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["success"], true);
+    assert_eq!(rows[0]["key"], "DEMO-1");
+    assert_eq!(rows[1]["success"], false);
+    assert_eq!(rows[1]["key"], "NOTFOUND-999");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -1831,7 +1853,7 @@ fn test_issue_inspect_strict_succeeds_when_all_pass() {
     let scenario = copy_scenario(&dir, "basic-workflow");
 
     track_mock(&dir, &scenario)
-        .args(["issue", "inspect", "DEMO-1", "--strict", "-o", "json"])
+        .args(["issue", "inspect", "DEMO-1", "--strict", "-o", "jsonl"])
         .assert()
         .success();
 }
@@ -1848,7 +1870,8 @@ fn test_issue_inspect_jsonl_one_line_per_result() {
             "DEMO-1,NOTFOUND-999",
             "--include",
             "comments",
-            "--jsonl",
+            "-o",
+            "jsonl",
         ])
         .output()
         .unwrap();
@@ -1956,15 +1979,14 @@ fn test_select_projects_any_json_command() {
     let scenario = copy_scenario(&dir, "basic-workflow");
 
     let output = track_mock(&dir, &scenario)
-        .args(["project", "list", "--select", "id", "-o", "json"])
+        .args(["project", "list", "--select", "id", "-o", "jsonl"])
         .output()
         .unwrap();
 
     assert!(output.status.success(), "{output:?}");
-    let projects = parse_json_stdout(&output);
-    let projects = projects.as_array().expect("project list is an array");
+    let projects = parse_jsonl_stdout(&output);
     assert!(!projects.is_empty());
-    for project in projects {
+    for project in &projects {
         let keys: Vec<&String> = project.as_object().unwrap().keys().collect();
         assert_eq!(keys, ["id"], "only the selected field: {project}");
     }
@@ -1983,7 +2005,7 @@ fn test_select_matching_nothing_is_an_error() {
             "--select",
             "no_such_field",
             "-o",
-            "json",
+            "jsonl",
         ])
         .assert()
         .failure()
@@ -2007,7 +2029,7 @@ fn test_select_reaches_nested_fields_inside_full_envelope() {
             "--select",
             "item.key,item.priority.name,comments.items.body",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
@@ -2066,7 +2088,7 @@ fn test_empty_select_paths_are_rejected() {
                 "--select",
                 select,
                 "-o",
-                "json",
+                "jsonl",
             ])
             .output()
             .unwrap();
@@ -2099,14 +2121,16 @@ fn test_issue_inspect_subtasks_derived_from_relations() {
             "--include",
             "subtasks",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
     assert!(output.status.success(), "expected success: {output:?}");
 
-    let report = parse_json_stdout(&output);
-    let item = &report["items"][0];
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 1);
+    let item = &rows[0];
+    assert_eq!(item["success"], true);
     let subtasks = item["subtasks"].as_array().unwrap();
     assert_eq!(subtasks.len(), 1);
     assert_eq!(subtasks[0]["kind"], "parent_of");
@@ -2126,15 +2150,16 @@ fn test_issue_inspect_include_fetch_failure_records_warning() {
             "--include",
             "history",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
     assert!(output.status.success(), "expected success: {output:?}");
 
-    let report = parse_json_stdout(&output);
-    assert_eq!(report["succeeded"], 1);
-    let warnings = report["items"][0]["warnings"].as_array().unwrap();
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["success"], true);
+    let warnings = rows[0]["warnings"].as_array().unwrap();
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0]["include"], "history");
 }
@@ -2182,14 +2207,16 @@ fn test_issue_inspect_repeated_include_flags() {
             "--include",
             "links",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
     assert!(output.status.success(), "expected success: {output:?}");
 
-    let report = parse_json_stdout(&output);
-    let item = &report["items"][0];
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 1);
+    let item = &rows[0];
+    assert_eq!(item["success"], true);
     assert!(item["comments"].is_array());
     assert!(item["relations"].is_array());
 }
@@ -2204,7 +2231,8 @@ fn test_issue_inspect_ix_alias_and_text_output() {
         .assert()
         .success()
         .stdout(predicate::str::contains("DEMO-1"))
-        .stdout(predicate::str::contains("NOTFOUND-999"));
+        .stdout(predicate::str::contains("NOTFOUND-999"))
+        .stdout(predicate::str::contains("# inspected 2 (1 ok, 1 failed)"));
 }
 
 #[test]
@@ -2321,7 +2349,7 @@ fn test_issue_complete_batch_resolves_per_project_with_cached_schema() {
     let scenario = copy_state_field_scenario(&dir);
 
     let output = track_mock(&dir, &scenario)
-        .args(["-o", "json", "issue", "complete", "ALPHA-1,BETA-1,ALPHA-2"])
+        .args(["-o", "jsonl", "issue", "complete", "ALPHA-1,BETA-1,ALPHA-2"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -2358,7 +2386,7 @@ fn test_issue_complete_json_output_is_valid_json() {
     let scenario = copy_state_field_scenario(&dir);
 
     let output = track_mock(&dir, &scenario)
-        .args(["-o", "json", "issue", "complete", "ALPHA-1"])
+        .args(["-o", "jsonl", "issue", "complete", "ALPHA-1"])
         .output()
         .unwrap();
 
@@ -2382,7 +2410,7 @@ fn test_issue_batch_partial_failure_reports_all_then_fails() {
     let output = track_mock(&dir, &scenario)
         .args([
             "-o",
-            "json",
+            "jsonl",
             "issue",
             "update",
             "DEMO-1,MISSING-1",
@@ -2412,7 +2440,8 @@ fn test_issue_batch_ignores_blank_ids_and_succeeds_when_all_pass() {
         .args(["issue", "delete", "DEMO-1, DEMO-2,"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Deleted 2 of 2"));
+        .stdout(predicate::str::contains("deleted DEMO-1"))
+        .stdout(predicate::str::contains("deleted DEMO-2"));
 
     let deleted: Vec<String> = mock_calls(&scenario)
         .iter()
@@ -2455,7 +2484,7 @@ fn test_issue_link_json_output_escapes_values() {
 
     let output = track_mock(&dir, &scenario)
         .args([
-            "-o", "json", "issue", "link", "DEMO-1", "DEMO-2", "--type", link_type,
+            "-o", "jsonl", "issue", "link", "DEMO-1", "DEMO-2", "--type", link_type,
         ])
         .output()
         .unwrap();
@@ -2478,7 +2507,7 @@ fn test_context_include_issues_on_gitlab_needs_no_default_project() {
     let scenario = copy_scenario(&dir, "basic-workflow");
 
     let output = track_mock(&dir, &scenario)
-        .args(["-b", "gitlab", "-o", "json", "context", "--include-issues"])
+        .args(["-b", "gitlab", "-o", "jsonl", "context", "--include-issues"])
         .output()
         .unwrap();
 
@@ -2499,7 +2528,7 @@ fn test_context_include_issues_succeeds_with_portable_filter() {
     let scenario = copy_scenario(&dir, "context-aggregation");
 
     let output = track_mock(&dir, &scenario)
-        .args(["-o", "json", "context", "--include-issues"])
+        .args(["-o", "jsonl", "context", "--include-issues"])
         .output()
         .unwrap();
 
@@ -2533,7 +2562,7 @@ fn test_project_create_rejects_empty_leader_naming_the_flag() {
 }
 
 // =============================================================================
-// JSON-mode stdout holds only JSON
+// JSONL-mode stdout holds only JSON
 // =============================================================================
 
 #[test]
@@ -2550,7 +2579,7 @@ fn test_issue_update_verbose_json_stdout_is_only_the_issue() {
             "Verbose summary",
             "-v",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
@@ -2559,66 +2588,16 @@ fn test_issue_update_verbose_json_stdout_is_only_the_issue() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout.starts_with('{'),
-        "JSON stdout must start with the document, not a blank line: {stdout:?}"
+        "JSONL stdout must start with the document, not a blank line: {stdout:?}"
     );
     assert_eq!(parse_json_stdout(&output)["key"], "DEMO-1");
 }
 
 // =============================================================================
-// -o jsonl
+// -o jsonl & -o text 2-format contract
 // =============================================================================
 
-fn parse_jsonl_stdout(output: &std::process::Output) -> Vec<serde_json::Value> {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout
-        .lines()
-        .map(|line| {
-            serde_json::from_str(line).unwrap_or_else(|e| {
-                panic!("each JSONL line must be one JSON value ({e}): {line:?}\n{stdout}")
-            })
-        })
-        .collect()
-}
-
-fn compact_json(pretty: &str) -> String {
-    let (mut out, mut in_string, mut escaped) = (String::new(), false, false);
-    for c in pretty.chars() {
-        if in_string {
-            match c {
-                _ if escaped => escaped = false,
-                '\\' => escaped = true,
-                '"' => in_string = false,
-                _ => {}
-            }
-        } else if c == '"' {
-            in_string = true;
-        } else if c.is_whitespace() {
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
-
-fn json_and_jsonl(
-    dir: &Path,
-    scenario: &Path,
-    args: &[&str],
-) -> (serde_json::Value, Vec<serde_json::Value>) {
-    let json = track_mock(dir, scenario)
-        .args(args)
-        .args(["-o", "json"])
-        .output()
-        .unwrap();
-    assert!(json.status.success(), "-o json failed: {json:?}");
-    let document = parse_json_stdout(&json);
-    if document != serde_json::json!([]) {
-        assert!(
-            String::from_utf8_lossy(&json.stdout).contains("\n  "),
-            "-o json must stay pretty-printed: {json:?}"
-        );
-    }
-
+fn run_jsonl(dir: &Path, scenario: &Path, args: &[&str]) -> Vec<serde_json::Value> {
     let jsonl = track_mock(dir, scenario)
         .args(args)
         .args(["-o", "jsonl"])
@@ -2626,20 +2605,32 @@ fn json_and_jsonl(
         .unwrap();
     assert!(jsonl.status.success(), "-o jsonl failed: {jsonl:?}");
 
-    let jsonl_stdout = String::from_utf8_lossy(&jsonl.stdout);
-    let lines: Vec<&str> = jsonl_stdout.lines().collect();
-    let joined = if document.is_array() {
-        format!("[{}]", lines.join(","))
-    } else {
-        lines.concat()
-    };
-    assert_eq!(
-        joined,
-        compact_json(&String::from_utf8_lossy(&json.stdout)),
-        "{args:?}: -o jsonl must be the -o json document compacted"
+    let stdout = String::from_utf8_lossy(&jsonl.stdout);
+    assert!(
+        !stdout.contains("\n  "),
+        "{args:?}: -o jsonl must be compact, never pretty-printed: {stdout}"
+    );
+    assert!(
+        !stdout.trim_start().starts_with('['),
+        "{args:?}: -o jsonl must never wrap output in a JSON array: {stdout}"
     );
 
-    (document, parse_jsonl_stdout(&jsonl))
+    // Confirm TRACK_OUTPUT=jsonl produces the exact same output when -o is omitted.
+    let via_env = track_mock(dir, scenario)
+        .env("TRACK_OUTPUT", "jsonl")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        via_env.status.success(),
+        "TRACK_OUTPUT=jsonl failed: {via_env:?}"
+    );
+    assert_eq!(
+        via_env.stdout, jsonl.stdout,
+        "{args:?}: TRACK_OUTPUT=jsonl must match -o jsonl"
+    );
+
+    parse_jsonl_stdout(&jsonl)
 }
 
 #[test]
@@ -2647,19 +2638,43 @@ fn test_jsonl_list_commands_emit_one_record_per_element() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
 
-    let cases: [&[&str]; 4] = [
-        &["project", "list"],
-        &["tags", "list"],
-        &["issue", "search", "project: DEMO"],
-        &["issue", "comments", "DEMO-1"],
+    let cases: [(&[&str], Option<&str>); 4] = [
+        (&["project", "list"], Some("# key\tname\tdescription")),
+        (&["tags", "list"], Some("# name\tcolor\tdescription")),
+        (
+            &["issue", "search", "project: DEMO"],
+            Some("# key\tstage\tstatus\tpriority\tassignee\ttitle"),
+        ),
+        (&["issue", "comments", "DEMO-1"], None),
     ];
-    for args in cases {
-        let (json, records) = json_and_jsonl(&dir, &scenario, args);
-        let items = json
-            .as_array()
-            .unwrap_or_else(|| panic!("{args:?} -o json should print an array: {json}"));
-        assert!(!items.is_empty(), "{args:?} fixture should not be empty");
-        assert_eq!(&records, items, "{args:?}: one record per array element");
+    for (args, expected_header) in cases {
+        let records = run_jsonl(&dir, &scenario, args);
+        assert!(!records.is_empty(), "{args:?} fixture should not be empty");
+        for record in &records {
+            assert!(
+                record.is_object(),
+                "{args:?}: each JSONL line must be a JSON object: {record}"
+            );
+        }
+
+        // Also verify default -o text mode is uncolored and emits compact footer.
+        let text_out = track_mock(&dir, &scenario).args(args).output().unwrap();
+        assert!(text_out.status.success(), "{args:?} -o text failed");
+        let text_stdout = String::from_utf8_lossy(&text_out.stdout);
+        assert!(
+            !text_stdout.contains('\x1b'),
+            "{args:?} -o text must be uncolored: {text_stdout:?}"
+        );
+        if let Some(header) = expected_header {
+            assert!(
+                text_stdout.starts_with(header),
+                "{args:?} -o text should start with TSV header {header:?}, got:\n{text_stdout}"
+            );
+        }
+        assert!(
+            text_stdout.contains(&format!("# {} shown", records.len())),
+            "{args:?} -o text should include '# N shown' footer, got:\n{text_stdout}"
+        );
     }
 }
 
@@ -2669,9 +2684,27 @@ fn test_jsonl_empty_list_prints_nothing() {
     let scenario = copy_scenario(&dir, "basic-workflow");
     write_comments_response(&scenario, 0);
 
-    let (json, records) = json_and_jsonl(&dir, &scenario, &["issue", "comments", "DEMO-1"]);
-    assert_eq!(json, serde_json::json!([]));
-    assert!(records.is_empty(), "an empty list has no records");
+    let jsonl = track_mock(&dir, &scenario)
+        .args(["issue", "comments", "DEMO-1", "-o", "jsonl"])
+        .output()
+        .unwrap();
+    assert!(jsonl.status.success(), "{jsonl:?}");
+    assert!(
+        jsonl.stdout.is_empty(),
+        "empty list in -o jsonl must emit empty stdout, got: {:?}",
+        String::from_utf8_lossy(&jsonl.stdout)
+    );
+    assert!(parse_jsonl_stdout(&jsonl).is_empty());
+
+    let text = track_mock(&dir, &scenario)
+        .args(["issue", "comments", "DEMO-1"])
+        .output()
+        .unwrap();
+    assert!(text.status.success(), "{text:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&text.stdout).trim(),
+        "# 0 shown, complete"
+    );
 }
 
 #[test]
@@ -2684,9 +2717,12 @@ fn test_jsonl_single_object_commands_emit_one_line() {
         &["issue", "get", "DEMO-1", "--full"],
     ];
     for args in cases {
-        let (json, records) = json_and_jsonl(&dir, &scenario, args);
-        assert!(json.is_object(), "{args:?} -o json should print an object");
-        assert_eq!(records, vec![json], "{args:?}: exactly one line");
+        let records = run_jsonl(&dir, &scenario, args);
+        assert_eq!(records.len(), 1, "{args:?}: exactly one line");
+        assert!(
+            records[0].is_object(),
+            "{args:?} -o jsonl should print an object"
+        );
     }
 }
 
@@ -2695,14 +2731,14 @@ fn test_jsonl_batch_update_emits_one_summary_line() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "issue-batch-operations");
 
-    let (json, records) = json_and_jsonl(
+    let records = run_jsonl(
         &dir,
         &scenario,
         &["issue", "update", "DEMO-1,DEMO-2", "--title", "Batch"],
     );
-    assert_eq!(json["succeeded"], 2);
-    assert_eq!(json["items"].as_array().unwrap().len(), 2);
-    assert_eq!(records, vec![json]);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["succeeded"], 2);
+    assert_eq!(records[0]["items"].as_array().unwrap().len(), 2);
 }
 
 #[test]
@@ -2710,13 +2746,13 @@ fn test_jsonl_verbose_update_emits_only_the_issue() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
 
-    let (json, records) = json_and_jsonl(
+    let records = run_jsonl(
         &dir,
         &scenario,
         &["issue", "update", "DEMO-1", "--title", "Verbose", "-v"],
     );
-    assert_eq!(json["key"], "DEMO-1");
-    assert_eq!(records, vec![json]);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["key"], "DEMO-1");
 }
 
 #[test]

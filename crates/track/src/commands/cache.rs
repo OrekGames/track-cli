@@ -2,7 +2,6 @@
 
 use anyhow::Result;
 use chrono::Utc;
-use colored::Colorize;
 
 use crate::app::{AppContext, parse_duration_str, refresh_cache_snapshot};
 use crate::cli::CacheCommands;
@@ -51,35 +50,23 @@ pub fn handle_cache_offline(
                         }))
                     } else {
                         let freshness = if age_seconds < 3600 {
-                            "fresh".green().to_string()
+                            "fresh"
                         } else if age_seconds < 86_400 {
-                            "recent".yellow().to_string()
+                            "recent"
                         } else {
-                            "stale".red().to_string()
+                            "stale"
                         };
                         let mut out = format!(
-                            "{}: {}\n  {}: {}\n  {}: {}\n  {}: {}\n  {}: {}\n  {}: {}\n  {}: {}\n",
-                            "Cache status".white().bold(),
-                            freshness,
-                            "Last updated".dimmed(),
-                            age_human.cyan(),
-                            "Timestamp".dimmed(),
-                            snap.updated_at.to_rfc3339().dimmed(),
-                            "Backend".dimmed(),
-                            snap.backend.cyan(),
-                            "Projects".dimmed(),
+                            "cache: usable ({freshness}) | age: {age_human} | updated: {} | backend: {} | projects: {} | schemas: {} | labels: {} | recent: {}",
+                            snap.updated_at.to_rfc3339(),
+                            snap.backend,
                             snap.projects.len(),
-                            "Labels".dimmed(),
+                            snap.schemas.len(),
                             snap.labels.len(),
-                            "Recent items".dimmed(),
                             runtime.recent_items.len(),
                         );
                         if age_seconds >= 86_400 {
-                            out.push_str(&format!(
-                                "\n  {} Run '{}' to update.\n",
-                                "Tip:".yellow(),
-                                "track cache refresh".cyan()
-                            ));
+                            out.push_str("\nhint: run track cache refresh");
                         }
                         presenter.render_text(&out)
                     }
@@ -94,10 +81,7 @@ pub fn handle_cache_offline(
                         }))
                     } else {
                         presenter.render_text(&format!(
-                            "{}: {} (cache written for '{found_backend}'; run '{}' to rebuild)\n",
-                            "Cache status".white().bold(),
-                            "scope mismatch".yellow(),
-                            "track cache refresh".cyan()
+                            "cache: scope_mismatch | found_backend: {found_backend} | hint: run track cache refresh"
                         ))
                     }
                 }
@@ -109,12 +93,9 @@ pub fn handle_cache_offline(
                             "recent_items_count": runtime.recent_items.len(),
                         }))
                     } else {
-                        presenter.render_text(&format!(
-                            "{}: {} (run '{}' to rebuild)\n",
-                            "Cache status".white().bold(),
-                            "incompatible version".yellow(),
-                            "track cache refresh".cyan()
-                        ))
+                        presenter.render_text(
+                            "cache: incompatible_version | hint: run track cache refresh",
+                        )
                     }
                 }
                 SnapshotLoad::Missing => {
@@ -125,12 +106,7 @@ pub fn handle_cache_offline(
                             "recent_items_count": runtime.recent_items.len(),
                         }))
                     } else {
-                        presenter.render_text(&format!(
-                            "{}: {}\n  Run '{}' to populate the cache.\n",
-                            "Cache status".white().bold(),
-                            "empty".yellow(),
-                            "track cache refresh".cyan()
-                        ))
+                        presenter.render_text("cache: empty | hint: run track cache refresh")
                     }
                 }
             }
@@ -147,60 +123,61 @@ pub fn handle_cache_offline(
                         }))
                     } else {
                         let mut out = format!(
-                            "{}: {}\n{}: {} ({})\n",
-                            "Last updated".dimmed(),
-                            snap.updated_at.to_rfc3339(),
-                            "Backend".dimmed(),
-                            snap.backend.cyan(),
-                            snap.base_url.dimmed()
+                            "cache: {} ({}) | updated: {}\n",
+                            snap.backend,
+                            snap.base_url,
+                            snap.updated_at.to_rfc3339()
                         );
                         if let Some(proj) = &snap.default_project {
-                            out.push_str(&format!(
-                                "{}: {}\n",
-                                "Default project".dimmed(),
-                                proj.cyan().bold()
-                            ));
+                            out.push_str(&format!("default_project: {proj}\n"));
                         }
-                        out.push_str(&format!("\n{}:\n", "Projects".white().bold()));
-                        for p in &snap.projects {
-                            out.push_str(&format!(
-                                "  {} ({}) - {}\n",
-                                p.key.cyan().bold(),
-                                p.id.dimmed(),
-                                p.name
-                            ));
-                        }
-                        if !snap.schemas.is_empty() {
-                            out.push_str(&format!("\n{}:\n", "Schemas".white().bold()));
-                            for (key, entry) in &snap.schemas {
-                                let states: Vec<&str> = entry
-                                    .schema
-                                    .states
-                                    .iter()
-                                    .map(|s| s.name.as_str())
-                                    .collect();
-                                out.push_str(&format!(
-                                    "  {}: {} states, {} fields\n",
-                                    key.cyan(),
-                                    states.len(),
-                                    entry.schema.fields.len()
-                                ));
+                        let projects: Vec<String> = snap
+                            .projects
+                            .iter()
+                            .map(|p| format!("{} ({})", p.key, p.name))
+                            .collect();
+                        out.push_str(&format!(
+                            "projects ({}): {}\n",
+                            snap.projects.len(),
+                            if projects.is_empty() {
+                                "-".to_string()
+                            } else {
+                                projects.join(", ")
                             }
+                        ));
+                        if !snap.schemas.is_empty() {
+                            let schemas: Vec<String> = snap
+                                .schemas
+                                .iter()
+                                .map(|(key, entry)| {
+                                    format!(
+                                        "{key} ({} states, {} fields)",
+                                        entry.schema.states.len(),
+                                        entry.schema.fields.len()
+                                    )
+                                })
+                                .collect();
+                            out.push_str(&format!(
+                                "schemas ({}): {}\n",
+                                snap.schemas.len(),
+                                schemas.join(", ")
+                            ));
                         }
                         if !snap.labels.is_empty() {
-                            out.push_str(&format!("\n{}:\n", "Labels".white().bold()));
-                            for l in &snap.labels {
-                                out.push_str(&format!("  {}\n", l.name.magenta()));
-                            }
+                            let labels: Vec<&str> =
+                                snap.labels.iter().map(|l| l.name.as_str()).collect();
+                            out.push_str(&format!(
+                                "labels ({}): {}\n",
+                                snap.labels.len(),
+                                labels.join(", ")
+                            ));
                         }
                         if !runtime.recent_items.is_empty() {
-                            out.push_str(&format!("\n{}:\n", "Recent Items".white().bold()));
+                            out.push_str(&format!("recent ({}):\n", runtime.recent_items.len()));
                             for ri in runtime.recent_items.iter().take(10) {
                                 out.push_str(&format!(
                                     "  {} [{}] {}\n",
-                                    ri.key.cyan(),
-                                    ri.status.dimmed(),
-                                    ri.title
+                                    ri.key, ri.status, ri.title
                                 ));
                             }
                         }
@@ -214,10 +191,7 @@ pub fn handle_cache_offline(
                             "runtime": runtime,
                         }))
                     } else {
-                        presenter.render_text(&format!(
-                            "Cache is empty. Run '{}' to populate.\n",
-                            "track cache refresh".cyan()
-                        ))
+                        presenter.render_text("cache: empty | hint: run track cache refresh")
                     }
                 }
             }
@@ -264,9 +238,8 @@ pub fn handle_cache_refresh(
                     }));
                 }
                 return presenter.render_text(&format!(
-                    "{} (last updated {})\n",
-                    "Cache is fresh, skipping refresh".green(),
-                    format_age(age_seconds).cyan()
+                    "cache: fresh ({}) | skipped refresh",
+                    format_age(age_seconds)
                 ));
             }
         }
@@ -294,18 +267,11 @@ pub fn handle_cache_refresh(
         }))
     } else {
         presenter.render_text(&format!(
-            "{}\n  {}: {}\n  {}: {}\n  {}: {}\n  {}: {}\n  {}: {}\n",
-            "Cache refreshed successfully".green(),
-            "Backend".dimmed(),
-            snap.backend.cyan(),
-            "Projects".dimmed(),
+            "refreshed cache | backend: {} | projects: {} | schemas: {} | labels: {}",
+            snap.backend,
             snap.projects.len(),
-            "Schemas".dimmed(),
             snap.schemas.len(),
-            "Labels".dimmed(),
             snap.labels.len(),
-            "Link types".dimmed(),
-            snap.link_types.len(),
         ))
     }
 }
