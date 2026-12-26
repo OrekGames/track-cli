@@ -5,29 +5,17 @@
 //! Gemini gets the same prompts as Claude Code, and its stream-json output is
 //! parsed with the Claude Code event schema.
 
-use crate::claude_code::{build_system_prompt, build_task_prompt, run_stream_json_session};
+use crate::claude_code::run_stream_json_session;
 use crate::permissions::format_allowed_bash_pattern;
-use crate::runner::{RunSetup, SessionResult};
+use crate::runner::{RunnerConfig, SessionResult, build_system_prompt, build_task_prompt};
 use crate::subprocess::route_track_to_mock;
 use crate::tools::find_track_binary;
 use anyhow::Result;
 use colored::Colorize;
-use std::path::PathBuf;
 use std::process::Command;
-use tracker_mock::Scenario;
-
-/// Configuration for Gemini CLI invocation
-pub struct GeminiRunnerConfig {
-    pub scenario_path: PathBuf,
-    pub scenario: Scenario,
-    pub run: RunSetup,
-    pub max_turns: usize,
-    pub verbose: bool,
-}
 
 /// Run Gemini against a scenario
-pub fn run_gemini(config: &GeminiRunnerConfig) -> Result<SessionResult> {
-    // Find track binary path
+pub fn run_gemini(config: &RunnerConfig) -> Result<SessionResult> {
     let track_bin = find_track_binary();
 
     if config.verbose {
@@ -38,14 +26,12 @@ pub fn run_gemini(config: &GeminiRunnerConfig) -> Result<SessionResult> {
         println!();
     }
 
-    // Combine system and task prompts for Gemini
     let full_prompt = format!(
         "{}\n\n{}",
         build_system_prompt(&config.scenario, &config.run.reference),
         build_task_prompt(&config.scenario)
     );
 
-    // Build command
     let mut cmd = Command::new("gemini");
     cmd.args([
         "-p", // Non-interactive prompt mode
@@ -64,5 +50,11 @@ pub fn run_gemini(config: &GeminiRunnerConfig) -> Result<SessionResult> {
         &config.run.track_env,
     );
 
-    run_stream_json_session(cmd, "Gemini CLI", config.verbose, full_prompt.len())
+    run_stream_json_session(
+        cmd,
+        "Gemini CLI",
+        config.verbose,
+        full_prompt.len(),
+        Some(config.max_turns),
+    )
 }

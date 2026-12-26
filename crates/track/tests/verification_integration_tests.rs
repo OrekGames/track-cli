@@ -5,14 +5,11 @@ mod common;
 use common::http::{MockHttp, Response};
 use common::{temp_dir, track_in};
 
-#[test]
-fn test_issue_update_verification_warning() {
-    // 1. Get issue (for validation)
-    // 2. Update issue (returns old state to trigger warning)
-    let issue_json = serde_json::json!({
-        "id": "1-1",
-        "idReadable": "PROJ-123",
-        "summary": "Old Summary",
+fn yt_issue_json(id: &str, key: &str, summary: &str, updated: i64) -> String {
+    serde_json::json!({
+        "id": id,
+        "idReadable": key,
+        "summary": summary,
         "project": {
             "id": "0-1",
             "shortName": "PROJ"
@@ -20,53 +17,61 @@ fn test_issue_update_verification_warning() {
         "customFields": [],
         "tags": [],
         "created": 1640000000000i64,
-        "updated": 1640000000000i64
+        "updated": updated
     })
-    .to_string();
-
-    let server = MockHttp::sequence(vec![issue_json.clone(), issue_json]);
-    let port = server.port();
-    let home = temp_dir();
-
-    track_in(&home)
-        .args(["issue", "update", "PROJ-123", "--summary", "New Summary"])
-        .env("TRACKER_TOKEN", "test-token")
-        .env("TRACKER_URL", format!("http://127.0.0.1:{}", port))
-        .assert()
-        .success()
-        .stderr(predicate::str::contains("⚠ Warning:"))
-        .stderr(predicate::str::contains(
-            "Summary: expected 'New Summary', got 'Old Summary'",
-        ));
+    .to_string()
 }
 
-#[test]
-fn test_issue_create_verification_warning() {
-    // 1. Resolve project PROJ -> returns project
-    // 2. Create issue -> returns mismatched summary
-    let project_json = serde_json::json!([{
+fn start_yt_server(
+    get_body: String,
+    post_create_body: String,
+    post_update_body: String,
+) -> MockHttp {
+    let projects_json = serde_json::json!([{
         "id": "0-1",
         "name": "Test Project",
         "shortName": "PROJ"
     }])
     .to_string();
 
-    let issue_json = serde_json::json!({
-        "id": "1-2",
-        "idReadable": "PROJ-124",
-        "summary": "Mismatched Summary",
-        "project": {
-            "id": "0-1",
-            "shortName": "PROJ"
-        },
-        "customFields": [],
-        "tags": [],
-        "created": 1640000000000i64,
-        "updated": 1640000000000i64
+    MockHttp::start(usize::MAX, move |req| {
+        let path = req.target.split('?').next().unwrap_or(&req.target);
+        match (req.method.as_str(), path) {
+            ("GET", "/api/admin/projects") => Response::ok(projects_json.clone()),
+            ("GET", p) if p.ends_with("/customFields") => Response::ok("[]"),
+            ("GET", p) if p.starts_with("/api/admin/projects/") => {
+                Response::ok(r#"{"id":"0-1","name":"Test Project","shortName":"PROJ"}"#)
+            }
+            ("GET", p) if p.starts_with("/api/issues/") => Response::ok(get_body.clone()),
+            ("POST", "/api/issues") => Response::ok(post_create_body.clone()),
+            ("POST", p) if p.starts_with("/api/issues/") => Response::ok(post_update_body.clone()),
+            _ => Response::status(404, r#"{"error":"Not Found"}"#),
+        }
     })
-    .to_string();
+}
 
-    let server = MockHttp::sequence(vec![project_json, issue_json]);
+#[test]
+fn test_issue_update_verification_warning() {
+    let old = yt_issue_json("1-1", "PROJ-123", "Old Summary", 1640000000000);
+    let server = start_yt_server(old.clone(), old.clone(), old);
+    let port = server.port();
+    let home = temp_dir();
+
+    track_in(&home)
+        .args(["issue", "update", "PROJ-123", "--title", "New Summary"])
+        .env("TRACKER_TOKEN", "test-token")
+        .env("TRACKER_URL", format!("http://127.0.0.1:{port}"))
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("⚠ Warning:"))
+        .stderr(predicate::str::contains("New Summary"))
+        .stderr(predicate::str::contains("Old Summary"));
+}
+
+#[test]
+fn test_issue_create_verification_warning() {
+    let mismatched = yt_issue_json("1-2", "PROJ-124", "Mismatched Summary", 1640000000000);
+    let server = start_yt_server(mismatched.clone(), mismatched.clone(), mismatched);
     let port = server.port();
     let home = temp_dir();
 
@@ -76,68 +81,43 @@ fn test_issue_create_verification_warning() {
             "create",
             "--project",
             "PROJ",
-            "--summary",
+            "--title",
             "Original Summary",
         ])
         .env("TRACKER_TOKEN", "test-token")
-        .env("TRACKER_URL", format!("http://127.0.0.1:{}", port))
+        .env("TRACKER_URL", format!("http://127.0.0.1:{port}"))
         .assert()
         .success()
         .stderr(predicate::str::contains("⚠ Warning:"))
-        .stderr(predicate::str::contains(
-            "Summary: expected 'Original Summary', got 'Mismatched Summary'",
-        ));
+        .stderr(predicate::str::contains("Original Summary"))
+        .stderr(predicate::str::contains("Mismatched Summary"));
 }
 
 #[test]
 fn test_issue_update_verbose_diff() {
-    // 1. Get issue (for old state) -> returns "Old Summary"
-    // 2. Update issue -> returns "New Summary"
-    let old_issue = serde_json::json!({
-        "id": "1-1",
-        "idReadable": "PROJ-123",
-        "summary": "Old Summary",
-        "project": { "id": "0-1", "shortName": "PROJ" },
-        "customFields": [],
-        "tags": [],
-        "created": 1640000000000i64,
-        "updated": 1640000000000i64
-    })
-    .to_string();
-
-    let new_issue = serde_json::json!({
-        "id": "1-1",
-        "idReadable": "PROJ-123",
-        "summary": "New Summary",
-        "project": { "id": "0-1", "shortName": "PROJ" },
-        "customFields": [],
-        "tags": [],
-        "created": 1640000000000i64,
-        "updated": 1640000000001i64
-    })
-    .to_string();
-
-    let server = MockHttp::sequence(vec![old_issue, new_issue.clone(), new_issue]);
+    let old_issue = yt_issue_json("1-1", "PROJ-123", "Old Summary", 1640000000000);
+    let new_issue = yt_issue_json("1-1", "PROJ-123", "New Summary", 1640000000001);
+    let server = start_yt_server(old_issue, new_issue.clone(), new_issue);
     let port = server.port();
     let home = temp_dir();
 
     track_in(&home)
         .args([
+            "-o",
+            "text",
             "issue",
             "update",
             "PROJ-123",
-            "--summary",
+            "--title",
             "New Summary",
             "--verbose",
         ])
         .env("TRACKER_TOKEN", "test-token")
-        .env("TRACKER_URL", format!("http://127.0.0.1:{}", port))
+        .env("TRACKER_URL", format!("http://127.0.0.1:{port}"))
         .assert()
         .success()
         .stdout(predicate::str::contains("--- Change Summary ---"))
-        .stdout(predicate::str::contains(
-            "Summary: Old Summary -> New Summary",
-        ));
+        .stdout(predicate::str::contains("Old Summary -> New Summary"));
 }
 
 /// A fake GitHub API for issue #42 of `o/r`: GET returns it in `initial_state`,
@@ -175,12 +155,14 @@ fn track_github(home: &Path, port: u16) -> assert_cmd::Command {
     cmd
 }
 
-/// Without --state, start/complete use the backend's own state names, so the
-/// update verifies cleanly instead of warning that "Done" came back "closed".
+/// Without --status, start/complete resolve to the backend's stage defaults
+/// (`open` / `closed`), verifying cleanly without false warnings.
 #[test]
 fn test_github_start_and_complete_default_to_open_and_closed() {
-    for (action, initial, expected) in [("complete", "open", "closed"), ("start", "closed", "open")]
-    {
+    for (action, initial, expected, expected_stage) in [
+        ("complete", "open", "closed", "done"),
+        ("start", "closed", "open", "todo"),
+    ] {
         let server = start_github_issue_server(initial, expected);
         let home = temp_dir();
 
@@ -188,7 +170,9 @@ fn test_github_start_and_complete_default_to_open_and_closed() {
             .args(["issue", action, "42"])
             .assert()
             .success()
-            .stdout(predicate::str::contains(format!("Status={expected}")))
+            .stdout(predicate::str::contains(format!(
+                "status: {expected} [{expected_stage}]"
+            )))
             .stderr(predicate::str::contains("Warning").not());
 
         let patch = server
@@ -217,7 +201,7 @@ fn test_state_verification_ignores_case() {
     let home = temp_dir();
 
     track_github(&home, server.port())
-        .args(["issue", "complete", "42", "--state", "Closed"])
+        .args(["issue", "complete", "42", "--status", "Closed"])
         .assert()
         .success()
         .stderr(predicate::str::contains("Warning").not());
@@ -233,7 +217,6 @@ fn test_state_verification_warns_when_state_did_not_change() {
         .args(["issue", "complete", "42"])
         .assert()
         .success()
-        .stderr(predicate::str::contains(
-            "Field 'Status': expected 'closed', got 'open'",
-        ));
+        .stderr(predicate::str::contains("⚠ Warning:"))
+        .stderr(predicate::str::contains("open"));
 }

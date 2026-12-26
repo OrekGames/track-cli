@@ -4,35 +4,18 @@
 //! This allows testing how GitHub Copilot performs on scenarios using the track CLI.
 //! Drives the interactive Q&A of the legacy `gh copilot suggest` command.
 
-use crate::runner::{CommandExecution, RunSetup, SessionResult};
+use crate::runner::{
+    CommandExecution, RunnerConfig, SessionResult, build_system_prompt, build_task_prompt,
+};
 use crate::subprocess::{StderrCapture, ensure_success, route_track_to_mock};
 use crate::tools::{find_track_binary, is_track_command, parse_track_args};
 use anyhow::{Context, Result};
 use colored::Colorize;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use tracker_mock::Scenario;
 
 /// Reply to a Copilot question that is not a command confirmation, to keep it going
 const CONTINUE_REPLY: &str = "Yes, please proceed with the track CLI command.";
-
-/// Copilot CLI operation mode
-#[derive(Debug, Clone, Copy)]
-pub enum CopilotMode {
-    /// Legacy gh copilot suggest mode (interactive Q&A)
-    Suggest,
-}
-
-/// Configuration for Copilot CLI invocation
-pub struct CopilotCliConfig {
-    pub scenario_path: PathBuf,
-    pub scenario: Scenario,
-    pub run: RunSetup,
-    pub max_turns: usize,
-    pub verbose: bool,
-    pub copilot_mode: CopilotMode,
-}
 
 /// A single interaction with Copilot CLI
 #[derive(Debug)]
@@ -49,24 +32,24 @@ struct InteractiveSession {
 }
 
 /// Run Copilot CLI against a scenario
-pub fn run_copilot_cli(config: &CopilotCliConfig) -> Result<SessionResult> {
-    // Build system prompt
-    let system_prompt = build_system_prompt(&config.scenario, &config.run.reference);
-
-    // Find track binary path
+pub fn run_copilot_cli(config: &RunnerConfig) -> Result<SessionResult> {
+    let system_prompt = format!(
+        "{}\n\n{}",
+        build_system_prompt(&config.scenario, &config.run.reference),
+        build_task_prompt(&config.scenario)
+    );
     let track_bin = find_track_binary();
 
     if config.verbose {
         println!("\n{}", "Starting Copilot CLI session...".cyan());
         println!("{}: {}", "Scenario".dimmed(), config.scenario.scenario.name);
-        println!("{}: {:?}", "Mode".dimmed(), config.copilot_mode);
         println!("{}: {}", "Max turns".dimmed(), config.max_turns);
         println!("{}: {}", "Track binary".dimmed(), track_bin);
         println!();
     }
 
-    // Build command
-    let mut cmd = build_copilot_command(config);
+    let mut cmd = Command::new("gh");
+    cmd.args(["copilot", "suggest"]);
     route_track_to_mock(
         &mut cmd,
         &config.scenario_path,
@@ -76,7 +59,6 @@ pub fn run_copilot_cli(config: &CopilotCliConfig) -> Result<SessionResult> {
 
     let interactions = run_session(cmd, &system_prompt, config.max_turns, config.verbose)?;
 
-    // Extract commands from interactions
     let commands_executed = extract_track_commands(&interactions);
     let turns_used = interactions.len();
 
@@ -96,51 +78,6 @@ pub fn run_copilot_cli(config: &CopilotCliConfig) -> Result<SessionResult> {
         commands_executed,
         prompt_bytes: system_prompt.len(),
     })
-}
-
-/// Build system prompt for Copilot CLI, with the run's `reference` material
-fn build_system_prompt(scenario: &Scenario, reference: &str) -> String {
-    let mut prompt = String::new();
-
-    prompt.push_str("# Evaluation Mode\n\n");
-    prompt.push_str(
-        "You are being evaluated on your ability to use the `track` CLI efficiently and correctly.\n\n",
-    );
-
-    prompt.push_str("## Constraints\n\n");
-    prompt.push_str("- You can ONLY use the `track` CLI\n");
-    prompt.push_str("- Minimize the number of commands you execute\n");
-    prompt.push_str("- Use `-o json` when you need to parse output programmatically\n\n");
-
-    prompt.push_str(reference);
-
-    if let Some(context) = &scenario.setup.context {
-        prompt.push_str("## Scenario Context\n\n");
-        prompt.push_str(context);
-        prompt.push_str("\n\n");
-    }
-
-    prompt.push_str("## Your Task\n\n");
-    prompt.push_str(&scenario.setup.prompt);
-    prompt.push_str("\n\n");
-
-    prompt.push_str(
-        "Complete this task using ONLY track CLI commands. When done, summarize what you did.\n",
-    );
-
-    prompt
-}
-
-/// Build the appropriate Copilot CLI command
-fn build_copilot_command(config: &CopilotCliConfig) -> Command {
-    match config.copilot_mode {
-        CopilotMode::Suggest => {
-            // Legacy: gh copilot suggest
-            let mut cmd = Command::new("gh");
-            cmd.args(["copilot", "suggest"]);
-            cmd
-        }
-    }
 }
 
 /// Spawn Copilot, run its interactive session, and reap the process

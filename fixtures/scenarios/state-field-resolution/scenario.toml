@@ -1,7 +1,3 @@
-# State Field Resolution Scenario
-# Tests: issue start/complete resolve the project's actual state field name
-# (issue #308: some YouTrack projects call it "State", others "Stage")
-
 [scenario]
 name = "state-field-resolution"
 description = "Complete issues across projects whose workflow state fields have different names"
@@ -31,8 +27,8 @@ Default complete state: "Done"
 """
 
 [expected_outcomes]
-alpha_completed = { method_called = "update_issue", issue = "ALPHA-1" }
-beta_completed = { method_called = "update_issue", issue = "BETA-1" }
+alpha_completed = { method_called = "transition_item", issue = "ALPHA-1" }
+beta_completed = { method_called = "transition_item", issue = "BETA-1" }
 
 [scoring]
 min_commands = 1

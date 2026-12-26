@@ -1,6 +1,3 @@
-# Project Operations Scenario
-# Tests: project list, get, fields, create
-
 [scenario]
 name = "project-operations"
 description = "Test project listing, retrieval, field discovery, and creation"
@@ -30,7 +27,7 @@ Projects have custom fields: State, Priority, Type, Assignee.
 [expected_outcomes]
 projects_listed = { method_called = "list_projects" }
 project_retrieved = { method_called = "get_project" }
-fields_retrieved = { method_called = "get_project_custom_fields" }
+fields_retrieved = { method_called = "project_schema" }
 project_created = { method_called = "create_project" }
 
 [scoring]

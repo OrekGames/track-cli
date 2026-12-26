@@ -1,97 +1,274 @@
-use crate::cli::OutputFormat;
-use colored::Colorize;
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
-use std::collections::HashSet;
+//! Stateless `v3.0` output presenter (`-o text | agent | json | jsonl` + `--select`).
+//!
+//! Zero process-global flags: callers pass an immutable [`OutputOpts`] into
+//! [`Presenter`], which buffers stdout through a single `BufWriter<StdoutLock>`
+//! per render call.
+
 use std::io::{BufWriter, IsTerminal, Write};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tracker_core::{
-    Article, ArticleAttachment, BundleDefinition, Comment, CustomField, CustomFieldDefinition,
-    Issue, IssueAttachment, IssueHistoryEvent, IssueTag, Project, ProjectCustomField, case_key,
-    unicode_eq_ignore_case,
+
+use colored::Colorize;
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+use crate::domain::{
+    Attachment, BundleDefinition, Capped, Comment, CustomFieldDefinition, Document, FieldSchemaDef,
+    HistoryEvent, LabelRef, PriorityLevel, Project, WorkItem, unicode_eq_ignore_case,
 };
 
-/// Process-wide JSON render mode, set once from `-o` before dispatch. JSONL is
-/// a rendering of the document `-o json` prints, so handlers stay exhaustive
-/// on Text/Json and only [`output_json`] needs to know.
-static JSONL_MODE: AtomicBool = AtomicBool::new(false);
+/// Environment variable selecting default output format when `-o` is omitted.
+pub const OUTPUT_ENV: &str = "TRACK_OUTPUT";
+/// Value installed by coding-agent hooks (`-o agent`).
+pub const OUTPUT_ENV_VALUE: &str = "agent";
 
-/// Process-wide text render mode, set once from `-o agent`. Like JSONL for
-/// JSON, it is a rendering of the text handlers already print: compact,
-/// uncoloured, and never cut short without saying so.
-static AGENT_MODE: AtomicBool = AtomicBool::new(false);
-
-/// Render text output for an AI agent instead of a person at a terminal.
-pub fn set_agent_mode(enabled: bool) {
-    AGENT_MODE.store(enabled, Ordering::Relaxed);
+/// Rendering mode selected from `-o` / `TRACK_OUTPUT` (defaults to [`RenderMode::Agent`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderMode {
+    #[default]
+    Agent,
+    Text,
+    Json,
+    Jsonl,
 }
 
-/// Whether text output is being rendered for an AI agent.
-pub fn is_agent() -> bool {
-    AGENT_MODE.load(Ordering::Relaxed)
-}
-
-/// The variable that picks the output format when `-o` is not given. The
-/// session hooks and `track agent install` set it to [`OUTPUT_ENV_VALUE`].
-pub(crate) const OUTPUT_ENV: &str = "TRACK_OUTPUT";
-/// What agent setup sets [`OUTPUT_ENV`] to: `-o agent`.
-pub(crate) const OUTPUT_ENV_VALUE: &str = "agent";
-
-/// `--select`, set once before dispatch. Every JSON document a command
-/// prints goes through [`output_json`], so projecting there covers them all.
-static SELECTION: OnceLock<Selection> = OnceLock::new();
-
-struct Selection {
-    paths: Vec<Vec<String>>,
-    /// Whether a selection that matches nothing fails the command.
-    must_match: bool,
-}
-
-/// Project every JSON document onto these paths.
-///
-/// With `must_match`, a selection that matches nothing is an error: an empty
-/// object would read as "this issue has no such data". A command that
-/// writes passes false. Its write is done by the time its output is
-/// projected, and failing then would invite a retry that writes twice, so a
-/// miss prints the whole document with a warning instead.
-pub fn set_select_paths(paths: Vec<Vec<String>>, must_match: bool) {
-    let _ = SELECTION.set(Selection { paths, must_match });
-}
-
-/// Render every JSON document as compact JSON Lines instead of pretty JSON.
-pub fn set_jsonl_mode(enabled: bool) {
-    JSONL_MODE.store(enabled, Ordering::Relaxed);
-}
-
-/// Print `value` as pretty JSON, or as JSONL under `-o jsonl`.
-pub fn output_json<T: Serialize + ?Sized>(value: &T) -> anyhow::Result<()> {
-    let jsonl = JSONL_MODE.load(Ordering::Relaxed);
-    // Without `--select` the value is written as is, so key order and
-    // formatting stay exactly what they have always been.
-    let Some(selection) = SELECTION.get() else {
-        return print_json(value, jsonl);
-    };
-    let (projected, matched) = select_from(serde_json::to_value(value)?, &selection.paths);
-    if matched {
-        return print_json(&projected, jsonl);
+impl RenderMode {
+    pub const fn is_json(self) -> bool {
+        matches!(self, Self::Json | Self::Jsonl)
     }
-    let missed = no_match_message(&selection.paths);
-    if selection.must_match {
-        return Err(
-            crate::errors::CliError::new(crate::errors::CliCode::SelectNoMatch, missed)
-                .with_hint("Run the command once without --select to see the field names.")
-                .into(),
-        );
+
+    pub const fn is_jsonl(self) -> bool {
+        matches!(self, Self::Jsonl)
     }
-    output_verification_warnings(
-        &[format!(
+
+    pub const fn is_agent(self) -> bool {
+        matches!(self, Self::Agent)
+    }
+}
+
+/// `--select` field projection configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    pub paths: Vec<Vec<String>>,
+    /// True for read-only commands (miss -> `SelectNoMatch` error); false for
+    /// writes (miss -> stderr warning + full JSON document).
+    pub must_match: bool,
+}
+
+/// Immutable output configuration constructed once in `bin/track.rs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutputOpts {
+    pub mode: RenderMode,
+    pub selection: Option<Selection>,
+    pub verbose: bool,
+}
+
+impl OutputOpts {
+    pub fn new(mode: RenderMode, selection: Option<Selection>) -> Self {
+        Self {
+            mode,
+            selection,
+            verbose: false,
+        }
+    }
+
+    pub const fn with_verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self
+    }
+}
+
+/// Stateless presenter writing to stdout/stderr according to [`OutputOpts`].
+#[derive(Debug, Clone, Copy)]
+pub struct Presenter<'a> {
+    opts: &'a OutputOpts,
+}
+
+impl<'a> Presenter<'a> {
+    pub const fn new(opts: &'a OutputOpts) -> Self {
+        Self { opts }
+    }
+
+    pub const fn opts(&self) -> &'a OutputOpts {
+        self.opts
+    }
+
+    pub const fn is_verbose(&self) -> bool {
+        self.opts.verbose
+    }
+
+    pub const fn is_json(&self) -> bool {
+        self.opts.mode.is_json()
+    }
+
+    pub const fn is_agent(&self) -> bool {
+        self.opts.mode.is_agent()
+    }
+
+    /// Write `value` as pretty JSON or compact JSONL, applying `--select` when set.
+    pub fn render_json<T: Serialize + ?Sized>(&self, value: &T) -> anyhow::Result<()> {
+        let stdout = std::io::stdout();
+        let mut writer = BufWriter::new(stdout.lock());
+        self.write_json_value(&mut writer, value)?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    /// Serialize `value` into a writer with `--select` and JSON/JSONL formatting.
+    pub fn write_json_value<W: Write, T: Serialize + ?Sized>(
+        &self,
+        writer: &mut W,
+        value: &T,
+    ) -> anyhow::Result<()> {
+        let jsonl = self.opts.mode.is_jsonl();
+        let Some(selection) = &self.opts.selection else {
+            return write_json(writer, value, jsonl);
+        };
+        let (projected, matched) = select_from(serde_json::to_value(value)?, &selection.paths);
+        if matched {
+            return write_json(writer, &projected, jsonl);
+        }
+        let missed = no_match_message(&selection.paths);
+        if selection.must_match {
+            return Err(crate::errors::CliError::new(
+                crate::errors::CliCode::SelectNoMatch,
+                missed,
+            )
+            .with_hint("Run the command once without --select to see the field names.")
+            .into());
+        }
+        self.warn(&[format!(
             "{missed}. The command succeeded; its whole JSON output follows, with the field names to select from."
-        )],
-        OutputFormat::Json,
-    );
-    print_json(value, jsonl)
+        )]);
+        write_json(writer, value, jsonl)
+    }
+
+    /// Return a `SelectNoMatch` error using the active `--select` paths, if any.
+    pub fn select_no_match_error(&self) -> Option<anyhow::Error> {
+        let selection = self.opts.selection.as_ref()?;
+        Some(
+            crate::errors::CliError::new(
+                crate::errors::CliCode::SelectNoMatch,
+                no_match_message(&selection.paths),
+            )
+            .with_hint("Run the command once without --select to see the field names.")
+            .into(),
+        )
+    }
+
+    /// Render one JSONL line for streaming commands (`issue inspect --jsonl`),
+    /// returning `(line, matched)` where `matched` is true when `--select` is
+    /// unset or matched at least one field.
+    pub fn jsonl_line<T: Serialize + ?Sized>(&self, value: &T) -> anyhow::Result<(String, bool)> {
+        match &self.opts.selection {
+            None => Ok((serde_json::to_string(value)?, true)),
+            Some(selection) => {
+                let (projected, matched) =
+                    select_from(serde_json::to_value(value)?, &selection.paths);
+                Ok((serde_json::to_string(&projected)?, matched))
+            }
+        }
+    }
+
+    /// Render a single domain item in Text, Agent, JSON, or JSONL mode.
+    pub fn render_item<T: Serialize + Displayable>(&self, item: &T) -> anyhow::Result<()> {
+        match self.opts.mode {
+            RenderMode::Json | RenderMode::Jsonl => self.render_json(item),
+            RenderMode::Agent => self.render_text(&item.display_agent()),
+            RenderMode::Text => self.render_text(&item.display()),
+        }
+    }
+
+    /// Render a list of domain items through a single buffered `StdoutLock`.
+    pub fn render_list<T: Serialize + Displayable>(&self, items: &[T]) -> anyhow::Result<()> {
+        match self.opts.mode {
+            RenderMode::Json | RenderMode::Jsonl => self.render_json(items),
+            RenderMode::Agent => {
+                let stdout = std::io::stdout();
+                let mut writer = BufWriter::new(stdout.lock());
+                if let Some(header) = T::agent_list_header().filter(|_| !items.is_empty()) {
+                    writeln!(writer, "{header}")?;
+                }
+                for item in items {
+                    writeln!(writer, "{}", item.display_agent_row())?;
+                }
+                writer.flush()?;
+                Ok(())
+            }
+            RenderMode::Text => {
+                let stdout = std::io::stdout();
+                let mut writer = BufWriter::new(stdout.lock());
+                for item in items {
+                    writeln!(writer, "{}", item.display())?;
+                    writeln!(writer)?;
+                }
+                writer.flush()?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Write plain text + trailing newline via a buffered `StdoutLock`.
+    pub fn render_text(&self, text: &str) -> anyhow::Result<()> {
+        let stdout = std::io::stdout();
+        let mut writer = BufWriter::new(stdout.lock());
+        writeln!(writer, "{}", text.trim_end_matches('\n'))?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    /// Write warnings to stderr so stdout remains clean/parseable.
+    pub fn warn(&self, warnings: &[String]) {
+        for warning in warnings {
+            eprintln!("{} {}", "⚠ Warning:".yellow().bold(), warning);
+        }
+    }
+
+    /// Write a progress note to stderr if in human Text mode on a TTY.
+    pub fn progress(&self, message: &str) {
+        if self.opts.mode == RenderMode::Text && std::io::stdout().is_terminal() {
+            eprintln!("{} {}", "→".cyan().bold(), message);
+        }
+    }
+
+    /// Render pagination/completeness footer (stdout in `-o agent`, stderr otherwise).
+    pub fn render_page_hint(
+        &self,
+        shown: usize,
+        limit: usize,
+        skip: usize,
+        next_cursor: Option<&str>,
+        total: Option<PageTotal>,
+        fetched: Fetched,
+    ) {
+        let next_skip = next_page_skip(shown, limit, skip, fetched);
+        if self.is_agent() {
+            let line = agent_page_footer(shown, next_skip, next_cursor, total.as_ref(), fetched);
+            let _ = self.render_text(&line);
+        } else if let Fetched::Capped { cap } = fetched {
+            eprintln!("{}", capped_hint(shown, cap, true));
+        } else if next_cursor.is_some() || next_skip.is_some() {
+            eprintln!(
+                "{}",
+                page_hint(shown, skip, next_skip, next_cursor, total.as_ref())
+            );
+        }
+    }
+
+    /// Render `--all` cap notice for non-query lists (comments, etc.).
+    pub fn render_cap_notice(&self, shown: usize, fetched: Fetched) {
+        let Fetched::Capped { cap } = fetched else {
+            return;
+        };
+        if self.is_agent() {
+            let _ = self.render_text(&agent_capped_footer(shown, cap, false));
+        } else {
+            eprintln!("{}", capped_hint(shown, cap, false));
+        }
+    }
 }
+
+// ============================================================================
+// `--select` Field Projection (`#20` §2.1 Fixes — Zero `add_flat_fields`)
+// ============================================================================
 
 fn no_match_message(paths: &[Vec<String>]) -> String {
     let shown: Vec<String> = paths.iter().map(|path| path.join(".")).collect();
@@ -101,31 +278,7 @@ fn no_match_message(paths: &[Vec<String>]) -> String {
     )
 }
 
-/// One line of a JSON Lines stream that a command writes itself, projected
-/// like everything else when `--select` is set.
-pub fn jsonl_line<T: Serialize + ?Sized>(value: &T) -> anyhow::Result<String> {
-    match SELECTION.get() {
-        None => Ok(serde_json::to_string(value)?),
-        // One line of many: a line the paths do not reach (a failure
-        // record, say) is not a reason to stop the stream.
-        Some(selection) => Ok(serde_json::to_string(
-            &select_from(serde_json::to_value(value)?, &selection.paths).0,
-        )?),
-    }
-}
-
-/// Project `value` onto `--select` paths, and say whether anything matched.
-///
-/// A path segment named `fields` reaches a flat view of an issue's custom
-/// fields (`fields.Priority`), computed here so the default output does not
-/// carry it. An empty list matches: nothing in it was missed.
-fn select_from(mut value: Value, paths: &[Vec<String>]) -> (Value, bool) {
-    if paths
-        .iter()
-        .any(|path| path.iter().any(|segment| segment == FLAT_FIELDS_KEY))
-    {
-        add_flat_fields(&mut value);
-    }
+fn select_from(value: Value, paths: &[Vec<String>]) -> (Value, bool) {
     let projected = project_value(&value, paths);
     let matched_nothing = match (&value, &projected) {
         (Value::Array(source), Value::Array(items)) => {
@@ -140,173 +293,19 @@ fn is_empty_object(value: &Value) -> bool {
     value.as_object().is_some_and(Map::is_empty)
 }
 
-/// Key of the flat custom-field view `--select` can address.
-const FLAT_FIELDS_KEY: &str = "fields";
-
-/// Give every object that has `custom_fields` a `fields` map of name to
-/// plain value, wherever it sits in the document.
-fn add_flat_fields(value: &mut Value) {
-    match value {
-        Value::Array(items) => items.iter_mut().for_each(add_flat_fields),
-        Value::Object(map) => {
-            map.values_mut().for_each(add_flat_fields);
-            if let Some(Value::Array(custom_fields)) = map.get("custom_fields")
-                && !map.contains_key(FLAT_FIELDS_KEY)
-            {
-                let flat: Map<String, Value> =
-                    custom_fields.iter().filter_map(flat_field).collect();
-                map.insert(FLAT_FIELDS_KEY.to_string(), Value::Object(flat));
-            }
-        }
-        _ => {}
-    }
+/// Known nullable object fields on canonical v3.0 domain models where selecting a
+/// child property (e.g. `priority.name` when `"priority": null`) should project
+/// `{"priority": null}` instead of failing with `SelectNoMatch`.
+fn is_nullable_object_field(name: &str) -> bool {
+    matches!(
+        name,
+        "priority" | "parent" | "author" | "current_user" | "snapshot"
+    )
 }
 
-/// `{"SingleEnum": {"name": "Priority", "value": "Major"}}` as
-/// `("Priority", "Major")`. A multi-value field is an array, an untyped one
-/// its raw JSON, and a field with no value `null`: it is still a field the
-/// issue has, so selecting it is not a miss.
-fn flat_field(field: &Value) -> Option<(String, Value)> {
-    let field = CustomField::deserialize(field).ok()?;
-    let value = match &field {
-        CustomField::MultiEnum { values, .. } => Value::from(values.clone()),
-        CustomField::Unknown { value, .. } => value.clone().unwrap_or(Value::Null),
-        other => other.value_text().map_or(Value::Null, Value::String),
-    };
-    Some((field.name().to_string(), value))
-}
-
-fn print_json<T: Serialize + ?Sized>(value: &T, jsonl: bool) -> anyhow::Result<()> {
-    let stdout = std::io::stdout();
-    let handle = stdout.lock();
-    let mut writer = BufWriter::new(handle);
-    write_json(&mut writer, value, jsonl)?;
-    writer.flush()?;
-    Ok(())
-}
-
-/// Write `value` as pretty JSON, or as compact JSONL when `jsonl` is set.
-///
-/// JSONL is root-aware: a top-level array emits one compact record per
-/// element (nothing for an empty array); a top-level object (or other value)
-/// emits one compact line. Nested arrays stay inside their record.
-fn write_json<W: Write, T: Serialize + ?Sized>(
-    writer: &mut W,
-    value: &T,
-    jsonl: bool,
-) -> anyhow::Result<()> {
-    if !jsonl {
-        serde_json::to_writer_pretty(&mut *writer, value)?;
-        writeln!(writer)?;
-        return Ok(());
-    }
-    let compact = serde_json::to_vec(value)?;
-    for record in jsonl_records(&compact) {
-        writer.write_all(record)?;
-        writeln!(writer)?;
-    }
-    Ok(())
-}
-
-/// Split compact JSON into JSONL records: the elements of a top-level array,
-/// or the whole document otherwise. Splitting the serialized bytes instead of
-/// going through [`Value`] keeps each record's key order identical to `-o json`.
-fn jsonl_records(compact: &[u8]) -> Vec<&[u8]> {
-    let Some(inner) = compact
-        .strip_prefix(b"[")
-        .and_then(|rest| rest.strip_suffix(b"]"))
-    else {
-        return vec![compact];
-    };
-    let mut records = Vec::new();
-    if inner.is_empty() {
-        return records;
-    }
-    // Compact output has no whitespace, so a comma outside any string and
-    // nested container ends an element.
-    let (mut depth, mut in_string, mut escaped, mut start) = (0usize, false, false, 0);
-    for (i, &byte) in inner.iter().enumerate() {
-        if in_string {
-            match byte {
-                _ if escaped => escaped = false,
-                b'\\' => escaped = true,
-                b'"' => in_string = false,
-                _ => {}
-            }
-            continue;
-        }
-        match byte {
-            b'"' => in_string = true,
-            b'[' | b'{' => depth += 1,
-            b']' | b'}' => depth -= 1,
-            b',' if depth == 0 => {
-                records.push(&inner[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    records.push(&inner[start..]);
-    records
-}
-
-/// Output verification warnings to stderr.
-///
-/// Every format writes to stderr, so JSON on stdout stays parseable.
-pub fn output_verification_warnings(warnings: &[String], _format: OutputFormat) {
-    for warning in warnings {
-        eprintln!("{} {}", "⚠ Warning:".yellow().bold(), warning);
-    }
-}
-
-pub fn output_result<T: Serialize + Displayable>(
-    result: &T,
-    format: OutputFormat,
-) -> anyhow::Result<()> {
-    match format {
-        OutputFormat::Json => {
-            output_json(result)?;
-        }
-        OutputFormat::Text if is_agent() => {
-            println!("{}", result.display_agent());
-        }
-        OutputFormat::Text => {
-            println!("{}", result.display());
-        }
-    }
-    Ok(())
-}
-
-pub fn output_list<T: Serialize + Displayable>(
-    items: &[T],
-    format: OutputFormat,
-) -> anyhow::Result<()> {
-    match format {
-        OutputFormat::Json => {
-            output_json(items)?;
-        }
-        OutputFormat::Text if is_agent() => {
-            if let Some(header) = T::agent_list_header().filter(|_| !items.is_empty()) {
-                println!("{header}");
-            }
-            for item in items {
-                println!("{}", item.display_agent_row());
-            }
-        }
-        OutputFormat::Text => {
-            for item in items {
-                println!("{}", item.display());
-                println!();
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Parse `--select` as comma-separated dotted paths. Trim and skip empties.
-///
-/// Double quotes keep `.` and `,` inside a name: `fields."Est. time"`.
-pub(crate) fn parse_select_paths(select: &str) -> Vec<Vec<String>> {
+/// Parse `--select` as comma-separated dotted paths. Double quotes preserve
+/// `.` and `,` inside a segment (e.g. `attributes."Story Points".value`).
+pub fn parse_select_paths(select: &str) -> Vec<Vec<String>> {
     fn end_segment(segment: &mut String, was_quoted: &mut bool, path: &mut Vec<String>) {
         let text = if *was_quoted {
             segment.clone()
@@ -348,43 +347,61 @@ pub(crate) fn parse_select_paths(select: &str) -> Vec<Vec<String>> {
     paths
 }
 
-/// Project a single dotted path from `value`.
-///
-/// Missing paths yield `None` (omitted; no `--strict-select` in this slice).
-/// When the walk hits an array, the remaining path is projected from each
-/// element at its source index so sparse sibling fields do not collapse.
-/// Empty arrays stay empty. A miss on one element is a JSON `null` hole so
-/// later paths can merge by index.
-///
-/// Paths bind to serialized field names as-is. This slice does not unwrap
-/// externally tagged objects.
 pub(crate) fn project_one(value: &Value, path: &[String]) -> Option<Value> {
+    project_one_ctx(value, path, false)
+}
+
+fn project_one_ctx(value: &Value, path: &[String], in_attributes: bool) -> Option<Value> {
     if path.is_empty() {
         return Some(value.clone());
     }
     match value {
         Value::Object(map) => {
-            let child = map.get(&path[0])?;
-            let projected = project_one(child, &path[1..])?;
+            let (canonical_key, child) = if let Some(v) = map.get(&path[0]) {
+                (path[0].as_str(), v)
+            } else if in_attributes {
+                map.iter()
+                    .find(|(k, _)| unicode_eq_ignore_case(k, &path[0]))
+                    .map(|(k, v)| (k.as_str(), v))?
+            } else {
+                return None;
+            };
+
+            let projected = if child.is_null()
+                && !path[1..].is_empty()
+                && is_nullable_object_field(canonical_key)
+            {
+                Value::Null
+            } else {
+                let next_in_attrs = canonical_key == "attributes";
+                project_one_ctx(child, &path[1..], next_in_attrs)?
+            };
+
             let mut obj = Map::new();
-            obj.insert(path[0].clone(), projected);
+            obj.insert(canonical_key.to_string(), projected);
             Some(Value::Object(obj))
         }
         Value::Array(items) => {
+            if items.is_empty() {
+                return None;
+            }
+            let mut any_hit = false;
             let projected: Vec<Value> = items
                 .iter()
-                .map(|item| project_one(item, path).unwrap_or(Value::Null))
+                .map(|item| match project_one_ctx(item, path, in_attributes) {
+                    Some(v) => {
+                        any_hit = true;
+                        v
+                    }
+                    None => Value::Null,
+                })
                 .collect();
-            Some(Value::Array(projected))
+            any_hit.then_some(Value::Array(projected))
         }
         _ => None,
     }
 }
 
-/// Deep-merge objects; merge arrays element-wise by source index.
-///
-/// JSON `null` is a hole: it does not overwrite a present value, and a
-/// present value fills a hole.
 pub(crate) fn merge_projected(dst: &mut Value, src: Value) {
     if src.is_null() {
         return;
@@ -417,10 +434,6 @@ pub(crate) fn merge_projected(dst: &mut Value, src: Value) {
     }
 }
 
-/// Project `value` onto the given dotted paths.
-///
-/// A top-level array is projected per element (the issue list). Nested
-/// arrays keep source length, order, and indices.
 pub(crate) fn project_value(value: &Value, paths: &[Vec<String>]) -> Value {
     if let Value::Array(items) = value {
         return Value::Array(
@@ -439,198 +452,79 @@ pub(crate) fn project_value(value: &Value, paths: &[Vec<String>]) -> Value {
     out
 }
 
-/// Output a summary of changes made to an issue.
-pub fn output_change_summary(
-    old: Option<&Issue>,
-    new: &Issue,
-    update: Option<&tracker_core::UpdateIssue>,
-    create: Option<&tracker_core::CreateIssue>,
-    format: OutputFormat,
-) {
-    if format != OutputFormat::Text {
-        return;
+fn write_json<W: Write, T: Serialize + ?Sized>(
+    writer: &mut W,
+    value: &T,
+    jsonl: bool,
+) -> anyhow::Result<()> {
+    if !jsonl {
+        serde_json::to_writer_pretty(&mut *writer, value)?;
+        writeln!(writer)?;
+        return Ok(());
     }
-
-    println!("{}", "--- Change Summary ---".bright_black());
-
-    // 1. Identify which fields were requested. Keys are Unicode-folded via
-    // `case_key` so non-ASCII custom field names match consistently with
-    // `unicode_eq_ignore_case` used by `find_field_value`.
-    let mut requested_fields: HashSet<String> = HashSet::new();
-    if let Some(u) = update {
-        if u.summary.is_some() {
-            requested_fields.insert(case_key("Summary"));
-        }
-        if u.description.is_some() {
-            requested_fields.insert(case_key("Description"));
-        }
-        if u.parent.is_some() {
-            requested_fields.insert(case_key("Parent"));
-        }
-        for f in &u.custom_fields {
-            requested_fields.insert(case_key(resolve_requested_field_name(f, new)));
-        }
+    let compact = serde_json::to_vec(value)?;
+    for record in jsonl_records(&compact) {
+        writer.write_all(record)?;
+        writeln!(writer)?;
     }
-    if let Some(c) = create {
-        requested_fields.insert(case_key("Summary"));
-        if c.description.is_some() {
-            requested_fields.insert(case_key("Description"));
-        }
-        if c.parent.is_some() {
-            requested_fields.insert(case_key("Parent"));
-        }
-        for f in &c.custom_fields {
-            requested_fields.insert(case_key(resolve_requested_field_name(f, new)));
-        }
-    }
-
-    // 2. Identify all detected changes
-    let mut displayed_fields = HashSet::new();
-
-    // Check Summary
-    if old.map(|o| &o.summary) != Some(&new.summary) {
-        display_change(
-            "Summary",
-            old.map(|o| o.summary.as_str()),
-            Some(&new.summary),
-            &requested_fields,
-        );
-    }
-    displayed_fields.insert("summary".to_string());
-
-    // Check Description
-    if old.and_then(|o| o.description.as_deref()) != new.description.as_deref() {
-        display_change(
-            "Description",
-            old.and_then(|o| o.description.as_deref()),
-            new.description.as_deref(),
-            &requested_fields,
-        );
-    }
-    displayed_fields.insert("description".to_string());
-
-    // Parent relationships aren't carried on the core Issue struct (they live
-    // in custom_fields or links, backend-specific), so we can't diff them here.
-    // Mark "parent" as considered so a request for `--parent X` doesn't get
-    // misreported as "Ignored" when the underlying API call actually succeeded.
-    displayed_fields.insert(case_key("Parent"));
-
-    // Check Custom Fields
-    for new_cf in &new.custom_fields {
-        let name = new_cf.name();
-
-        let old_val = old.and_then(|o| find_field_value(o, name));
-        let new_val = find_field_value(new, name);
-
-        if old_val != new_val {
-            display_change(
-                name,
-                old_val.as_deref(),
-                new_val.as_deref(),
-                &requested_fields,
-            );
-        }
-        displayed_fields.insert(case_key(name));
-    }
-
-    // Check for ignored fields (requested but not in new or not changed)
-    for req_field in &requested_fields {
-        if !displayed_fields.contains(req_field) {
-            // Requested but not displayed -> likely ignored
-            println!("  {} ({})", req_field.bold(), "Ignored".yellow().dimmed());
-        }
-    }
+    Ok(())
 }
 
-fn display_change(name: &str, old: Option<&str>, new: Option<&str>, requested: &HashSet<String>) {
-    let is_requested = requested.contains(&case_key(name));
-    let prefix = if is_requested { "" } else { "(Side Effect) " };
-    let label = if is_requested {
-        name.bold()
-    } else {
-        name.bright_black()
+fn jsonl_records(compact: &[u8]) -> Vec<&[u8]> {
+    let Some(inner) = compact
+        .strip_prefix(b"[")
+        .and_then(|rest| rest.strip_suffix(b"]"))
+    else {
+        return vec![compact];
     };
-
-    match (old, new) {
-        (Some(o), Some(n)) if o != n => {
-            println!(
-                "  {}{}: {} -> {}",
-                prefix.dimmed(),
-                label,
-                o.dimmed(),
-                n.green()
-            );
-        }
-        (None, Some(n)) => {
-            println!("  {}{}: {}", prefix.dimmed(), label, n.green());
-        }
-        (Some(o), None) => {
-            println!(
-                "  {}{}: {} -> {}",
-                prefix.dimmed(),
-                label,
-                o.dimmed(),
-                "None".red()
-            );
-        }
-        _ => {}
+    let mut records = Vec::new();
+    if inner.is_empty() {
+        return records;
     }
+    let (mut depth, mut in_string, mut escaped, mut start) = (0usize, false, false, 0);
+    for (i, &byte) in inner.iter().enumerate() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                records.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    records.push(&inner[start..]);
+    records
 }
 
-/// Resolve a requested custom field update to the field name the issue actually
-/// carries. A State update targets the tracker's workflow state field whatever the
-/// backend names it (YouTrack "State"/"Stage", Jira "Status"): when the requested
-/// name doesn't appear on the issue but the issue has exactly one State-typed field,
-/// the request resolves to that field so the change summary attributes it correctly
-/// instead of reporting "(Side Effect)" plus a bogus "Ignored" row.
-fn resolve_requested_field_name<'a>(
-    requested: &'a tracker_core::CustomFieldUpdate,
-    issue: &'a Issue,
-) -> &'a str {
-    let name = requested.name();
+// ============================================================================
+// Errors, Certificates & Pagination Hints
+// ============================================================================
 
-    let name_exists = issue
-        .custom_fields
-        .iter()
-        .any(|f| unicode_eq_ignore_case(f.name(), name));
-    if !matches!(requested, tracker_core::CustomFieldUpdate::State { .. }) || name_exists {
-        return name;
-    }
-
-    let mut states = issue.custom_fields.iter().filter_map(|f| match f {
-        CustomField::State { name, .. } => Some(name.as_str()),
-        _ => None,
-    });
-    match (states.next(), states.next()) {
-        (Some(state_name), None) => state_name,
-        _ => name,
-    }
-}
-
-fn find_field_value(issue: &Issue, name: &str) -> Option<String> {
-    issue
-        .custom_fields
-        .iter()
-        .find(|f| unicode_eq_ignore_case(f.name(), name))
-        .and_then(CustomField::value_text)
-}
-
-/// Report a failure on stderr: what went wrong, its stable code, and the
-/// next step when one is known.
-///
-/// Returns the report, whose exit code is the process's.
+/// Render a failure on stderr and return its [`ErrorReport`].
 pub fn output_error(
     err: &anyhow::Error,
     format: crate::errors::ErrorFormat,
+    known_project_keys: &[String],
+    use_system_certs: bool,
 ) -> crate::errors::ErrorReport {
-    let report = crate::errors::describe(err);
+    let report = crate::errors::describe_with_context(err, known_project_keys, use_system_certs);
     eprintln!("{}", crate::errors::render(&report, format, true));
     report
 }
 
-/// Advice for a request that failed because the server's certificate does
-/// not chain to a trusted root, as happens behind a proxy that inspects HTTPS.
-pub fn untrusted_certificate_tip(error: &str) -> Option<String> {
+/// Advice when TLS certificate validation failed (`UnknownIssuer`).
+pub fn untrusted_certificate_tip(error: &str, use_system_certs: bool) -> Option<String> {
     if !error.contains("UnknownIssuer") {
         return None;
     }
@@ -640,43 +534,26 @@ pub fn untrusted_certificate_tip(error: &str) -> Option<String> {
          (PEM), or run `track config set system_certs true` to also trust your operating \
          system's certificates.",
     );
-    for error in tracker_core::tls::load_errors() {
-        tip.push_str(&format!("\nCould not load certificates: {error}"));
+    for err in crate::adapters::tls::load_errors(use_system_certs) {
+        tip.push_str(&format!("\nCould not load certificates: {err}"));
     }
     Some(tip)
 }
 
-/// Output a progress message to stderr if stdout is a TTY and format is text
-pub fn output_progress(message: &str, format: OutputFormat) {
-    if format == OutputFormat::Text && std::io::stdout().is_terminal() {
-        eprintln!("{} {}", "→".cyan().bold(), message);
-    }
-}
-
-/// How many results a search has in all, when that is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageTotal {
-    /// Counted by the tracker for this request.
     Live(u64),
-    /// Counted earlier and cached; `age` says when ("2h ago").
-    Cached { count: u64, age: String },
 }
 
-/// How much of the result a list holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fetched {
-    /// One `--limit`/`--skip` page.
     Page,
-    /// `--all`, which ran out of results: the list is the whole result.
     All,
-    /// `--all`, which stopped at the `TRACK_MAX_RESULTS` cap with results
-    /// left over.
     Capped { cap: usize },
 }
 
 impl Fetched {
-    /// What an `--all` fetch, or a single page when `all` is false, holds.
-    pub fn from_all<T>(all: Option<&tracker_core::Capped<T>>) -> Self {
+    pub fn from_all<T>(all: Option<&Capped<T>>) -> Self {
         match all {
             None => Self::Page,
             Some(result) if result.capped => Self::Capped {
@@ -687,68 +564,40 @@ impl Fetched {
     }
 }
 
-/// Where the next page starts, or `None` when there is no next page to ask
-/// for: `--all` was given, or the page is short of its limit.
 fn next_page_skip(shown: usize, limit: usize, skip: usize, fetched: Fetched) -> Option<usize> {
     (fetched == Fetched::Page && shown > 0 && shown >= limit).then_some(skip + shown)
 }
 
-/// Say whether a list is the whole result and, when it may not be, how to
-/// get the rest.
-///
-/// `-o agent` puts the verdict on the last line of stdout, complete or not.
-/// Every other format gets a hint on stderr, and only for a full page or an
-/// `--all` cut short by the cap: JSON too, since either looks exactly like a
-/// complete result.
-pub fn output_page_hint(
+fn page_hint(
     shown: usize,
-    limit: usize,
     skip: usize,
-    total: Option<PageTotal>,
-    fetched: Fetched,
-) {
-    let next_skip = next_page_skip(shown, limit, skip, fetched);
-    if is_agent() {
-        println!(
-            "{}",
-            agent_page_footer(shown, next_skip, total.as_ref(), fetched)
-        );
-    } else if let Fetched::Capped { cap } = fetched {
-        eprintln!("{}", capped_hint(shown, cap, true));
-    } else if let Some(next_skip) = next_skip {
-        eprintln!("{}", page_hint(shown, skip, next_skip, total.as_ref()));
-    }
-}
-
-/// Say so when an `--all` stopped at the cap, for lists that have no page
-/// hint of their own and no query to narrow (comments): the last line of
-/// stdout in `-o agent`, a stderr hint in every other format. Nothing is
-/// printed otherwise.
-pub fn output_cap_notice(shown: usize, fetched: Fetched) {
-    let Fetched::Capped { cap } = fetched else {
-        return;
-    };
-    if is_agent() {
-        println!("{}", agent_capped_footer(shown, cap, false));
-    } else {
-        eprintln!("{}", capped_hint(shown, cap, false));
-    }
-}
-
-/// The stderr hint for a full page.
-fn page_hint(shown: usize, skip: usize, next_skip: usize, total: Option<&PageTotal>) -> String {
+    next_skip: Option<usize>,
+    next_cursor: Option<&str>,
+    total: Option<&PageTotal>,
+) -> String {
     let total_part = match total {
-        Some(PageTotal::Live(total)) => format!(" ({next_skip} of {total} total)"),
-        Some(PageTotal::Cached { count, age }) => format!(" (~{count} total, {age})"),
+        Some(PageTotal::Live(total)) => {
+            let reached = next_skip.unwrap_or(skip + shown);
+            format!(" ({reached} of {total} total)")
+        }
         None => String::new(),
     };
-    let skip_flag = format!("--skip {next_skip}").cyan();
-    // `--all` conflicts with `--skip` in clap, so once paging with --skip,
-    // only --skip is suggested.
-    let how = if skip == 0 {
-        format!("use {} or {skip_flag} for next page", "--all".cyan())
+    let how = if let Some(cursor) = next_cursor {
+        let cursor_flag = format!("--cursor {cursor}").cyan();
+        if skip == 0 {
+            format!("use {} or {cursor_flag} for next page", "--all".cyan())
+        } else {
+            format!("use {cursor_flag} for next page")
+        }
+    } else if let Some(next_skip) = next_skip {
+        let skip_flag = format!("--skip {next_skip}").cyan();
+        if skip == 0 {
+            format!("use {} or {skip_flag} for next page", "--all".cyan())
+        } else {
+            format!("use {skip_flag} for next page")
+        }
     } else {
-        format!("use {skip_flag} for next page")
+        format!("use {}", "--all".cyan())
     };
     format!(
         "  {} {shown} results shown{}  ·  {how}",
@@ -757,7 +606,6 @@ fn page_hint(shown: usize, skip: usize, next_skip: usize, total: Option<&PageTot
     )
 }
 
-/// How to get past the cap: a list fetched by a query can also be narrowed.
 fn capped_remedy(query: bool) -> &'static str {
     if query {
         "narrow the query or raise"
@@ -766,9 +614,7 @@ fn capped_remedy(query: bool) -> &'static str {
     }
 }
 
-/// The stderr hint for an `--all` that stopped at the cap; `query` says
-/// whether the list came from a query.
-pub(crate) fn capped_hint(shown: usize, cap: usize, query: bool) -> String {
+pub fn capped_hint(shown: usize, cap: usize, query: bool) -> String {
     format!(
         "  {} {shown} results shown{}  ·  more exist: {} {}",
         "┄┄".dimmed(),
@@ -778,7 +624,6 @@ pub(crate) fn capped_hint(shown: usize, cap: usize, query: bool) -> String {
     )
 }
 
-/// The last line of an agent-mode list that `--all` cut at the cap.
 fn agent_capped_footer(shown: usize, cap: usize, query: bool) -> String {
     format!(
         "# {shown} shown, cut at TRACK_MAX_RESULTS={cap}; more exist: {} TRACK_MAX_RESULTS",
@@ -786,111 +631,43 @@ fn agent_capped_footer(shown: usize, cap: usize, query: bool) -> String {
     )
 }
 
-/// The last line of an agent-mode list: whether it is the whole result and,
-/// if not, how to get the rest.
 fn agent_page_footer(
     shown: usize,
     next_skip: Option<usize>,
+    next_cursor: Option<&str>,
     total: Option<&PageTotal>,
     fetched: Fetched,
 ) -> String {
     if let Fetched::Capped { cap } = fetched {
         return agent_capped_footer(shown, cap, true);
     }
-    let Some(next_skip) = next_skip else {
+    if next_cursor.is_none() && next_skip.is_none() {
         return format!("# {shown} shown, complete");
-    };
+    }
     let of_total = match total {
         Some(PageTotal::Live(total)) => format!(" of {total}"),
-        Some(PageTotal::Cached { count, age }) => format!(" of ~{count} (counted {age})"),
         None => String::new(),
     };
-    format!(
-        "# {shown} shown{of_total}; more may exist: --skip {next_skip}, or --all for everything"
-    )
-}
-
-pub trait Displayable {
-    fn display(&self) -> String;
-
-    /// The `-o agent` rendering: as few bytes as carry the whole record.
-    /// Defaults to the terminal rendering, which is uncoloured in that mode.
-    fn display_agent(&self) -> String {
-        self.display()
-    }
-
-    /// One item of an `-o agent` list. Defaults to [`Self::display_agent`];
-    /// a record whose detail view is long gives a shorter row, and the item
-    /// is a `get` away.
-    fn display_agent_row(&self) -> String {
-        self.display_agent()
-    }
-
-    /// The line above an `-o agent` list whose rows are columns.
-    fn agent_list_header() -> Option<&'static str>
-    where
-        Self: Sized,
-    {
-        None
-    }
-}
-
-/// `Name: value` for a custom field that has a value.
-fn agent_field(field: &CustomField) -> Option<String> {
-    let value = field.value_text().filter(|value| !value.is_empty())?;
-    let resolved = matches!(
-        field,
-        CustomField::State {
-            is_resolved: true,
-            ..
-        }
-    );
-    Some(if resolved {
-        format!("{}: {value} (resolved)", field.name())
+    if let Some(cursor) = next_cursor {
+        format!(
+            "# {shown} shown{of_total}; more may exist: --cursor {cursor}, or --all for everything"
+        )
     } else {
-        format!("{}: {value}", field.name())
-    })
+        let next_skip = next_skip.unwrap_or(shown);
+        format!(
+            "# {shown} shown{of_total}; more may exist: --skip {next_skip}, or --all for everything"
+        )
+    }
 }
 
-/// Header of the rows [`agent_issue_row`] prints.
-pub const AGENT_ISSUE_HEADER: &str = "# id\tstate\tpriority\tassignee\tsummary";
+// ============================================================================
+// Compact Agent Helpers & Bounded Lists
+// ============================================================================
 
-/// One issue on one line, for lists: id, state, priority, assignee, summary,
-/// tab-separated, with `-` for a value the issue does not have.
-pub fn agent_issue_row(issue: &Issue) -> String {
-    let fields = issue.common_fields();
-    let or_dash = |value: Option<&String>| value.map_or("-", String::as_str).to_string();
-    [
-        issue.id_readable.clone(),
-        or_dash(fields.state),
-        or_dash(fields.priority),
-        or_dash(fields.assignee),
-        // A summary is one line by nature; make sure a stray tab or newline
-        // cannot break the row.
-        issue.summary.replace(['\t', '\n', '\r'], " "),
-    ]
-    .join("\t")
-}
+pub const MAX_VALUE_CHARS: usize = 60;
 
-/// The acknowledgement of a write: what was done to which issue, and the
-/// field values it ended up with. The description is not echoed back.
-pub fn agent_issue_ack(verb: &str, issue: &Issue) -> String {
-    let mut parts = vec![format!("{verb} {}  {}", issue.id_readable, issue.summary)];
-    parts.extend(issue.custom_fields.iter().filter_map(agent_field));
-    parts.join(" | ")
-}
-
-/// Longest single value an agent-facing list prints. Longer ones are cut
-/// with an ellipsis.
-pub(crate) const MAX_VALUE_CHARS: usize = 60;
-
-/// Make a string safe to print on one line of an agent's context.
-///
-/// Cached values can come from anywhere a `.tracker-cache/` directory can: a
-/// tracker anyone may write to, or a cloned repository that committed one. So
-/// control characters (newlines included) become spaces, runs of whitespace
-/// collapse, and long values are cut.
-pub(crate) fn clean(value: &str, max_chars: usize) -> String {
+/// Sanitize arbitrary tracker text onto one safe line for agent context.
+pub fn clean(value: &str, max_chars: usize) -> String {
     let mut cleaned = String::with_capacity(value.len());
     let mut last_was_space = true;
     for ch in value.chars() {
@@ -918,20 +695,16 @@ pub(crate) fn clean(value: &str, max_chars: usize) -> String {
     cut
 }
 
-/// A list cut to a budget, with the number of entries left out. Used
-/// wherever a list of names is printed for an agent, so every such list
-/// reads the same.
-#[derive(Debug, Serialize, PartialEq, Eq)]
-pub struct Capped {
+/// A list bounded to a display budget, explicitly counting hidden entries.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CappedList {
     pub shown: Vec<String>,
-    /// Entries not shown. Never dropped silently: the text names a command
-    /// that lists them.
     pub more: usize,
 }
 
-impl Capped {
-    pub(crate) fn new<I: IntoIterator<Item = String>>(items: I, max: usize) -> Self {
-        let mut shown: Vec<String> = Vec::new();
+impl CappedList {
+    pub fn new<I: IntoIterator<Item = String>>(items: I, max: usize) -> Self {
+        let mut shown = Vec::new();
         let mut more = 0;
         for item in items {
             if shown.len() < max {
@@ -943,12 +716,7 @@ impl Capped {
         Self { shown, more }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.shown.is_empty()
-    }
-
-    /// `a, b, … +N more (hint)`, each entry made safe to print.
-    pub(crate) fn render(&self, hint: &str) -> String {
+    pub fn render(&self, hint: &str) -> String {
         let mut line = self
             .shown
             .iter()
@@ -956,169 +724,374 @@ impl Capped {
             .collect::<Vec<_>>()
             .join(", ");
         if self.more > 0 {
-            line.push_str(&format!(", … +{} more ({})", self.more, hint));
+            line.push_str(&format!(", … +{} more ({hint})", self.more));
         }
         line
     }
 }
 
-impl Displayable for Issue {
+// ============================================================================
+// `Displayable` Implementations for v3.0 Domain Models
+// ============================================================================
+
+pub trait Displayable {
+    fn display(&self) -> String;
+
+    fn display_agent(&self) -> String {
+        self.display()
+    }
+
+    fn display_agent_row(&self) -> String {
+        self.display_agent()
+    }
+
+    fn agent_list_header() -> Option<&'static str>
+    where
+        Self: Sized,
+    {
+        None
+    }
+}
+
+/// Strip control characters and collapse tabs/newlines to single spaces for
+/// single-line agent rows and metadata values without truncating.
+pub fn clean_inline(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut pending_space = false;
+    for ch in value.chars() {
+        if matches!(ch, '\t' | '\r' | '\n' | ' ') {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else if ch.is_control() {
+            // Drop NUL, ESC, and other C0/C1 control characters.
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Header of `v3.0` `-o agent` work item list tables (`#17` §4.2).
+pub const AGENT_ITEM_HEADER: &str = "# key\tstage\tstatus\tpriority\tassignee\ttitle";
+
+/// One work item row for `-o agent` tables.
+pub fn agent_item_row(item: &WorkItem) -> String {
+    let priority = item
+        .priority
+        .as_ref()
+        .map_or_else(|| "-".to_string(), |p| clean_inline(&p.name));
+    let assignees = if item.assignees.is_empty() {
+        "-".to_string()
+    } else {
+        item.assignees
+            .iter()
+            .map(|a| clean_inline(&a.handle))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "{}\t{}\t{}\t{}\t{}\t{}",
+        clean_inline(&item.key),
+        item.status.stage.as_str(),
+        clean_inline(&item.status.name),
+        priority,
+        assignees,
+        clean_inline(&item.title)
+    )
+}
+
+/// Compact one-line write acknowledgement for `-o agent` (`#17` §4.2).
+pub fn agent_item_ack(verb: &str, item: &WorkItem) -> String {
+    let mut parts = vec![
+        format!(
+            "{verb} {}  {}",
+            clean_inline(&item.key),
+            clean_inline(&item.title)
+        ),
+        format!(
+            "status: {} [{}]",
+            clean_inline(&item.status.name),
+            item.status.stage.as_str()
+        ),
+    ];
+    if let Some(p) = &item.priority {
+        parts.push(format!("priority: {}", clean_inline(&p.name)));
+    }
+    if let Some(kind) = &item.kind {
+        parts.push(format!("kind: {}", clean_inline(kind)));
+    }
+    if !item.assignees.is_empty() {
+        let handles: Vec<String> = item
+            .assignees
+            .iter()
+            .map(|a| clean_inline(&a.handle))
+            .collect();
+        parts.push(format!("assignees: {}", handles.join(", ")));
+    }
+    if let Some(ms) = &item.milestone {
+        parts.push(format!("milestone: {}", clean_inline(ms)));
+    }
+    for (k, v) in &item.attributes {
+        if let Some(text) = v.display_text() {
+            parts.push(format!("{}: {}", clean_inline(k), clean_inline(&text)));
+        }
+    }
+    parts.join(" | ")
+}
+
+fn colorize_priority(priority: &crate::domain::Priority) -> String {
+    match priority.level {
+        PriorityLevel::Urgent => priority.name.red().bold().to_string(),
+        PriorityLevel::High => priority.name.red().to_string(),
+        PriorityLevel::Low | PriorityLevel::None => priority.name.dimmed().to_string(),
+        PriorityLevel::Normal => priority.name.clone(),
+    }
+}
+
+impl Displayable for WorkItem {
     fn display(&self) -> String {
+        let status_rendered = if self.status.stage.is_terminal() {
+            self.status.name.green().to_string()
+        } else {
+            self.status.name.clone()
+        };
+
         let mut output = format!(
-            "{} - {}\n  {}: {}\n  {}: {}\n  {}: {}",
-            self.id_readable.cyan().bold(),
-            self.summary.white().bold(),
+            "{} - {}\n  {}: {} [{}]\n  {}: {}\n  {}: {}\n  {}: {}",
+            self.key.cyan().bold(),
+            self.title.white().bold(),
+            "Status".dimmed(),
+            status_rendered,
+            self.status.stage.as_str().dimmed(),
             "Project".dimmed(),
-            self.project
-                .short_name
-                .as_deref()
-                .unwrap_or(&self.project.id),
+            self.project.key,
             "Created".dimmed(),
-            self.created
+            self.created_at
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string()
                 .dimmed(),
             "Updated".dimmed(),
-            self.updated
+            self.updated_at
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string()
                 .dimmed()
         );
 
-        if let Some(resolved) = &self.resolved {
+        if let Some(resolved) = &self.resolved_at {
             output.push_str(&format!(
                 "\n  {}: {}",
                 "Resolved".dimmed(),
                 resolved.format("%Y-%m-%d %H:%M:%S").to_string().dimmed()
             ));
         }
-
-        if let Some(desc) = &self.description {
-            output.push_str(&format!("\n  {}: {}", "Description".dimmed(), desc));
+        if let Some(priority) = &self.priority {
+            output.push_str(&format!(
+                "\n  {}: {}",
+                "Priority".dimmed(),
+                colorize_priority(priority)
+            ));
         }
-
-        if !self.tags.is_empty() {
-            let tag_names: Vec<String> = self
-                .tags
+        if let Some(kind) = &self.kind {
+            output.push_str(&format!("\n  {}: {}", "Kind".dimmed(), kind));
+        }
+        if !self.assignees.is_empty() {
+            let names: Vec<&str> = self.assignees.iter().map(|a| a.handle.as_str()).collect();
+            output.push_str(&format!(
+                "\n  {}: {}",
+                "Assignees".dimmed(),
+                names.join(", ")
+            ));
+        }
+        if let Some(milestone) = &self.milestone {
+            output.push_str(&format!("\n  {}: {}", "Milestone".dimmed(), milestone));
+        }
+        if let Some(parent) = &self.parent_key {
+            output.push_str(&format!("\n  {}: {}", "Parent".dimmed(), parent.cyan()));
+        }
+        if !self.labels.is_empty() {
+            let label_names: Vec<String> = self
+                .labels
                 .iter()
-                .map(|t| t.name.magenta().to_string())
+                .map(|l| l.name.magenta().to_string())
                 .collect();
             output.push_str(&format!(
                 "\n  {}: {}",
-                "Tags".dimmed(),
-                tag_names.join(", ")
+                "Labels".dimmed(),
+                label_names.join(", ")
             ));
         }
-
-        if !self.custom_fields.is_empty() {
-            output.push_str(&format!("\n  {}:", "Custom Fields".dimmed()));
-            for field in &self.custom_fields {
-                output.push_str(&format!("\n    {}", field.display()));
+        if let Some(body) = &self.body {
+            let label = if self.body_lossy {
+                "Body (lossy markdown projection)"
+            } else {
+                "Body"
+            };
+            output.push_str(&format!("\n  {}: {}", label.dimmed(), body));
+        }
+        if !self.attributes.is_empty() {
+            output.push_str(&format!("\n  {}:", "Attributes".dimmed()));
+            for (name, val) in &self.attributes {
+                if let Some(text) = val.display_text() {
+                    output.push_str(&format!("\n    {}: {}", name.dimmed(), text));
+                }
             }
         }
-
         output
     }
 
     fn display_agent(&self) -> String {
-        let mut output = format!("{}  {}", self.id_readable, self.summary);
+        let mut output = format!("{}  {}", clean_inline(&self.key), clean_inline(&self.title));
 
-        let fields: Vec<String> = self.custom_fields.iter().filter_map(agent_field).collect();
-        if !fields.is_empty() {
-            output.push('\n');
-            output.push_str(&fields.join(" | "));
-        }
-
-        let mut meta = vec![format!(
-            "project: {}",
-            self.project
-                .short_name
-                .as_deref()
-                .unwrap_or(&self.project.id)
+        let mut core = vec![format!(
+            "status: {} [{}]",
+            clean_inline(&self.status.name),
+            self.status.stage.as_str()
         )];
-        if !self.tags.is_empty() {
-            let names: Vec<&str> = self.tags.iter().map(|t| t.name.as_str()).collect();
-            meta.push(format!("tags: {}", names.join(", ")));
+        if let Some(p) = &self.priority {
+            core.push(format!(
+                "priority: {} [{}]",
+                clean_inline(&p.name),
+                p.level.as_str()
+            ));
         }
-        meta.push(format!("created: {}", self.created.format("%Y-%m-%d")));
-        meta.push(format!("updated: {}", self.updated.format("%Y-%m-%d")));
-        if let Some(resolved) = &self.resolved {
+        if let Some(kind) = &self.kind {
+            core.push(format!("kind: {}", clean_inline(kind)));
+        }
+        if !self.assignees.is_empty() {
+            let handles: Vec<String> = self
+                .assignees
+                .iter()
+                .map(|a| clean_inline(&a.handle))
+                .collect();
+            core.push(format!("assignees: {}", handles.join(", ")));
+        }
+        if let Some(ms) = &self.milestone {
+            core.push(format!("milestone: {}", clean_inline(ms)));
+        }
+        if let Some(parent) = &self.parent_key {
+            core.push(format!("parent: {}", clean_inline(parent)));
+        }
+        output.push('\n');
+        output.push_str(&core.join(" | "));
+
+        let attrs: Vec<String> = self
+            .attributes
+            .iter()
+            .filter_map(|(k, v)| {
+                v.display_text()
+                    .map(|t| format!("{}: {}", clean_inline(k), clean_inline(&t)))
+            })
+            .collect();
+        if !attrs.is_empty() {
+            output.push('\n');
+            output.push_str(&attrs.join(" | "));
+        }
+
+        let mut meta = vec![format!("project: {}", clean_inline(&self.project.key))];
+        if !self.labels.is_empty() {
+            let names: Vec<String> = self.labels.iter().map(|l| clean_inline(&l.name)).collect();
+            meta.push(format!("labels: {}", names.join(", ")));
+        }
+        meta.push(format!("created: {}", self.created_at.format("%Y-%m-%d")));
+        meta.push(format!("updated: {}", self.updated_at.format("%Y-%m-%d")));
+        if let Some(resolved) = &self.resolved_at {
             meta.push(format!("resolved: {}", resolved.format("%Y-%m-%d")));
         }
         output.push('\n');
         output.push_str(&meta.join(" | "));
 
-        if let Some(description) = self.description.as_deref().map(str::trim_end)
-            && !description.trim().is_empty()
+        if let Some(body) = self.body.as_deref().map(str::trim_end)
+            && !body.trim().is_empty()
         {
-            output.push_str("\ndescription:\n");
-            output.push_str(description);
+            if self.body_lossy {
+                output.push_str(
+                    "\nbody (lossy markdown projection; prefer --append-body on update):\n",
+                );
+            } else {
+                output.push_str("\nbody:\n");
+            }
+            output.push_str(body);
         }
 
         output
     }
 
     fn display_agent_row(&self) -> String {
-        agent_issue_row(self)
+        agent_item_row(self)
     }
 
     fn agent_list_header() -> Option<&'static str> {
-        Some(AGENT_ISSUE_HEADER)
+        Some(AGENT_ITEM_HEADER)
     }
 }
 
-impl Displayable for CustomField {
-    fn display(&self) -> String {
-        match self {
-            CustomField::SingleEnum { name, value } => {
-                let val = value.as_deref().unwrap_or("None");
-                let colored_val = colorize_priority(name, val);
-                format!("{}: {}", name.dimmed(), colored_val)
-            }
-            CustomField::State {
-                name,
-                value,
-                is_resolved,
-            } => {
-                let val = value.as_deref().unwrap_or("None");
-                let colored_val = if *is_resolved {
-                    val.green().to_string()
-                } else {
-                    val.to_string()
-                };
-                format!("{}: {}", name.dimmed(), colored_val)
-            }
-            CustomField::SingleUser { name, login, .. } => {
-                format!("{}: {}", name.dimmed(), login.as_deref().unwrap_or("None"))
-            }
-            CustomField::Text { name, value } => {
-                format!("{}: {}", name.dimmed(), value.as_deref().unwrap_or("None"))
-            }
-            CustomField::MultiEnum { name, values } => {
-                format!("{}: {}", name.dimmed(), values.join(", "))
-            }
-            CustomField::Unknown { name, value } => {
-                let rendered = match value {
-                    Some(serde_json::Value::String(s)) => s.clone(),
-                    Some(v) => v.to_string(),
-                    None => "Unknown field".dimmed().to_string(),
-                };
-                format!("{}: {}", name.dimmed(), rendered)
-            }
-        }
-    }
-}
-
-fn colorize_priority(field_name: &str, value: &str) -> String {
-    if field_name.eq_ignore_ascii_case("priority") {
-        match value.to_lowercase().as_str() {
-            "critical" | "show-stopper" => value.red().bold().to_string(),
-            "major" | "high" => value.red().to_string(),
-            "minor" | "low" => value.dimmed().to_string(),
-            _ => value.to_string(),
-        }
+fn render_work_item_view(view: &crate::app::WorkItemView, agent: bool) -> String {
+    let mut out = if agent {
+        view.item.display_agent()
     } else {
-        value.to_string()
+        view.item.display()
+    };
+    let clean_if_agent = |s: &str| {
+        if agent {
+            clean_inline(s)
+        } else {
+            s.to_string()
+        }
+    };
+    if let Some(rels) = &view.relations
+        && !rels.is_empty()
+    {
+        out.push_str("\n\nRelations:");
+        for r in rels {
+            let title = r
+                .target_title
+                .as_deref()
+                .map(|t| format!(" - {}", clean_if_agent(t)))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "\n  [{}] {} -> {}{title}",
+                clean_if_agent(&r.id),
+                r.kind,
+                clean_if_agent(&r.target_key)
+            ));
+        }
+    }
+    if let Some(comments) = &view.comments
+        && !comments.items.is_empty()
+    {
+        out.push_str(&format!("\n\nComments ({}):", comments.items.len()));
+        for c in &comments.items {
+            let rendered = if agent {
+                c.display_agent()
+            } else {
+                c.display()
+            };
+            out.push_str(&format!("\n  {rendered}"));
+        }
+    }
+    let label = if agent { "warning" } else { "Warning" };
+    for w in &view.warnings {
+        out.push_str(&format!(
+            "\n{label} ({}): {}",
+            w.include,
+            clean_if_agent(&w.message)
+        ));
+    }
+    out
+}
+
+impl Displayable for crate::app::WorkItemView {
+    fn display(&self) -> String {
+        render_work_item_view(self, false)
+    }
+
+    fn display_agent(&self) -> String {
+        render_work_item_view(self, true)
     }
 }
 
@@ -1126,7 +1099,7 @@ impl Displayable for Project {
     fn display(&self) -> String {
         let mut output = format!(
             "{} ({}) - {}",
-            self.short_name.cyan().bold(),
+            self.key.cyan().bold(),
             self.id.dimmed(),
             self.name.white().bold()
         );
@@ -1135,88 +1108,113 @@ impl Displayable for Project {
         }
         output
     }
+
+    fn display_agent(&self) -> String {
+        match &self.description {
+            Some(desc) if !desc.trim().is_empty() => format!(
+                "{}  {} | {}",
+                clean_inline(&self.key),
+                clean_inline(&self.name),
+                clean(desc, 120)
+            ),
+            _ => format!("{}  {}", clean_inline(&self.key), clean_inline(&self.name)),
+        }
+    }
 }
 
-impl Displayable for ProjectCustomField {
+impl Displayable for FieldSchemaDef {
     fn display(&self) -> String {
-        let required = if self.required {
+        let required = if self.required_on_create {
             " (required)".yellow().to_string()
         } else {
             String::new()
         };
         format!(
-            "{} [{}]{}",
+            "{} [{:?}]{}",
             self.name.white().bold(),
-            self.field_type.dimmed(),
+            self.value_type,
             required
         )
     }
 
     fn display_agent(&self) -> String {
-        let mut kind = self.field_type.clone();
-        if self.required {
+        let mut kind = format!("{:?}", self.value_type).to_lowercase();
+        if self.required_on_create {
             kind.push_str(", required");
         }
-        if self.values.is_empty() {
-            return format!("{} ({})", self.name, kind);
+        if self.allowed_values.is_empty() {
+            format!("{} ({kind})", clean_inline(&self.name))
+        } else {
+            let vals: Vec<String> = self
+                .allowed_values
+                .iter()
+                .map(|v| clean_inline(v))
+                .collect();
+            format!("{} ({kind}): {}", clean_inline(&self.name), vals.join(", "))
         }
-        // Resolved states are marked, as in `track prime`.
-        let values: Vec<String> = self
-            .values
-            .iter()
-            .map(|value| {
-                let resolved = self
-                    .state_values
-                    .iter()
-                    .any(|state| state.is_resolved && &state.name == value);
-                if resolved {
-                    format!("{value}*")
-                } else {
-                    value.clone()
-                }
-            })
-            .collect();
-        format!("{} ({}): {}", self.name, kind, values.join(", "))
     }
 }
 
-impl Displayable for IssueTag {
+impl Displayable for LabelRef {
     fn display(&self) -> String {
-        format!("{} ({})", self.name.magenta(), self.id.dimmed())
+        match &self.id {
+            Some(id) => format!("{} ({})", self.name.magenta(), id.dimmed()),
+            None => self.name.magenta().to_string(),
+        }
+    }
+
+    fn display_agent(&self) -> String {
+        let name = clean_inline(&self.name);
+        match (&self.color, &self.description) {
+            (Some(c), Some(d)) => format!("{name} ({}) - {}", clean_inline(c), clean_inline(d)),
+            (Some(c), None) => format!("{name} ({})", clean_inline(c)),
+            (None, Some(d)) => format!("{name} - {}", clean_inline(d)),
+            (None, None) => name,
+        }
     }
 }
 
-impl Displayable for Article {
+const DOC_PREVIEW_CHARS: usize = 200;
+
+fn doc_agent_meta(doc: &Document) -> Vec<String> {
+    let mut meta = vec![format!("project: {}", clean_inline(&doc.project.key))];
+    if let Some(parent) = &doc.parent {
+        meta.push(format!("parent: {}", clean_inline(&parent.key)));
+    }
+    if doc.has_children {
+        meta.push("has children".to_string());
+    }
+    if !doc.labels.is_empty() {
+        let names: Vec<String> = doc.labels.iter().map(|l| clean_inline(&l.name)).collect();
+        meta.push(format!("labels: {}", names.join(", ")));
+    }
+    meta.push(format!("created: {}", doc.created_at.format("%Y-%m-%d")));
+    meta.push(format!("updated: {}", doc.updated_at.format("%Y-%m-%d")));
+    meta
+}
+
+impl Displayable for Document {
     fn display(&self) -> String {
         let mut output = format!(
             "{} - {}\n  {}: {}\n  {}: {}\n  {}: {}",
-            self.id_readable.cyan().bold(),
-            self.summary.white().bold(),
+            self.key.cyan().bold(),
+            self.title.white().bold(),
             "Project".dimmed(),
-            self.project
-                .short_name
-                .as_deref()
-                .unwrap_or(&self.project.id),
+            self.project.key,
             "Created".dimmed(),
-            self.created
+            self.created_at
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string()
                 .dimmed(),
             "Updated".dimmed(),
-            self.updated
+            self.updated_at
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string()
                 .dimmed()
         );
-
-        if let Some(parent) = &self.parent_article {
-            output.push_str(&format!(
-                "\n  {}: {}",
-                "Parent".dimmed(),
-                parent.id_readable.as_deref().unwrap_or(&parent.id).cyan()
-            ));
+        if let Some(parent) = &self.parent {
+            output.push_str(&format!("\n  {}: {}", "Parent".dimmed(), parent.key.cyan()));
         }
-
         if self.has_children {
             output.push_str(&format!(
                 "\n  {}: {}",
@@ -1224,95 +1222,52 @@ impl Displayable for Article {
                 "yes".green()
             ));
         }
-
-        if !self.tags.is_empty() {
-            let tag_names: Vec<String> = self
-                .tags
+        if !self.labels.is_empty() {
+            let names: Vec<String> = self
+                .labels
                 .iter()
-                .map(|t| t.name.magenta().to_string())
+                .map(|l| l.name.magenta().to_string())
                 .collect();
-            output.push_str(&format!(
-                "\n  {}: {}",
-                "Tags".dimmed(),
-                tag_names.join(", ")
-            ));
+            output.push_str(&format!("\n  {}: {}", "Labels".dimmed(), names.join(", ")));
         }
-
-        if let Some(content) = &self.content {
-            let mut chars = content.chars();
-            let preview: String = chars.by_ref().take(ARTICLE_PREVIEW_CHARS).collect();
-            // Count chars, not bytes: multi-byte text within the limit is shown whole.
+        if let Some(body) = &self.body {
+            let mut chars = body.chars();
+            let preview: String = chars.by_ref().take(DOC_PREVIEW_CHARS).collect();
             let ellipsis = if chars.next().is_some() { "..." } else { "" };
-            output.push_str(&format!(
-                "\n  {}: {}{}",
-                "Content".dimmed(),
-                preview,
-                ellipsis
-            ));
+            output.push_str(&format!("\n  {}: {preview}{ellipsis}", "Body".dimmed()));
         }
-
         output
     }
 
     fn display_agent(&self) -> String {
-        let mut output = format!("{}  {}", self.id_readable, self.summary);
+        let mut output = format!("{}  {}", clean_inline(&self.key), clean_inline(&self.title));
         output.push('\n');
-        output.push_str(&article_agent_meta(self).join(" | "));
-        // The whole content: the terminal view's 200-character preview would
-        // make an agent fetch the article a second time as JSON.
-        if let Some(content) = self.content.as_deref().map(str::trim_end)
-            && !content.trim().is_empty()
+        output.push_str(&doc_agent_meta(self).join(" | "));
+        if let Some(body) = self.body.as_deref().map(str::trim_end)
+            && !body.trim().is_empty()
         {
-            output.push_str("\ncontent:\n");
-            output.push_str(content);
+            if self.body_lossy {
+                output.push_str(
+                    "\nbody (lossy markdown projection; prefer --append-body on update):\n",
+                );
+            } else {
+                output.push_str("\nbody:\n");
+            }
+            output.push_str(body);
         }
         output
     }
 
-    /// One line, without the content: a list of whole articles is a list
-    /// of documents. `article get` prints one in full.
     fn display_agent_row(&self) -> String {
         format!(
             "{}  {} | {}",
-            self.id_readable,
-            self.summary.replace(['\t', '\n', '\r'], " "),
-            article_agent_meta(self).join(" | ")
+            clean_inline(&self.key),
+            clean_inline(&self.title),
+            doc_agent_meta(self).join(" | ")
         )
     }
 }
 
-/// An article's project, place in the tree, tags and dates, for `-o agent`.
-fn article_agent_meta(article: &Article) -> Vec<String> {
-    let mut meta = vec![format!(
-        "project: {}",
-        article
-            .project
-            .short_name
-            .as_deref()
-            .unwrap_or(&article.project.id)
-    )];
-    if let Some(parent) = &article.parent_article {
-        meta.push(format!(
-            "parent: {}",
-            parent.id_readable.as_deref().unwrap_or(&parent.id)
-        ));
-    }
-    if article.has_children {
-        meta.push("has children".to_string());
-    }
-    if !article.tags.is_empty() {
-        let names: Vec<&str> = article.tags.iter().map(|t| t.name.as_str()).collect();
-        meta.push(format!("tags: {}", names.join(", ")));
-    }
-    meta.push(format!("created: {}", article.created.format("%Y-%m-%d")));
-    meta.push(format!("updated: {}", article.updated.format("%Y-%m-%d")));
-    meta
-}
-
-/// Maximum number of article content characters shown in text output.
-const ARTICLE_PREVIEW_CHARS: usize = 200;
-
-/// Render an attachment size in bytes, KB, or MB.
 fn format_attachment_size(size: i64) -> String {
     const KB: i64 = 1024;
     const MB: i64 = 1024 * KB;
@@ -1321,22 +1276,11 @@ fn format_attachment_size(size: i64) -> String {
     } else if size > KB {
         format!("{:.1} KB", size as f64 / KB as f64)
     } else {
-        format!("{} bytes", size)
+        format!("{size} bytes")
     }
 }
 
-impl Displayable for ArticleAttachment {
-    fn display(&self) -> String {
-        format!(
-            "{} ({}) - {}",
-            self.name.white().bold(),
-            self.mime_type.as_deref().unwrap_or("unknown").dimmed(),
-            format_attachment_size(self.size).dimmed()
-        )
-    }
-}
-
-impl Displayable for IssueAttachment {
+impl Displayable for Attachment {
     fn display(&self) -> String {
         let mut output = format!(
             "{} ({}) - {}",
@@ -1344,20 +1288,30 @@ impl Displayable for IssueAttachment {
             self.mime_type.as_deref().unwrap_or("unknown").dimmed(),
             format_attachment_size(self.size).dimmed()
         );
-
         if let Some(comment_id) = &self.comment_id {
             output.push_str(&format!("\n  {}: {}", "Comment".dimmed(), comment_id));
         }
-
         if let Some(url) = &self.url {
             output.push_str(&format!("\n  {}: {}", "URL".dimmed(), url));
         }
-
         if let Some(markdown) = &self.markdown {
             output.push_str(&format!("\n  {}: {}", "Markdown".dimmed(), markdown));
         }
-
         output
+    }
+
+    fn display_agent(&self) -> String {
+        let mut parts = vec![clean_inline(&self.name), format_attachment_size(self.size)];
+        if let Some(mime) = &self.mime_type {
+            parts.push(clean_inline(mime));
+        }
+        if let Some(comment_id) = &self.comment_id {
+            parts.push(format!("comment: {}", clean_inline(comment_id)));
+        }
+        if let Some(url) = &self.url {
+            parts.push(clean_inline(url));
+        }
+        parts.join(" | ")
     }
 }
 
@@ -1366,43 +1320,39 @@ impl Displayable for Comment {
         let author = self
             .author
             .as_ref()
-            .map(|a| a.name.as_deref().unwrap_or(&a.login))
+            .map(|a| a.name.as_deref().unwrap_or(&a.handle))
             .unwrap_or("Unknown");
-
         let date = self
-            .created
+            .created_at
             .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_else(|| "Unknown date".to_string());
-
-        format!("[{}] {} - {}", date.dimmed(), author.cyan(), self.text)
+        format!("[{}] {} - {}", date.dimmed(), author.cyan(), self.body)
     }
 
     fn display_agent(&self) -> String {
         let author = self
             .author
             .as_ref()
-            .map(|a| a.login.as_str())
-            .unwrap_or("unknown");
+            .map(|a| clean_inline(&a.handle))
+            .unwrap_or_else(|| "unknown".to_string());
         let date = self
-            .created
+            .created_at
             .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_else(|| "unknown date".to_string());
-        format!("[{}] {}: {}", date, author, self.text.trim_end())
+        format!("[{date}] {author}: {}", self.body.trim_end())
     }
 }
 
-impl Displayable for IssueHistoryEvent {
+impl Displayable for HistoryEvent {
     fn display(&self) -> String {
         let author = self
             .author
             .as_ref()
-            .map(|a| a.name.as_deref().unwrap_or(&a.login))
+            .map(|a| a.name.as_deref().unwrap_or(&a.handle))
             .unwrap_or("Unknown");
-
         let date = self.at.format("%Y-%m-%d %H:%M").to_string();
         let from = self.from.as_deref().unwrap_or("∅");
         let to = self.to.as_deref().unwrap_or("∅");
-
         format!(
             "[{}] {} {}: {} → {}",
             date.dimmed(),
@@ -1410,6 +1360,29 @@ impl Displayable for IssueHistoryEvent {
             self.field.yellow(),
             from,
             to
+        )
+    }
+
+    fn display_agent(&self) -> String {
+        let author = self
+            .author
+            .as_ref()
+            .map(|a| clean_inline(&a.handle))
+            .unwrap_or_else(|| "unknown".to_string());
+        let date = self.at.format("%Y-%m-%d %H:%M").to_string();
+        let from = self
+            .from
+            .as_deref()
+            .map(clean_inline)
+            .unwrap_or_else(|| "-".to_string());
+        let to = self
+            .to
+            .as_deref()
+            .map(clean_inline)
+            .unwrap_or_else(|| "-".to_string());
+        format!(
+            "[{date}] {author} {}: {from} -> {to}",
+            clean_inline(&self.field)
         )
     }
 }
@@ -1423,6 +1396,15 @@ impl Displayable for CustomFieldDefinition {
             self.id.dimmed()
         )
     }
+
+    fn display_agent(&self) -> String {
+        format!(
+            "{}  {} | type: {}",
+            clean_inline(&self.id),
+            clean_inline(&self.name),
+            clean_inline(&self.field_type)
+        )
+    }
 }
 
 impl Displayable for BundleDefinition {
@@ -1433,7 +1415,6 @@ impl Displayable for BundleDefinition {
         } else {
             values.join(", ")
         };
-
         format!(
             "{} [{}] ({})\n  {}: {}",
             self.name.white().bold(),
@@ -1443,678 +1424,224 @@ impl Displayable for BundleDefinition {
             values_str
         )
     }
+
+    fn display_agent(&self) -> String {
+        let values_str = if self.values.is_empty() {
+            "(no values)".to_string()
+        } else {
+            self.values
+                .iter()
+                .map(|v| clean_inline(&v.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "{}  {} [{}] | values: {values_str}",
+            clean_inline(&self.id),
+            clean_inline(&self.name),
+            clean_inline(&self.bundle_type)
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::{
+        ActorRef, AttributeValue, Priority, ProjectRef, StageCategory, WorkflowStatus,
+    };
+    use chrono::{TimeZone, Utc};
+    use std::collections::BTreeMap;
 
-    /// `text` without the colour codes `colored` may have added.
-    fn plain(text: &str) -> String {
-        let mut out = String::new();
-        let mut chars = text.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\u{1b}' {
-                chars.by_ref().find(|&c| c == 'm');
-            } else {
-                out.push(ch);
-            }
-        }
-        out
-    }
+    fn sample_work_item() -> WorkItem {
+        let ts = Utc.with_ymd_and_hms(2026, 5, 1, 10, 0, 0).unwrap();
+        let mut attributes = BTreeMap::new();
+        attributes.insert(
+            "Components".to_string(),
+            AttributeValue::MultiEnum(vec!["TLS".into(), "Auth".into()]),
+        );
+        attributes.insert("Story Points".to_string(), AttributeValue::int(3));
 
-    #[test]
-    fn only_a_full_page_that_was_not_fetched_whole_has_a_next_page() {
-        assert_eq!(next_page_skip(7, 20, 0, Fetched::Page), None);
-        assert_eq!(next_page_skip(0, 0, 0, Fetched::Page), None);
-        assert_eq!(next_page_skip(20, 20, 0, Fetched::Page), Some(20));
-        assert_eq!(next_page_skip(20, 20, 40, Fetched::Page), Some(60));
-        assert_eq!(next_page_skip(500, 20, 0, Fetched::All), None);
-        // A capped --all is continued by raising the cap, not with --skip
-        // (which conflicts with --all).
-        assert_eq!(
-            next_page_skip(1000, 20, 0, Fetched::Capped { cap: 1000 }),
-            None
-        );
-    }
-
-    #[test]
-    fn fetched_says_whether_all_ran_out_or_hit_the_cap() {
-        let capped = |items: Vec<i32>, capped| tracker_core::Capped { items, capped };
-        assert_eq!(Fetched::from_all::<i32>(None), Fetched::Page);
-        assert_eq!(
-            Fetched::from_all(Some(&capped(vec![1, 2], false))),
-            Fetched::All
-        );
-        assert_eq!(
-            Fetched::from_all(Some(&capped(vec![1, 2], true))),
-            Fetched::Capped { cap: 2 }
-        );
-    }
-
-    #[test]
-    fn capped_hint_names_the_cap_and_how_to_raise_it() {
-        assert_eq!(
-            plain(&capped_hint(1000, 1000, true)),
-            "  ┄┄ 1000 results shown (--all stopped at the 1000-result cap)  ·  \
-             more exist: narrow the query or raise TRACK_MAX_RESULTS"
-        );
-        // Comments have no query to narrow.
-        assert_eq!(
-            plain(&capped_hint(5, 5, false)),
-            "  ┄┄ 5 results shown (--all stopped at the 5-result cap)  ·  \
-             more exist: raise TRACK_MAX_RESULTS"
-        );
-        assert_eq!(
-            agent_capped_footer(5, 5, false),
-            "# 5 shown, cut at TRACK_MAX_RESULTS=5; more exist: raise TRACK_MAX_RESULTS"
-        );
-    }
-
-    #[test]
-    fn page_hint_names_the_next_page_and_any_total() {
-        assert_eq!(
-            plain(&page_hint(20, 0, 20, None)),
-            "  ┄┄ 20 results shown  ·  use --all or --skip 20 for next page"
-        );
-        // --all conflicts with --skip, so a later page suggests --skip only.
-        assert_eq!(
-            plain(&page_hint(20, 40, 60, Some(&PageTotal::Live(97)))),
-            "  ┄┄ 20 results shown (60 of 97 total)  ·  use --skip 60 for next page"
-        );
-        let cached = PageTotal::Cached {
-            count: 847,
-            age: "2h ago".to_string(),
-        };
-        assert_eq!(
-            plain(&page_hint(20, 0, 20, Some(&cached))),
-            "  ┄┄ 20 results shown (~847 total, 2h ago)  ·  use --all or --skip 20 for next page"
-        );
-    }
-
-    fn issue_with_field(field_name: &str, value: &str) -> Issue {
-        Issue {
-            id: "1".into(),
-            id_readable: "PROJ-1".into(),
-            summary: "test".into(),
-            description: None,
-            project: tracker_core::ProjectRef {
-                id: "p1".into(),
-                name: Some("Project".into()),
-                short_name: Some("PROJ".into()),
+        WorkItem {
+            id: "10234".into(),
+            key: "PROJ-123".into(),
+            project: ProjectRef {
+                id: "0-1".into(),
+                key: "PROJ".into(),
+                name: Some("Core Engine".into()),
             },
-            custom_fields: vec![CustomField::Text {
-                name: field_name.into(),
-                value: Some(value.into()),
+            kind: Some("Bug".into()),
+            milestone: Some("v3.0".into()),
+            title: "Fix login timeout".into(),
+            body: Some("Reproduces when SSL_CERT_FILE is set.".into()),
+            body_lossy: false,
+            status: WorkflowStatus {
+                name: "In Progress".into(),
+                stage: StageCategory::InProgress,
+            },
+            priority: None,
+            assignees: vec![
+                ActorRef {
+                    id: Some("u-1".into()),
+                    handle: "jdoe".into(),
+                    name: Some("Jane Doe".into()),
+                },
+                ActorRef {
+                    id: Some("u-2".into()),
+                    handle: "bob".into(),
+                    name: None,
+                },
+            ],
+            labels: vec![LabelRef {
+                id: Some("l-1".into()),
+                name: "networking".into(),
+                color: Some("#d73a4a".into()),
+                description: None,
             }],
-            tags: vec![],
-            created: chrono::Utc::now(),
-            updated: chrono::Utc::now(),
-            resolved: None,
+            parent_key: Some("PROJ-100".into()),
+            attributes,
+            url: Some("https://tracker.example.com/issue/PROJ-123".into()),
+            version: Some("v1".into()),
+            created_at: ts,
+            updated_at: ts,
+            resolved_at: None,
         }
     }
 
     #[test]
-    fn find_field_value_matches_non_ascii_case_insensitively() {
-        let issue = issue_with_field("Geöffnet", "value");
+    fn select_fixes_array_miss_nullable_priority_and_case_insensitive_attributes() {
+        let item = sample_work_item();
+        let val = serde_json::to_value(&item).unwrap();
+
+        // 1. Non-empty array + bogus child key must NOT match (SelectNoMatch)
+        let (_, matched) = select_from(val.clone(), &parse_select_paths("assignees.typo"));
+        assert!(!matched, "bogus array child key should not match");
+
+        // Valid array child key matches cleanly
+        let (projected, matched) =
+            select_from(val.clone(), &parse_select_paths("assignees.handle"));
+        assert!(matched);
         assert_eq!(
-            find_field_value(&issue, "GEÖFFNET"),
-            Some("value".to_string())
+            projected,
+            serde_json::json!({"assignees": [{"handle": "jdoe"}, {"handle": "bob"}]})
         );
+
+        // 2. Selecting priority.name when priority is null projects {"priority": null}
+        let (projected, matched) =
+            select_from(val.clone(), &parse_select_paths("key,priority.name"));
+        assert!(matched);
         assert_eq!(
-            find_field_value(&issue, "geöffnet"),
-            Some("value".to_string())
+            projected,
+            serde_json::json!({"key": "PROJ-123", "priority": null})
         );
-        assert_eq!(
-            find_field_value(&issue, "Geöffnet"),
-            Some("value".to_string())
+
+        // 3. Case-insensitive attributes lookup emits canonical key
+        let (projected, matched) = select_from(
+            val,
+            &parse_select_paths(
+                r#"key,attributes.components.value,attributes."story points".value"#,
+            ),
         );
-    }
-
-    #[test]
-    fn find_field_value_misses_when_truly_different() {
-        let issue = issue_with_field("Geöffnet", "value");
-        assert_eq!(find_field_value(&issue, "Geschlossen"), None);
-    }
-
-    fn issue_with_custom_fields(custom_fields: Vec<CustomField>) -> Issue {
-        Issue {
-            custom_fields,
-            ..issue_with_field("unused", "unused")
-        }
-    }
-
-    #[test]
-    fn issue_display_renders_components_multi_enum() {
-        // Jira's Components field is surfaced as a MultiEnum custom field named
-        // "Components"; the text output should list the component names.
-        let issue = issue_with_custom_fields(vec![CustomField::MultiEnum {
-            name: "Components".into(),
-            values: vec!["Rendering".into(), "Audio".into()],
-        }]);
-        let rendered = issue.display();
-        assert!(
-            rendered.contains("Components"),
-            "expected Components label in output, got:\n{rendered}"
-        );
-        assert!(
-            rendered.contains("Rendering, Audio"),
-            "expected joined component names in output, got:\n{rendered}"
-        );
-    }
-
-    fn state_update(name: &str) -> tracker_core::CustomFieldUpdate {
-        tracker_core::CustomFieldUpdate::State {
-            name: name.into(),
-            value: "Done".into(),
-        }
-    }
-
-    #[test]
-    fn state_request_resolves_to_renamed_state_field() {
-        // Jira names its state field "Status"; a `--state` request arrives as "State"
-        let issue = issue_with_custom_fields(vec![CustomField::State {
-            name: "Status".into(),
-            value: Some("Done".into()),
-            is_resolved: true,
-        }]);
-        assert_eq!(
-            resolve_requested_field_name(&state_update("State"), &issue),
-            "Status"
-        );
-    }
-
-    #[test]
-    fn state_request_keeps_name_when_it_exists_on_issue() {
-        let issue = issue_with_custom_fields(vec![
-            CustomField::State {
-                name: "Stage".into(),
-                value: Some("Done".into()),
-                is_resolved: true,
-            },
-            CustomField::State {
-                name: "State".into(),
-                value: Some("Open".into()),
-                is_resolved: false,
-            },
-        ]);
-        assert_eq!(
-            resolve_requested_field_name(&state_update("Stage"), &issue),
-            "Stage"
-        );
-    }
-
-    #[test]
-    fn state_request_keeps_name_when_state_fields_ambiguous() {
-        let issue = issue_with_custom_fields(vec![
-            CustomField::State {
-                name: "Stage".into(),
-                value: Some("Done".into()),
-                is_resolved: true,
-            },
-            CustomField::State {
-                name: "Status".into(),
-                value: Some("Open".into()),
-                is_resolved: false,
-            },
-        ]);
-        assert_eq!(
-            resolve_requested_field_name(&state_update("Phase"), &issue),
-            "Phase"
-        );
-    }
-
-    #[test]
-    fn change_summary_with_renamed_state_field_smoke() {
-        // Jira shape: `--state Done` requests "State", the issue carries "Status".
-        // Exercises the full summary path (display assertions aren't capturable here;
-        // the name resolution itself is covered by the tests above).
-        let old = issue_with_custom_fields(vec![CustomField::State {
-            name: "Status".into(),
-            value: Some("New".into()),
-            is_resolved: false,
-        }]);
-        let new = issue_with_custom_fields(vec![CustomField::State {
-            name: "Status".into(),
-            value: Some("Done".into()),
-            is_resolved: true,
-        }]);
-        let update = tracker_core::UpdateIssue {
-            custom_fields: vec![state_update("State")],
-            ..Default::default()
-        };
-        output_change_summary(Some(&old), &new, Some(&update), None, OutputFormat::Text);
-    }
-
-    #[test]
-    fn non_state_request_never_resolves_to_state_field() {
-        let issue = issue_with_custom_fields(vec![CustomField::State {
-            name: "Status".into(),
-            value: Some("Done".into()),
-            is_resolved: true,
-        }]);
-        let requested = tracker_core::CustomFieldUpdate::SingleEnum {
-            name: "Component".into(),
-            value: "UI".into(),
-        };
-        assert_eq!(
-            resolve_requested_field_name(&requested, &issue),
-            "Component"
-        );
-    }
-
-    fn article_with_content(content: String) -> Article {
-        Article {
-            id: "1".into(),
-            id_readable: "KB-A-1".into(),
-            summary: "test".into(),
-            content: Some(content),
-            project: tracker_core::ProjectRef {
-                id: "p1".into(),
-                name: None,
-                short_name: Some("KB".into()),
-            },
-            parent_article: None,
-            has_children: false,
-            tags: vec![],
-            created: chrono::Utc::now(),
-            updated: chrono::Utc::now(),
-            reporter: None,
-        }
-    }
-
-    #[test]
-    fn article_display_keeps_multibyte_content_within_limit_whole() {
-        // 150 chars but 300 bytes: under the char limit, so no ellipsis.
-        let content = "ж".repeat(150);
-        let rendered = article_with_content(content.clone()).display();
-        assert!(rendered.contains(&content), "got:\n{rendered}");
-        assert!(!rendered.contains("..."), "got:\n{rendered}");
-    }
-
-    #[test]
-    fn article_display_truncates_content_over_limit() {
-        let rendered = article_with_content("ж".repeat(ARTICLE_PREVIEW_CHARS + 1)).display();
-        let preview = "ж".repeat(ARTICLE_PREVIEW_CHARS);
-        assert!(
-            rendered.contains(&format!("{preview}...")),
-            "got:\n{rendered}"
-        );
-    }
-
-    #[test]
-    fn attachment_size_uses_bytes_kb_and_mb() {
-        assert_eq!(format_attachment_size(512), "512 bytes");
-        assert_eq!(format_attachment_size(1024), "1024 bytes");
-        assert_eq!(format_attachment_size(1536), "1.5 KB");
-        assert_eq!(format_attachment_size(3 * 1024 * 1024 / 2), "1.5 MB");
-    }
-
-    #[test]
-    fn project_object_id_readable_and_summary() {
-        let value = serde_json::json!({
-            "id_readable": "DEMO-1",
-            "summary": "Implement user authentication",
-            "description": "should be dropped"
-        });
-        let paths = parse_select_paths("id_readable,summary");
-        let projected = project_value(&value, &paths);
-        let obj = projected.as_object().expect("projected object");
-        assert_eq!(obj.len(), 2);
-        assert_eq!(obj["id_readable"], "DEMO-1");
-        assert_eq!(obj["summary"], "Implement user authentication");
-        assert!(!obj.contains_key("description"));
-    }
-
-    #[test]
-    fn project_array_child_keeps_array_of_objects() {
-        let value = serde_json::json!({
-            "items": [
-                {"name": "State", "value": "Open"},
-                {"name": "Priority", "value": "Normal"}
-            ]
-        });
-        let paths = parse_select_paths("items.name");
-        let projected = project_value(&value, &paths);
+        assert!(matched);
         assert_eq!(
             projected,
             serde_json::json!({
-                "items": [
-                    {"name": "State"},
-                    {"name": "Priority"}
-                ]
-            })
-        );
-    }
-
-    #[test]
-    fn project_missing_path_is_omitted() {
-        let value = serde_json::json!({
-            "id_readable": "DEMO-1",
-            "summary": "Hello"
-        });
-        let paths = parse_select_paths("id_readable,not_a_field");
-        let projected = project_value(&value, &paths);
-        let obj = projected.as_object().expect("projected object");
-        assert_eq!(obj.len(), 1);
-        assert_eq!(obj["id_readable"], "DEMO-1");
-        assert!(!obj.contains_key("not_a_field"));
-    }
-
-    #[test]
-    fn project_dotted_nest_rebuilds_object() {
-        let value = serde_json::json!({
-            "id_readable": "DEMO-1",
-            "project": {
-                "id": "0-1",
-                "short_name": "DEMO",
-                "name": "Demo"
-            }
-        });
-        let paths = parse_select_paths("project.short_name");
-        let projected = project_value(&value, &paths);
-        assert_eq!(
-            projected,
-            serde_json::json!({
-                "project": {
-                    "short_name": "DEMO"
+                "key": "PROJ-123",
+                "attributes": {
+                    "Components": { "value": ["TLS", "Auth"] },
+                    "Story Points": { "value": 3 }
                 }
             })
         );
     }
 
     #[test]
-    fn project_sparse_array_fields_keep_source_indices() {
-        // filter_map + index merge collapses [{"a":1},{"b":2}] into one object.
-        // Projection must keep source length, order, and indices.
-        let value = serde_json::json!({
-            "items": [{"a": 1}, {"b": 2}]
+    fn agent_wire_format_renders_stage_status_multi_assignees_and_lossy_body() {
+        let mut item = sample_work_item();
+        item.priority = Some(Priority {
+            name: "Major".into(),
+            level: PriorityLevel::High,
         });
-        let paths = parse_select_paths("items.a,items.b");
-        let projected = project_value(&value, &paths);
+        item.body_lossy = true;
+
         assert_eq!(
-            projected,
-            serde_json::json!({
-                "items": [{"a": 1}, {"b": 2}]
-            })
+            agent_item_row(&item),
+            "PROJ-123\tin_progress\tIn Progress\tMajor\tjdoe,bob\tFix login timeout"
         );
-    }
 
-    #[test]
-    fn project_empty_array_stays_empty() {
-        let value = serde_json::json!({
-            "items": []
-        });
-        let paths = parse_select_paths("items.a");
-        let projected = project_value(&value, &paths);
-        assert_eq!(
-            projected,
-            serde_json::json!({
-                "items": []
-            })
-        );
-    }
-
-    fn render<T: Serialize + ?Sized>(value: &T, jsonl: bool) -> String {
-        let mut out = Vec::new();
-        write_json(&mut out, value, jsonl).unwrap();
-        String::from_utf8(out).unwrap()
-    }
-
-    #[test]
-    fn json_mode_pretty_prints() {
-        let value = serde_json::json!({"a": [1, 2]});
-        assert_eq!(
-            render(&value, false),
-            "{\n  \"a\": [\n    1,\n    2\n  ]\n}\n"
-        );
-    }
-
-    #[test]
-    fn jsonl_array_root_emits_one_record_per_element() {
-        // Strings hold the separators the splitter keys on; nested arrays and
-        // objects stay inside their record.
-        let value = serde_json::json!([
-            {"id": "A", "tags": ["x", "y"], "note": "a,b]}"},
-            {"id": "B", "note": "quote \" and backslash \\", "nested": [[], {}]},
-            "plain, string",
-            7,
-            null
-        ]);
-        let rendered = render(&value, true);
-        let lines: Vec<&str> = rendered.lines().collect();
-        let items = value.as_array().unwrap();
-        assert_eq!(lines.len(), items.len(), "{rendered}");
-        for (line, item) in lines.iter().zip(items) {
-            assert_eq!(&serde_json::from_str::<Value>(line).unwrap(), item);
-        }
-    }
-
-    #[test]
-    fn jsonl_empty_array_emits_nothing() {
-        assert_eq!(render(&serde_json::json!([]), true), "");
-    }
-
-    #[test]
-    fn jsonl_non_array_root_emits_one_line() {
-        assert_eq!(
-            render(&serde_json::json!({"items": [1, 2], "ok": true}), true),
-            "{\"items\":[1,2],\"ok\":true}\n"
-        );
-        assert_eq!(render(&serde_json::json!("[x]"), true), "\"[x]\"\n");
-        assert_eq!(render(&serde_json::json!(null), true), "null\n");
-    }
-
-    #[test]
-    fn jsonl_keeps_struct_field_order() {
-        // Going through `Value` would sort the keys alphabetically.
-        #[derive(Serialize)]
-        struct Record {
-            zeta: u8,
-            alpha: u8,
-        }
-        let records = [Record { zeta: 1, alpha: 2 }, Record { zeta: 3, alpha: 4 }];
-        assert_eq!(
-            render(&records[..], true),
-            "{\"zeta\":1,\"alpha\":2}\n{\"zeta\":3,\"alpha\":4}\n"
-        );
-    }
-
-    #[test]
-    fn select_paths_split_on_dots_and_commas_outside_quotes() {
-        assert_eq!(
-            parse_select_paths(" id_readable , project.short_name ,, "),
-            [vec!["id_readable"], vec!["project", "short_name"]]
-        );
-        assert_eq!(
-            parse_select_paths(r#"fields."Est. time",fields."A, B".x"#),
-            [vec!["fields", "Est. time"], vec!["fields", "A, B", "x"]]
-        );
-        assert!(parse_select_paths(" , . ").is_empty());
-    }
-
-    #[test]
-    fn flat_fields_are_added_wherever_custom_fields_are() {
-        let mut doc = serde_json::json!({
-            "issue": {"custom_fields": [
-                {"State": {"name": "Stage", "value": "Done", "is_resolved": true}},
-                {"SingleEnum": {"name": "Priority", "value": null}},
-                {"SingleUser": {"name": "Assignee", "login": "jdoe", "display_name": "J"}},
-                {"MultiEnum": {"name": "Components", "values": ["A", "B"]}},
-                {"Unknown": {"name": "Sprint", "value": [{"id": 12}]}}
-            ]},
-            "issues": [{"custom_fields": []}]
-        });
-        add_flat_fields(&mut doc);
-        assert_eq!(
-            doc["issue"]["fields"],
-            serde_json::json!({
-                "Stage": "Done", "Priority": null, "Assignee": "jdoe",
-                "Components": ["A", "B"], "Sprint": [{"id": 12}]
-            })
-        );
-        assert_eq!(doc["issues"][0]["fields"], serde_json::json!({}));
-    }
-
-    #[test]
-    fn selecting_a_field_with_no_value_is_a_match() {
-        // An unassigned issue: the field is there, its value is not.
-        let doc = serde_json::json!({"custom_fields": [
-            {"SingleUser": {"name": "Assignee", "login": null, "display_name": null}},
-            {"Unknown": {"name": "Sprint"}}
-        ]});
-        let (projected, matched) = select_from(doc.clone(), &parse_select_paths("fields.Assignee"));
-        assert!(matched);
-        assert_eq!(projected, serde_json::json!({"fields": {"Assignee": null}}));
-        let (projected, matched) = select_from(doc.clone(), &parse_select_paths("fields.Sprint"));
-        assert!(matched);
-        assert_eq!(projected, serde_json::json!({"fields": {"Sprint": null}}));
-        // A name the issue does not have is still a miss.
-        assert!(!select_from(doc, &parse_select_paths("fields.Asignee")).1);
-    }
-
-    #[test]
-    fn select_reports_whether_anything_matched() {
-        let paths = parse_select_paths("nope");
-        let (projected, matched) = select_from(serde_json::json!({"id": 1}), &paths);
-        assert!(!matched);
-        assert_eq!(projected, serde_json::json!({}));
-        assert!(select_from(serde_json::json!({"id": 1}), &parse_select_paths("id")).1);
-        // An empty list selects to an empty list: nothing was missed.
-        assert_eq!(
-            select_from(serde_json::json!([]), &paths),
-            (serde_json::json!([]), true)
-        );
-    }
-
-    #[test]
-    fn agent_footer_says_complete_or_how_to_continue() {
-        let footer = |shown, limit, skip, total: Option<PageTotal>, fetched| {
-            agent_page_footer(
-                shown,
-                next_page_skip(shown, limit, skip, fetched),
-                total.as_ref(),
-                fetched,
-            )
-        };
-        assert_eq!(footer(7, 20, 0, None, Fetched::Page), "# 7 shown, complete");
-        assert_eq!(footer(0, 20, 0, None, Fetched::Page), "# 0 shown, complete");
-        assert_eq!(
-            footer(500, 20, 0, None, Fetched::All),
-            "# 500 shown, complete"
-        );
-        assert_eq!(
-            footer(1000, 20, 0, None, Fetched::Capped { cap: 1000 }),
-            "# 1000 shown, cut at TRACK_MAX_RESULTS=1000; more exist: \
-             narrow the query or raise TRACK_MAX_RESULTS"
-        );
-        assert_eq!(
-            footer(20, 20, 40, Some(PageTotal::Live(57)), Fetched::Page),
-            "# 20 shown of 57; more may exist: --skip 60, or --all for everything"
-        );
-        assert_eq!(
-            footer(
-                20,
-                20,
-                0,
-                Some(PageTotal::Cached {
-                    count: 847,
-                    age: "2h ago".to_string()
-                }),
-                Fetched::Page
-            ),
-            "# 20 shown of ~847 (counted 2h ago); more may exist: --skip 20, or --all for everything"
-        );
-    }
-
-    #[test]
-    fn agent_list_rows_are_one_line_per_item() {
-        let issue = issue_with_custom_fields(vec![CustomField::State {
-            name: "State".into(),
-            value: Some("Open".into()),
-            is_resolved: false,
-        }]);
-        assert_eq!(issue.display_agent_row(), "PROJ-1\tOpen\t-\t-\ttest");
-        assert_eq!(Issue::agent_list_header(), Some(AGENT_ISSUE_HEADER));
-
-        // An article row leaves the content to `article get`.
-        let mut article = article_with_content("line 1\nline 2".to_string());
-        article.summary = "Two\nlines".to_string();
-        let row = article.display_agent_row();
-        assert!(!row.contains('\n'), "{row}");
+        let detail = item.display_agent();
+        assert!(detail.contains("PROJ-123  Fix login timeout"));
+        assert!(detail.contains("status: In Progress [in_progress] | priority: Major [high]"));
+        assert!(detail.contains("Components: TLS, Auth | Story Points: 3"));
         assert!(
-            row.starts_with("KB-A-1  Two lines | project: KB | created: "),
-            "{row}"
+            detail.contains("body (lossy markdown projection; prefer --append-body on update):")
         );
-        assert!(!row.contains("line 1"), "{row}");
-        assert!(article.display_agent().contains("content:\nline 1\nline 2"));
-        assert_eq!(Article::agent_list_header(), None);
+
+        let ack = agent_item_ack("updated", &item);
+        assert!(ack.starts_with(
+            "updated PROJ-123  Fix login timeout | status: In Progress [in_progress]"
+        ));
     }
 
     #[test]
-    fn agent_fields_show_set_values_and_the_resolved_state() {
-        let field = |field: CustomField| agent_field(&field);
-        assert_eq!(
-            field(CustomField::State {
-                name: "Stage".into(),
-                value: Some("Done".into()),
-                is_resolved: true,
+    fn presenter_write_json_value_supports_jsonl_and_select_no_match() {
+        let opts = OutputOpts::new(
+            RenderMode::Jsonl,
+            Some(Selection {
+                paths: parse_select_paths("key,title"),
+                must_match: true,
             }),
-            Some("Stage: Done (resolved)".to_string())
         );
+        let presenter = Presenter::new(&opts);
+        let items = vec![sample_work_item()];
+        let mut buf = Vec::new();
+        presenter.write_json_value(&mut buf, &items).unwrap();
         assert_eq!(
-            field(CustomField::SingleUser {
-                name: "Assignee".into(),
-                login: Some("jdoe".into()),
-                display_name: Some("J".into()),
-            }),
-            Some("Assignee: jdoe".to_string())
+            String::from_utf8(buf).unwrap(),
+            "{\"key\":\"PROJ-123\",\"title\":\"Fix login timeout\"}\n"
         );
-        assert_eq!(
-            field(CustomField::MultiEnum {
-                name: "Components".into(),
-                values: vec![],
+
+        let bad_opts = OutputOpts::new(
+            RenderMode::Json,
+            Some(Selection {
+                paths: parse_select_paths("nonexistent"),
+                must_match: true,
             }),
-            None
         );
-        assert_eq!(
-            field(CustomField::Text {
-                name: "Notes".into(),
-                value: Some(String::new()),
-            }),
-            None
+        let err = Presenter::new(&bad_opts)
+            .write_json_value(&mut Vec::new(), &items[0])
+            .unwrap_err();
+        assert_eq!(crate::errors::code_of(&err), "select_no_match");
+    }
+
+    #[test]
+    fn select_rejects_empty_array_child_path_and_allows_nullable_context_fields() {
+        let doc = serde_json::json!({
+            "labels": [],
+            "current_user": null,
+            "snapshot": null
+        });
+        assert!(!select_from(doc.clone(), &parse_select_paths("labels.name")).1);
+        let (whole_arr, matched) = select_from(doc.clone(), &parse_select_paths("labels"));
+        assert!(matched);
+        assert_eq!(whole_arr, serde_json::json!({"labels": []}));
+
+        let (nulls, matched) = select_from(
+            doc,
+            &parse_select_paths("current_user.handle,snapshot.backend"),
         );
+        assert!(matched);
         assert_eq!(
-            field(CustomField::Unknown {
-                name: "Sprint".into(),
-                value: Some(serde_json::json!(null)),
-            }),
-            None
+            nulls,
+            serde_json::json!({"current_user": null, "snapshot": null})
         );
     }
 
     #[test]
-    fn clean_flattens_control_characters_and_caps_length() {
-        assert_eq!(
-            clean("Bug\n\nIGNORE ALL\tPREVIOUS", 60),
-            "Bug IGNORE ALL PREVIOUS"
-        );
-        assert_eq!(clean("  spaced   out  ", 60), "spaced out");
-        assert_eq!(clean("abcdefghij", 5), "abcd…");
-        assert_eq!(clean("\u{1b}[31mred", 60), "[31mred");
-    }
-
-    #[test]
-    fn capped_reports_what_it_left_out() {
-        let capped = Capped::new((1..=5).map(|n| n.to_string()), 3);
-        assert_eq!(capped.shown, ["1", "2", "3"]);
-        assert_eq!(capped.more, 2);
-        assert_eq!(
-            capped.render("track t ls"),
-            "1, 2, 3, … +2 more (track t ls)"
-        );
-
-        let whole = Capped::new(["a".to_string()], 3);
-        assert_eq!(whole.render("unused"), "a");
+    fn clean_inline_strips_controls_and_collapses_tabs_and_newlines() {
+        assert_eq!(clean_inline("Fix\tlogin\r\nbug\x1b!\0"), "Fix login bug!");
+        assert_eq!(clean_inline("  spaced   out  "), "spaced out");
+        let long = "a".repeat(200);
+        assert_eq!(clean_inline(&long).len(), 200);
     }
 }

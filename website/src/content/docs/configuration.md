@@ -163,10 +163,10 @@ track -b lin i link ORE-20 ORE-21 -t design-related
 ## Workflow packs
 
 One `[workflow_pack]` table defines local query templates that overlay cached
-built-ins. Selection is whole-pack (not field-merged): `--config` /
-`TRACKER_CONFIG` inspects only that file; otherwise `./.track.toml` if it has
-`[workflow_pack]`; otherwise `~/.tracker-cli/.track.toml`. There is no parent
-directory walk.
+`server_templates` and universal portable `FilterSpec` built-ins. Selection is
+whole-pack (not field-merged): `--config` / `TRACKER_CONFIG` inspects only that
+file; otherwise `./.track.toml` if it has `[workflow_pack]`; otherwise
+`~/.tracker-cli/.track.toml`. There is no parent directory walk.
 
 ```toml
 [workflow_pack]
@@ -176,28 +176,34 @@ default_project = "PROJ"
 
 [[workflow_pack.queries]]
 name = "ready"
-description = "Issues ready for implementation."
-query = "project: {PROJECT} #Unresolved State: {Ready}"  # YouTrack syntax; see Query Syntax for other services
+description = "Items ready for implementation."
+query = { stages_in = ["todo"], labels_all = ["ready"] }
+
+[[workflow_pack.queries]]
+name = "yt_custom"
+description = "Native YouTrack query."
+query = "project: {PROJECT} #Unresolved State: {Ready}"
 ```
 
 Rules:
 
 - `name` is required and non-empty. `description` and `default_project` are
   optional; if present they must be non-empty. At least one query is required.
-- Each query needs non-empty `name`, `description`, and `query`.
+- Each query needs non-empty `name`, `description`, and `query` (either a
+  structured `FilterSpec` table or a native query string; `raw` is accepted as
+  an alias for native strings).
 - Query names are `^[a-z][a-z0-9_]*$` and unique case-insensitively.
 - Unknown fields on the pack or a query record are rejected.
 - Only exact `{PROJECT}` is substituted: `--project`, then pack
   `default_project`, then top-level `default_project`.
-- Pack queries win on name collision with built-ins. Duplicate names inside one
-  pack are an error. An invalid pack fails `-T` search and `workflow` commands.
+- Pack queries win on name collision with server templates and built-ins.
+  Duplicate names inside one pack are an error. An invalid pack fails `-T`
+  search and `workflow` commands.
 - `track config set` keeps the section when it rewrites the file, but cannot
   edit it. Packs are not written into `.tracker-cache/`.
-- Cached built-ins belong to one service: the cache records which service it
-  was written for, and `workflow list` / `-T` resolution only use templates for
-  the selected service. A cache refreshed for another service is ignored, not
-  mixed in — run `track cache refresh` after switching services. A project pack
-  shadows the global one and its queries always win on name collision.
+- Universal built-in templates (`unresolved`, `in_progress`, `my_issues`,
+  `high_priority`, `bugs`, `recent`) use portable `FilterSpec` predicates and
+  are always available offline.
 
 ## Environment variables
 

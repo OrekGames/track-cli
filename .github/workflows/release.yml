@@ -195,7 +195,9 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Run clippy
-        run: cargo clippy --workspace --all-features -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --package track --lib --bins --no-default-features -- -D warnings
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -262,7 +264,7 @@ jobs:
           sudo apt-get install -y gcc-aarch64-linux-gnu
 
       - name: Build binary
-        run: cargo build --release --target ${{ matrix.target }} --package track
+        run: cargo build --release --no-default-features --target ${{ matrix.target }} --package track
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
 
@@ -279,7 +281,7 @@ jobs:
         run: |
           # Cross-compiled binary can't run on the x86_64 runner, so build a native
           # x86_64 binary solely for completion generation (output is target-agnostic).
-          cargo build --release --target x86_64-unknown-linux-gnu --package track
+          cargo build --release --no-default-features --target x86_64-unknown-linux-gnu --package track
           mkdir -p completions
           ./target/x86_64-unknown-linux-gnu/release/track completions bash > completions/track.bash
           ./target/x86_64-unknown-linux-gnu/release/track completions zsh > completions/_track
@@ -393,7 +395,7 @@ jobs:
             ### Install from Source
 
             ```bash
-            cargo install --git https://github.com/${{ github.repository }} --tag v${{ needs.detect-release.outputs.version }} track
+            cargo install --git https://github.com/${{ github.repository }} --tag v${{ needs.detect-release.outputs.version }} --no-default-features track
             ```
 
             ### Homebrew (macOS and Linux)
@@ -405,7 +407,7 @@ jobs:
 
             ### Shell Completions
 
-            Shell completions (bash, zsh, fish) are included in the macOS and Linux x86_64 archives, and installed automatically via Homebrew.
+            Shell completions (bash, zsh, fish) are included in the macOS, Linux x86_64, and Linux ARM64 archives, and installed automatically via Homebrew.
 
             ## Verification
 

@@ -1,268 +1,41 @@
 use anyhow::Result;
-use clap::ValueEnum;
 use std::path::{Path, PathBuf};
-use tracker_core::IssueTracker;
 
 use crate::{
+    app::AppContext,
     cli::{self, Backend},
-    config::{self, Config},
-    output::output_json,
+    config::{self, CONFIG_KEYS, Config, ConfigKeySpec},
+    domain::{DomainError, unicode_eq_ignore_case},
+    errors::{self, CliCode, CliError},
+    output::Presenter,
     token_guard::{self, TokenRedirect},
 };
 
 /// Printed in place of a secret value so tokens never reach terminals or logs.
 const HIDDEN_SECRET: &str = "(set - hidden)";
 
-#[derive(Clone, Copy)]
-enum ConfigKey {
-    Backend,
-    Url,
-    Token,
-    Email,
-    DefaultProject,
-    SystemCerts,
-    YouTrackUrl,
-    YouTrackToken,
-    JiraUrl,
-    JiraEmail,
-    JiraToken,
-    GitHubToken,
-    GitHubOwner,
-    GitHubRepo,
-    GitHubApiUrl,
-    GitLabToken,
-    GitLabUrl,
-    GitLabProjectId,
-    GitLabNamespace,
-    LinearToken,
-    LinearApiUrl,
-    LinearUrl,
-    LinearDefaultTeam,
-    LinearDefaultProject,
-}
-
-impl ConfigKey {
-    const ALL: [Self; 24] = [
-        Self::Backend,
-        Self::Url,
-        Self::Token,
-        Self::Email,
-        Self::DefaultProject,
-        Self::SystemCerts,
-        Self::YouTrackUrl,
-        Self::YouTrackToken,
-        Self::JiraUrl,
-        Self::JiraEmail,
-        Self::JiraToken,
-        Self::GitHubToken,
-        Self::GitHubOwner,
-        Self::GitHubRepo,
-        Self::GitHubApiUrl,
-        Self::GitLabToken,
-        Self::GitLabUrl,
-        Self::GitLabProjectId,
-        Self::GitLabNamespace,
-        Self::LinearToken,
-        Self::LinearApiUrl,
-        Self::LinearUrl,
-        Self::LinearDefaultTeam,
-        Self::LinearDefaultProject,
-    ];
-
-    fn parse(key: &str) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|candidate| candidate.as_str() == key)
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Backend => "backend",
-            Self::Url => "url",
-            Self::Token => "token",
-            Self::Email => "email",
-            Self::DefaultProject => "default_project",
-            Self::SystemCerts => "system_certs",
-            Self::YouTrackUrl => "youtrack.url",
-            Self::YouTrackToken => "youtrack.token",
-            Self::JiraUrl => "jira.url",
-            Self::JiraEmail => "jira.email",
-            Self::JiraToken => "jira.token",
-            Self::GitHubToken => "github.token",
-            Self::GitHubOwner => "github.owner",
-            Self::GitHubRepo => "github.repo",
-            Self::GitHubApiUrl => "github.api_url",
-            Self::GitLabToken => "gitlab.token",
-            Self::GitLabUrl => "gitlab.url",
-            Self::GitLabProjectId => "gitlab.project_id",
-            Self::GitLabNamespace => "gitlab.namespace",
-            Self::LinearToken => "linear.token",
-            Self::LinearApiUrl => "linear.api_url",
-            Self::LinearUrl => "linear.url",
-            Self::LinearDefaultTeam => "linear.default_team",
-            Self::LinearDefaultProject => "linear.default_linear_project",
-        }
-    }
-
-    fn value_type(self) -> &'static str {
-        match self {
-            Self::Backend => "youtrack | jira | github | gitlab | linear",
-            Self::SystemCerts => "true | false",
-            _ => "string",
-        }
-    }
-
-    fn description(self) -> &'static str {
-        match self {
-            Self::Backend => "Default backend to use",
-            Self::Url => "Tracker instance URL",
-            Self::Token => "API token",
-            Self::Email => "Email for authentication (required for Jira)",
-            Self::DefaultProject => "Default project shortName (e.g., \"PROJ\")",
-            Self::SystemCerts => {
-                "Also trust the operating system's certificates for HTTPS (for proxies that inspect HTTPS)"
-            }
-            Self::YouTrackUrl => "YouTrack-specific URL (overrides 'url' when backend=youtrack)",
-            Self::YouTrackToken => "YouTrack-specific token",
-            Self::JiraUrl => "Jira-specific URL (overrides 'url' when backend=jira)",
-            Self::JiraEmail => "Jira-specific email",
-            Self::JiraToken => "Jira-specific token",
-            Self::GitHubToken => "GitHub personal access token",
-            Self::GitHubOwner => "GitHub repository owner (user or organization)",
-            Self::GitHubRepo => "GitHub repository name",
-            Self::GitHubApiUrl => "GitHub API URL (defaults to https://api.github.com)",
-            Self::GitLabToken => "GitLab personal access token",
-            Self::GitLabUrl => "GitLab instance URL (e.g., https://gitlab.com)",
-            Self::GitLabProjectId => "GitLab numeric project ID",
-            Self::GitLabNamespace => "GitLab namespace/group path",
-            Self::LinearToken => "Linear personal API key",
-            Self::LinearApiUrl => {
-                "Linear GraphQL API URL (defaults to https://api.linear.app/graphql)"
-            }
-            Self::LinearUrl => "Linear workspace URL used by 'track open'",
-            Self::LinearDefaultTeam => "Default Linear team key/name/id",
-            Self::LinearDefaultProject => "Default Linear project association for issue create",
-        }
-    }
-
-    fn is_secret(self) -> bool {
-        matches!(
-            self,
-            Self::Token
-                | Self::YouTrackToken
-                | Self::JiraToken
-                | Self::GitHubToken
-                | Self::GitLabToken
-                | Self::LinearToken
+fn parse_config_key(key: &str) -> Result<&'static ConfigKeySpec> {
+    config::find_config_key(key).ok_or_else(|| {
+        CliError::new(
+            CliCode::InvalidInput,
+            format!(
+                "Invalid configuration key: '{key}'\nRun 'track config keys' to see valid keys."
+            ),
         )
-    }
-
-    /// `value` as safe to print: secrets are replaced by [`HIDDEN_SECRET`].
-    fn displayed(self, value: &str) -> &str {
-        if self.is_secret() {
-            HIDDEN_SECRET
-        } else {
-            value
-        }
-    }
-
-    fn set_value(self, cfg: &mut Config, value: &str) -> Result<()> {
-        match self {
-            Self::Backend => {
-                let backend = Backend::from_str(value, true).map_err(|_| {
-                    anyhow::anyhow!(
-                        "Invalid backend '{}'. Valid: {}",
-                        value,
-                        Backend::spellings()
-                    )
-                })?;
-                cfg.backend = Some(backend);
-            }
-            Self::Url => cfg.url = Some(value.to_string()),
-            Self::Token => cfg.token = Some(value.to_string()),
-            Self::Email => cfg.email = Some(value.to_string()),
-            Self::DefaultProject => cfg.default_project = Some(value.to_string()),
-            Self::SystemCerts => {
-                let enabled = value.parse().map_err(|_| {
-                    anyhow::anyhow!("Invalid system_certs '{}'. Valid: true, false", value)
-                })?;
-                cfg.system_certs = Some(enabled);
-            }
-            Self::YouTrackUrl => cfg.youtrack.url = Some(value.to_string()),
-            Self::YouTrackToken => cfg.youtrack.token = Some(value.to_string()),
-            Self::JiraUrl => cfg.jira.url = Some(value.to_string()),
-            Self::JiraEmail => cfg.jira.email = Some(value.to_string()),
-            Self::JiraToken => cfg.jira.token = Some(value.to_string()),
-            Self::GitHubToken => cfg.github.token = Some(value.to_string()),
-            Self::GitHubOwner => cfg.github.owner = Some(value.to_string()),
-            Self::GitHubRepo => cfg.github.repo = Some(value.to_string()),
-            Self::GitHubApiUrl => cfg.github.api_url = Some(value.to_string()),
-            Self::GitLabToken => cfg.gitlab.token = Some(value.to_string()),
-            Self::GitLabUrl => cfg.gitlab.url = Some(value.to_string()),
-            Self::GitLabProjectId => cfg.gitlab.project_id = Some(value.to_string()),
-            Self::GitLabNamespace => cfg.gitlab.namespace = Some(value.to_string()),
-            Self::LinearToken => cfg.linear.token = Some(value.to_string()),
-            Self::LinearApiUrl => cfg.linear.api_url = Some(value.to_string()),
-            Self::LinearUrl => cfg.linear.url = Some(value.to_string()),
-            Self::LinearDefaultTeam => cfg.linear.default_team = Some(value.to_string()),
-            Self::LinearDefaultProject => {
-                cfg.linear.default_linear_project = Some(value.to_string())
-            }
-        }
-        Ok(())
-    }
-
-    fn get_value(self, cfg: &Config) -> Option<String> {
-        match self {
-            Self::Backend => cfg.backend.map(|b| b.to_string()),
-            Self::Url => cfg.url.clone(),
-            Self::Token => cfg.token.clone(),
-            Self::Email => cfg.email.clone(),
-            Self::DefaultProject => cfg.default_project.clone(),
-            Self::SystemCerts => cfg.system_certs.map(|enabled| enabled.to_string()),
-            Self::YouTrackUrl => cfg.youtrack.url.clone(),
-            Self::YouTrackToken => cfg.youtrack.token.clone(),
-            Self::JiraUrl => cfg.jira.url.clone(),
-            Self::JiraEmail => cfg.jira.email.clone(),
-            Self::JiraToken => cfg.jira.token.clone(),
-            Self::GitHubToken => cfg.github.token.clone(),
-            Self::GitHubOwner => cfg.github.owner.clone(),
-            Self::GitHubRepo => cfg.github.repo.clone(),
-            Self::GitHubApiUrl => cfg.github.api_url.clone(),
-            Self::GitLabToken => cfg.gitlab.token.clone(),
-            Self::GitLabUrl => cfg.gitlab.url.clone(),
-            Self::GitLabProjectId => cfg.gitlab.project_id.clone(),
-            Self::GitLabNamespace => cfg.gitlab.namespace.clone(),
-            Self::LinearToken => cfg.linear.token.clone(),
-            Self::LinearApiUrl => cfg.linear.api_url.clone(),
-            Self::LinearUrl => cfg.linear.url.clone(),
-            Self::LinearDefaultTeam => cfg.linear.default_team.clone(),
-            Self::LinearDefaultProject => cfg.linear.default_linear_project.clone(),
-        }
-    }
-}
-
-fn parse_config_key(key: &str) -> Result<ConfigKey> {
-    ConfigKey::parse(key).ok_or_else(|| {
-        anyhow::anyhow!(
-            "Invalid configuration key: '{}'\nRun 'track config keys' to see valid keys.",
-            key
-        )
+        .into()
     })
 }
 
-/// The value of `key` that applies (the project file overrides the global
-/// one), with the level it came from.
+/// The value of `spec` that applies (later levels override earlier ones), with
+/// the level it came from.
 fn effective_value(
-    key: ConfigKey,
+    spec: &ConfigKeySpec,
     levels: &[(&'static str, &Config)],
 ) -> Option<(String, &'static str)> {
-    // Later levels take precedence, as in the config load order.
     levels
         .iter()
         .rev()
-        .find_map(|(level, cfg)| key.get_value(cfg).map(|value| (value, *level)))
+        .find_map(|(level, cfg)| (spec.get)(cfg).map(|value| (value, *level)))
 }
 
 /// Colored `[project]` / `[global]` / `[config]` label for a config level.
@@ -284,7 +57,13 @@ struct ConfigFile {
 
 /// `config show`: every set key with the file it comes from, then whether
 /// this directory's .track.toml redirects your token.
-fn show_config(explicit_config: Option<&Path>, format: cli::OutputFormat) -> Result<()> {
+fn show_config(
+    explicit_config: Option<&Path>,
+    cli_backend: Option<Backend>,
+    cli_url: Option<&str>,
+    cli_token: Option<&str>,
+    presenter: &Presenter<'_>,
+) -> Result<()> {
     use colored::Colorize;
 
     // --config / TRACKER_CONFIG replaces both files, so only it is shown.
@@ -309,18 +88,15 @@ fn show_config(explicit_config: Option<&Path>, format: cli::OutputFormat) -> Res
     };
 
     if files.iter().all(|file| file.config.is_none()) {
-        match format {
-            cli::OutputFormat::Json => {
-                println!("{{}}");
-            }
-            cli::OutputFormat::Text => {
-                println!("No configuration found.");
-                println!(
-                    "Run '{}' or '{}' to create one.",
-                    "track init --url <URL> --token <TOKEN>".cyan(),
-                    "track init --global --url <URL> --token <TOKEN>".cyan()
-                );
-            }
+        if presenter.is_json() {
+            presenter.render_json(&serde_json::json!({}))?;
+        } else {
+            println!("No configuration found.");
+            println!(
+                "Run '{}' or '{}' to create one.",
+                "track init --url <URL> --token <TOKEN>".cyan(),
+                "track init --global --url <URL> --token <TOKEN>".cyan()
+            );
         }
         return Ok(());
     }
@@ -330,69 +106,64 @@ fn show_config(explicit_config: Option<&Path>, format: cli::OutputFormat) -> Res
         .iter()
         .map(|file| (file.level, file.config.as_ref().unwrap_or(&empty)))
         .collect();
-    let redirect = current_token_redirect(explicit_config);
+    let redirect = current_token_redirect(explicit_config, cli_backend, cli_url, cli_token);
 
-    match format {
-        cli::OutputFormat::Json => {
-            let entries: Vec<serde_json::Value> = ConfigKey::ALL
-                .into_iter()
-                .filter_map(|key| {
-                    let (value, source) = effective_value(key, &levels)?;
-                    Some(serde_json::json!({
-                        "key": key.as_str(),
-                        "value": key.displayed(&value),
-                        "source": source,
-                    }))
-                })
-                .collect();
-            output_json(&serde_json::json!({
-                "config": entries,
-                "token_redirect": redirect,
-            }))?;
+    if presenter.is_json() {
+        let entries: Vec<serde_json::Value> = CONFIG_KEYS
+            .iter()
+            .filter_map(|spec| {
+                let (value, source) = effective_value(spec, &levels)?;
+                Some(serde_json::json!({
+                    "key": spec.key,
+                    "value": spec.displayed(&value, HIDDEN_SECRET),
+                    "source": source,
+                }))
+            })
+            .collect();
+        presenter.render_json(&serde_json::json!({
+            "config": entries,
+            "token_redirect": redirect,
+        }))?;
+    } else {
+        println!("{}:", "Configuration".white().bold());
+        for file in &files {
+            let Some(path) = &file.path else { continue };
+            let status = if file.config.is_some() {
+                "(exists)".green().to_string()
+            } else {
+                "(not found)".dimmed().to_string()
+            };
+            println!("  {} {} {}", level_tag(file.level), path.display(), status);
         }
-        cli::OutputFormat::Text => {
-            println!("{}:", "Configuration".white().bold());
-            for file in &files {
-                let Some(path) = &file.path else { continue };
-                let status = if file.config.is_some() {
-                    "(exists)".green().to_string()
-                } else {
-                    "(not found)".dimmed().to_string()
-                };
-                println!("  {} {} {}", level_tag(file.level), path.display(), status);
-            }
-            println!();
+        println!();
 
-            // Keys are listed top-level first, then grouped by backend
-            // section, in ConfigKey::ALL order.
-            let mut current_section = None;
-            for key in ConfigKey::ALL {
-                let Some((value, source)) = effective_value(key, &levels) else {
-                    continue;
-                };
-                let label = match key.as_str().split_once('.') {
-                    Some((section, label)) => {
-                        if current_section != Some(section) {
-                            current_section = Some(section);
-                            println!();
-                            println!("  {}:", format!("[{}]", section).white().bold());
-                        }
-                        format!("  {}", label)
+        let mut current_section = None;
+        for spec in CONFIG_KEYS {
+            let Some((value, source)) = effective_value(spec, &levels) else {
+                continue;
+            };
+            let label = match spec.key.split_once('.') {
+                Some((section, label)) => {
+                    if current_section != Some(section) {
+                        current_section = Some(section);
+                        println!();
+                        println!("  {}:", format!("[{section}]").white().bold());
                     }
-                    None => key.as_str().to_string(),
-                };
-                let display = if key.is_secret() {
-                    "(set)".green().to_string()
-                } else {
-                    value.cyan().to_string()
-                };
-                println!("  {} {}: {}", level_tag(source), label.dimmed(), display);
-            }
+                    format!("  {label}")
+                }
+                None => spec.key.to_string(),
+            };
+            let display = if spec.secret {
+                "(set)".green().to_string()
+            } else {
+                value.cyan().to_string()
+            };
+            println!("  {} {}: {}", level_tag(source), label.dimmed(), display);
+        }
 
-            if let Some(redirect) = &redirect {
-                println!();
-                print_token_redirect(redirect);
-            }
+        if let Some(redirect) = &redirect {
+            println!();
+            print_token_redirect(redirect);
         }
     }
     Ok(())
@@ -401,11 +172,17 @@ fn show_config(explicit_config: Option<&Path>, format: cli::OutputFormat) -> Res
 /// The token redirect `config show` reports, if this directory's .track.toml
 /// sends the effective backend's token to a URL of its own. Config errors
 /// are left for the commands that use the config to report.
-fn current_token_redirect(explicit_config: Option<&Path>) -> Option<TokenRedirect> {
+fn current_token_redirect(
+    explicit_config: Option<&Path>,
+    cli_backend: Option<Backend>,
+    cli_url: Option<&str>,
+    cli_token: Option<&str>,
+) -> Option<TokenRedirect> {
     let raw = Config::load_raw(explicit_config.map(Path::to_path_buf)).ok()?;
-    let backend = raw.get_backend();
-    let effective = raw.for_backend(backend);
-    token_guard::find_token_redirect(explicit_config, backend, None, None, &effective)
+    let backend = cli_backend.unwrap_or_else(|| raw.get_backend());
+    let mut effective = raw.for_backend(backend);
+    effective.merge_with_cli(cli_url.map(String::from), cli_token.map(String::from));
+    token_guard::find_token_redirect(explicit_config, backend, cli_url, cli_token, &effective)
         .ok()
         .flatten()
 }
@@ -450,115 +227,135 @@ pub fn handle_config_trust(
     cli_url: Option<&str>,
     cli_token: Option<&str>,
     effective: &Config,
-    format: cli::OutputFormat,
+    presenter: &Presenter<'_>,
 ) -> Result<()> {
     use colored::Colorize;
 
     let Some(redirect) =
         token_guard::find_token_redirect(explicit_config, backend, cli_url, cli_token, effective)?
     else {
-        match format {
-            cli::OutputFormat::Json => {
-                output_json(&serde_json::json!({ "trusted": false, "backend": backend }))?;
-            }
-            cli::OutputFormat::Text => println!(
+        if presenter.is_json() {
+            presenter.render_json(&serde_json::json!({ "trusted": false, "backend": backend }))?;
+        } else {
+            println!(
                 "Nothing to trust: this directory's .track.toml does not send your {} token to a URL of its own.",
                 backend
-            ),
+            );
         }
         return Ok(());
     };
 
     let newly_trusted = token_guard::trust(&redirect)?;
-    match format {
-        cli::OutputFormat::Json => {
-            output_json(&serde_json::json!({
-                "trusted": true,
-                "already_trusted": !newly_trusted,
-                "backend": redirect.backend,
-                "config": redirect.project_config,
-                "endpoint": redirect.endpoint,
-            }))?;
-        }
-        cli::OutputFormat::Text => {
-            let verb = if newly_trusted {
-                "Trusted"
-            } else {
-                "Already trusted:"
-            };
-            println!(
-                "{} {} {} to send your {} token to {}.",
-                "✓".green().bold(),
-                verb,
-                redirect.project_config.display(),
-                redirect.backend,
-                redirect.endpoint.cyan()
-            );
-        }
+    if presenter.is_json() {
+        presenter.render_json(&serde_json::json!({
+            "trusted": true,
+            "already_trusted": !newly_trusted,
+            "backend": redirect.backend,
+            "config": redirect.project_config,
+            "endpoint": redirect.endpoint,
+        }))?;
+    } else {
+        let verb = if newly_trusted {
+            "Trusted"
+        } else {
+            "Already trusted:"
+        };
+        println!(
+            "{} {} {} to send your {} token to {}.",
+            "✓".green().bold(),
+            verb,
+            redirect.project_config.display(),
+            redirect.backend,
+            redirect.endpoint.cyan()
+        );
     }
     Ok(())
 }
 
-/// Handle config backend command
-pub fn handle_config_backend(backend: Backend, format: cli::OutputFormat) -> Result<()> {
-    Config::update_backend(backend)?;
+/// Handle config backend command.
+pub fn handle_config_backend(
+    backend: Backend,
+    explicit_config: Option<&Path>,
+    presenter: &Presenter<'_>,
+) -> Result<()> {
+    Config::update_backend(backend, explicit_config)?;
     let backend_name = backend.to_string();
 
-    match format {
-        cli::OutputFormat::Json => {
-            output_json(&serde_json::json!({
-                "success": true,
-                "backend": backend_name
-            }))?;
-        }
-        cli::OutputFormat::Text => {
-            use colored::Colorize;
-            println!("Default backend set to: {}", backend_name.cyan().bold());
-        }
+    if presenter.is_json() {
+        presenter.render_json(&serde_json::json!({
+            "success": true,
+            "backend": backend_name
+        }))?;
+    } else {
+        use colored::Colorize;
+        println!("Default backend set to: {}", backend_name.cyan().bold());
     }
     Ok(())
 }
 
-/// Handle config commands that don't need API connection
+fn target_config_file(
+    global: bool,
+    explicit_config: Option<&Path>,
+    ensure_global: bool,
+) -> Result<(PathBuf, Option<Config>, &'static str)> {
+    if global {
+        let path = if ensure_global {
+            config::global_config_path_ensure()?
+        } else {
+            config::global_config_path().ok_or_else(|| {
+                anyhow::anyhow!("Could not determine home directory for global config")
+            })?
+        };
+        Ok((path, Config::load_global_track_toml()?, "global"))
+    } else if let Some(path) = explicit_config {
+        Ok((path.to_path_buf(), Config::load_from_path(path)?, "config"))
+    } else {
+        let path = config::local_track_config_path()?;
+        Ok((path, Config::load_local_track_toml()?, "project"))
+    }
+}
+
+/// Handle config commands that don't need API connection.
 pub fn handle_config_local(
     action: &cli::ConfigCommands,
     explicit_config: Option<&Path>,
-    format: cli::OutputFormat,
+    cli_backend: Option<Backend>,
+    cli_url: Option<&str>,
+    cli_token: Option<&str>,
+    presenter: &Presenter<'_>,
 ) -> Result<()> {
     use cli::ConfigCommands;
 
     match action {
         ConfigCommands::Keys => {
-            match format {
-                cli::OutputFormat::Json => {
-                    let keys: Vec<serde_json::Value> = ConfigKey::ALL
-                        .iter()
-                        .map(|key| {
-                            serde_json::json!({
-                                "key": key.as_str(),
-                                "type": key.value_type(),
-                                "description": key.description()
-                            })
+            if presenter.is_json() {
+                let keys: Vec<serde_json::Value> = CONFIG_KEYS
+                    .iter()
+                    .map(|spec| {
+                        serde_json::json!({
+                            "key": spec.key,
+                            "type": spec.value_type,
+                            "description": spec.description
                         })
-                        .collect();
-                    output_json(&keys)?;
-                }
-                cli::OutputFormat::Text => {
-                    use colored::Colorize;
-                    println!("{}:", "Available Configuration Keys".white().bold());
-                    println!();
-                    for key in ConfigKey::ALL {
-                        println!(
-                            "  {} ({})",
-                            key.as_str().cyan().bold(),
-                            key.value_type().dimmed()
-                        );
-                        println!("    {}", key.description());
-                    }
-                    println!();
-                    println!("{}:", "Example .track.toml file".white().bold());
+                    })
+                    .collect();
+                presenter.render_json(&keys)?;
+            } else {
+                use colored::Colorize;
+                println!("{}:", "Available Configuration Keys".white().bold());
+                println!();
+                for spec in CONFIG_KEYS {
                     println!(
-                        r#"
+                        "  {} ({})",
+                        spec.key.cyan().bold(),
+                        spec.value_type.dimmed()
+                    );
+                    println!("    {}", spec.description);
+                }
+                println!();
+                println!("{}:", "Example .track.toml file".white().bold());
+                println!(
+                    r#"
   # Global settings
   backend = "youtrack"
   default_project = "PROJ"
@@ -580,202 +377,188 @@ pub fn handle_config_local(
   url = "https://linear.app/company"
   default_team = "PROJ"
 "#
-                    );
-                    println!("{}:", "Usage".white().bold());
-                    println!(
-                        "  Set a value:  {}",
-                        "track config set <key> <value>".cyan()
-                    );
-                    println!("  Get a value:  {}", "track config get <key>".cyan());
-                    println!("  Show config:  {}", "track config show".cyan());
-                }
+                );
+                println!("{}:", "Usage".white().bold());
+                println!(
+                    "  Set a value:  {}",
+                    "track config set <key> <value>".cyan()
+                );
+                println!("  Get a value:  {}", "track config get <key>".cyan());
+                println!("  Show config:  {}", "track config show".cyan());
             }
             Ok(())
         }
         ConfigCommands::Set { key, value, global } => {
-            let config_key = parse_config_key(key)?;
-
-            let (config_path, mut cfg) = if *global {
-                let path = config::global_config_path_ensure()?;
-                let cfg = Config::load_global_track_toml()?.unwrap_or_default();
-                (path, cfg)
-            } else {
-                let path = config::local_track_config_path()?;
-                let cfg = Config::load_local_track_toml()?.unwrap_or_default();
-                (path, cfg)
-            };
-            config_key.set_value(&mut cfg, value)?;
+            let spec = parse_config_key(key)?;
+            let (config_path, loaded, level) = target_config_file(*global, explicit_config, true)?;
+            let mut cfg = loaded.unwrap_or_default();
+            (spec.set)(&mut cfg, value)?;
             cfg.save(&config_path)?;
 
-            let level = if *global { "global" } else { "project" };
-            match format {
-                cli::OutputFormat::Json => {
-                    output_json(&serde_json::json!({
-                        "success": true,
-                        "key": config_key.as_str(),
-                        "value": config_key.displayed(value),
-                        "level": level
-                    }))?;
-                }
-                cli::OutputFormat::Text => {
-                    use colored::Colorize;
-                    println!(
-                        "{} Set {} = {}",
-                        level_tag(level),
-                        config_key.as_str().cyan().bold(),
-                        config_key.displayed(value).green()
-                    );
-                }
+            if presenter.is_json() {
+                presenter.render_json(&serde_json::json!({
+                    "success": true,
+                    "key": spec.key,
+                    "value": spec.displayed(value, HIDDEN_SECRET),
+                    "level": level
+                }))?;
+            } else {
+                use colored::Colorize;
+                println!(
+                    "{} Set {} = {}",
+                    level_tag(level),
+                    spec.key.cyan().bold(),
+                    spec.displayed(value, HIDDEN_SECRET).green()
+                );
             }
             Ok(())
         }
         ConfigCommands::Get { key } => {
-            let config_key = parse_config_key(key)?;
+            let spec = parse_config_key(key)?;
+            let displayed = |value: Option<String>| {
+                value.map(|v| spec.displayed(&v, HIDDEN_SECRET).to_string())
+            };
 
-            // Check both levels to determine source
-            let global_cfg = Config::load_global_track_toml()?.unwrap_or_default();
-            let project_cfg = Config::load_local_track_toml()?.unwrap_or_default();
-            let effective = effective_value(
-                config_key,
-                &[("global", &global_cfg), ("project", &project_cfg)],
-            );
+            let (effective, global_value, project_value) = if let Some(path) = explicit_config {
+                let explicit_cfg = Config::load_from_path(path)?.unwrap_or_default();
+                let eff = effective_value(spec, &[("config", &explicit_cfg)]);
+                (eff, None, None)
+            } else {
+                let global_cfg = Config::load_global_track_toml()?.unwrap_or_default();
+                let project_cfg = Config::load_local_track_toml()?.unwrap_or_default();
+                let eff =
+                    effective_value(spec, &[("global", &global_cfg), ("project", &project_cfg)]);
+                (
+                    eff,
+                    displayed((spec.get)(&global_cfg)),
+                    displayed((spec.get)(&project_cfg)),
+                )
+            };
 
-            match format {
-                cli::OutputFormat::Json => {
-                    let displayed = |value: Option<String>| {
-                        value.map(|value| config_key.displayed(&value).to_string())
-                    };
-                    output_json(&serde_json::json!({
-                        "key": config_key.as_str(),
-                        "value": effective.as_ref().map(|(value, _)| config_key.displayed(value)),
-                        "source": effective.as_ref().map(|(_, source)| source),
-                        "is_set": effective.is_some(),
-                        "global_value": displayed(config_key.get_value(&global_cfg)),
-                        "project_value": displayed(config_key.get_value(&project_cfg)),
-                    }))?;
-                }
-                cli::OutputFormat::Text => {
-                    use colored::Colorize;
-                    if let Some((value, source)) = &effective {
-                        println!(
-                            "{} {} = {}",
-                            level_tag(source),
-                            config_key.as_str().cyan(),
-                            config_key.displayed(value).green()
-                        );
-                    } else {
-                        println!("{} is not set", config_key.as_str().cyan());
-                    }
+            if presenter.is_json() {
+                presenter.render_json(&serde_json::json!({
+                    "key": spec.key,
+                    "value": effective.as_ref().map(|(value, _)| spec.displayed(value, HIDDEN_SECRET)),
+                    "source": effective.as_ref().map(|(_, source)| source),
+                    "is_set": effective.is_some(),
+                    "global_value": global_value,
+                    "project_value": project_value,
+                }))?;
+            } else {
+                use colored::Colorize;
+                if let Some((value, source)) = &effective {
+                    println!(
+                        "{} {} = {}",
+                        level_tag(source),
+                        spec.key.cyan(),
+                        spec.displayed(value, HIDDEN_SECRET).green()
+                    );
+                } else {
+                    println!("{} is not set", spec.key.cyan());
                 }
             }
             Ok(())
         }
-        ConfigCommands::Show => show_config(explicit_config, format),
+        ConfigCommands::Show => {
+            show_config(explicit_config, cli_backend, cli_url, cli_token, presenter)
+        }
         ConfigCommands::Clear { global } => {
-            let (config_path, loaded) = if *global {
-                let path = config::global_config_path_ensure()?;
-                let cfg = Config::load_global_track_toml()?;
-                (path, cfg)
-            } else {
-                let path = config::local_track_config_path()?;
-                let cfg = Config::load_local_track_toml()?;
-                (path, cfg)
-            };
-            let level = if *global { "global" } else { "project" };
+            let (config_path, loaded, level) = target_config_file(*global, explicit_config, true)?;
 
             if let Some(mut cfg) = loaded {
                 cfg.default_project = None;
                 cfg.backend = None;
                 cfg.save(&config_path)?;
-                match format {
-                    cli::OutputFormat::Json => {
-                        output_json(&serde_json::json!({
-                            "success": true,
-                            "level": level,
-                            "message": "Configuration cleared"
-                        }))?;
-                    }
-                    cli::OutputFormat::Text => {
-                        use colored::Colorize;
-                        println!(
-                            "{} {}",
-                            level_tag(level),
-                            "Default project and backend cleared.".green()
-                        );
-                    }
+                if presenter.is_json() {
+                    presenter.render_json(&serde_json::json!({
+                        "success": true,
+                        "level": level,
+                        "message": "Configuration cleared"
+                    }))?;
+                } else {
+                    use colored::Colorize;
+                    println!(
+                        "{} {}",
+                        level_tag(level),
+                        "Default project and backend cleared.".green()
+                    );
                 }
+            } else if presenter.is_json() {
+                presenter.render_json(&serde_json::json!({
+                    "success": true,
+                    "level": level,
+                    "message": "No configuration to clear"
+                }))?;
             } else {
-                match format {
-                    cli::OutputFormat::Json => {
-                        output_json(&serde_json::json!({
-                            "success": true,
-                            "level": level,
-                            "message": "No configuration to clear"
-                        }))?;
-                    }
-                    cli::OutputFormat::Text => {
-                        use colored::Colorize;
-                        let file_name = if *global {
-                            "~/.tracker-cli/.track.toml"
-                        } else {
-                            ".track.toml"
-                        };
-                        println!("No {} configuration found.", file_name.cyan());
-                    }
-                }
+                use colored::Colorize;
+                let file_name = if *global {
+                    "~/.tracker-cli/.track.toml".to_string()
+                } else if let Some(path) = explicit_config {
+                    path.display().to_string()
+                } else {
+                    ".track.toml".to_string()
+                };
+                println!("No {} configuration found.", file_name.cyan());
             }
             Ok(())
         }
         ConfigCommands::Path => {
-            match format {
-                cli::OutputFormat::Json => {
-                    let global = config::global_config_path();
-                    let project = config::local_track_config_path().ok();
-                    output_json(&serde_json::json!({
-                        "global": global.as_ref().map(|p| p.display().to_string()),
-                        "global_exists": global.as_ref().map(|p| p.exists()).unwrap_or(false),
-                        "project": project.as_ref().map(|p| p.display().to_string()),
-                        "project_exists": project.as_ref().map(|p| p.exists()).unwrap_or(false),
-                    }))?;
+            if presenter.is_json() {
+                let global = config::global_config_path();
+                let project = config::local_track_config_path().ok();
+                let mut payload = serde_json::json!({
+                    "global": global.as_ref().map(|p| p.display().to_string()),
+                    "global_exists": global.as_ref().map(|p| p.exists()).unwrap_or(false),
+                    "project": project.as_ref().map(|p| p.display().to_string()),
+                    "project_exists": project.as_ref().map(|p| p.exists()).unwrap_or(false),
+                });
+                if let Some(path) = explicit_config {
+                    payload["config"] = serde_json::json!(path.display().to_string());
+                    payload["config_exists"] = serde_json::json!(path.exists());
                 }
-                cli::OutputFormat::Text => {
-                    use colored::Colorize;
-                    if let Some(global) = config::global_config_path() {
-                        let status = if global.exists() {
-                            "(exists)".green().to_string()
-                        } else {
-                            "(not found)".dimmed().to_string()
-                        };
-                        println!("Global:  {} {}", global.display(), status);
-                    }
-                    let project = config::local_track_config_path()?;
-                    let status = if project.exists() {
+                presenter.render_json(&payload)?;
+            } else {
+                use colored::Colorize;
+                if let Some(path) = explicit_config {
+                    let status = if path.exists() {
                         "(exists)".green().to_string()
                     } else {
                         "(not found)".dimmed().to_string()
                     };
-                    println!("Project: {} {}", project.display(), status);
+                    println!("Config:  {} {}", path.display(), status);
                 }
+                if let Some(global) = config::global_config_path() {
+                    let status = if global.exists() {
+                        "(exists)".green().to_string()
+                    } else {
+                        "(not found)".dimmed().to_string()
+                    };
+                    println!("Global:  {} {}", global.display(), status);
+                }
+                let project = config::local_track_config_path()?;
+                let status = if project.exists() {
+                    "(exists)".green().to_string()
+                } else {
+                    "(not found)".dimmed().to_string()
+                };
+                println!("Project: {} {}", project.display(), status);
             }
             Ok(())
         }
         ConfigCommands::Untrust => {
             let removed = token_guard::untrust_repository_config()?;
-            match format {
-                cli::OutputFormat::Json => {
-                    output_json(&serde_json::json!({ "removed": removed }))?;
-                }
-                cli::OutputFormat::Text => {
-                    use colored::Colorize;
-                    if removed == 0 {
-                        println!("Nothing to untrust for this directory's .track.toml.");
-                    } else {
-                        println!(
-                            "{} Removed {} trusted token destination(s) for this directory's .track.toml.",
-                            "✓".green().bold(),
-                            removed
-                        );
-                    }
+            if presenter.is_json() {
+                presenter.render_json(&serde_json::json!({ "removed": removed }))?;
+            } else {
+                use colored::Colorize;
+                if removed == 0 {
+                    println!("Nothing to untrust for this directory's .track.toml.");
+                } else {
+                    println!(
+                        "{} Removed {} trusted token destination(s) for this directory's .track.toml.",
+                        "✓".green().bold(),
+                        removed
+                    );
                 }
             }
             Ok(())
@@ -784,93 +567,78 @@ pub fn handle_config_local(
         | ConfigCommands::Test
         | ConfigCommands::Backend { .. }
         | ConfigCommands::Trust => {
-            // This shouldn't be called - handled elsewhere
             unreachable!("Project/Test/Backend/Trust command should be handled elsewhere")
         }
     }
 }
 
-pub fn handle_config(
-    client: &dyn IssueTracker,
+pub fn handle_config_online(
+    ctx: &AppContext<'_>,
     action: &cli::ConfigCommands,
-    format: cli::OutputFormat,
-    config: &Config,
-    backend: Backend,
+    explicit_config: Option<&Path>,
+    effective_token: Option<&str>,
+    presenter: &Presenter<'_>,
 ) -> Result<()> {
     use cli::ConfigCommands;
 
     match action {
         ConfigCommands::Project { id } => {
-            // Resolve project to get both ID and shortName
-            let projects = client.list_projects()?;
+            let projects = ctx.backend.list_projects()?;
             let project = projects
                 .iter()
                 .find(|p| {
-                    p.short_name.eq_ignore_ascii_case(id)
+                    p.key.eq_ignore_ascii_case(id)
                         || p.id == *id
-                        || tracker_core::unicode_eq_ignore_case(&p.name, id)
+                        || unicode_eq_ignore_case(&p.name, id)
                 })
-                .ok_or_else(|| anyhow::anyhow!("Project '{}' not found", id))?;
+                .ok_or_else(|| DomainError::ProjectNotFound(id.clone()))?;
 
-            // Update .track.toml with the default project
-            Config::update_default_project(&project.short_name)?;
+            Config::update_default_project(&project.key, explicit_config)?;
 
-            match format {
-                cli::OutputFormat::Json => {
-                    output_json(&serde_json::json!({
-                        "success": true,
-                        "default_project": project.short_name
-                    }))?;
-                }
-                cli::OutputFormat::Text => {
-                    use colored::Colorize;
-                    println!(
-                        "Default project set to: {}",
-                        project.short_name.cyan().bold()
-                    );
-                }
+            if presenter.is_json() {
+                presenter.render_json(&serde_json::json!({
+                    "success": true,
+                    "default_project": project.key
+                }))?;
+            } else {
+                use colored::Colorize;
+                println!("Default project set to: {}", project.key.cyan().bold());
             }
             Ok(())
         }
         ConfigCommands::Test => {
-            // Test connection by fetching current user info via projects list.
-            // Keep the existing probe; only add GitHub-named context when that
-            // is the effective backend.
-            let projects = if backend == Backend::GitHub {
-                client.list_projects().map_err(|error| {
-                    let error = super::without_secret(
-                        &error.to_string(),
-                        config.token.as_deref().unwrap_or(""),
-                    );
-                    anyhow::anyhow!(
-                        "GitHub connection test failed while listing repositories: {error}\nCheck github.token/GITHUB_TOKEN and run 'track -b github doctor' for per-check details."
-                    )
-                })?
-            } else {
-                client.list_projects()?
-            };
-            let url = config.url.as_deref().unwrap_or("unknown");
+            let projects = ctx.backend.list_projects().map_err(|error| {
+                let redacted = errors::redact_domain_error(error, effective_token);
+                if ctx.backend_name.eq_ignore_ascii_case("github") {
+                    anyhow::Error::from(errors::DomainErrorWithHint {
+                        message: format!(
+                            "GitHub connection test failed while listing repositories: {redacted}"
+                        ),
+                        hint: "Check github.token/GITHUB_TOKEN and run 'track -b github doctor' for per-check details.".to_string(),
+                        source: redacted,
+                    })
+                } else {
+                    anyhow::Error::from(redacted)
+                }
+            })?;
+            let url = &ctx.base_url;
 
-            match format {
-                cli::OutputFormat::Json => {
-                    output_json(&serde_json::json!({
-                        "success": true,
-                        "url": url,
-                        "projects_count": projects.len()
-                    }))?;
-                }
-                cli::OutputFormat::Text => {
-                    use colored::Colorize;
-                    println!("{} Connected to {}", "✓".green().bold(), url.cyan());
-                    println!(
-                        "  {} projects accessible",
-                        projects.len().to_string().white().bold()
-                    );
-                }
+            if presenter.is_json() {
+                presenter.render_json(&serde_json::json!({
+                    "success": true,
+                    "url": url,
+                    "projects_count": projects.len()
+                }))?;
+            } else {
+                use colored::Colorize;
+                println!("{} Connected to {}", "✓".green().bold(), url.cyan());
+                println!(
+                    "  {} projects accessible",
+                    projects.len().to_string().white().bold()
+                );
             }
             Ok(())
         }
-        // These are handled elsewhere before API validation
         ConfigCommands::Show
         | ConfigCommands::Clear { .. }
         | ConfigCommands::Path
@@ -891,15 +659,20 @@ mod tests {
 
     #[test]
     fn displayed_hides_every_secret_key() {
-        for key in ConfigKey::ALL {
-            let shown = key.displayed("ghp_secret");
-            if key.is_secret() {
-                assert_eq!(shown, HIDDEN_SECRET, "{} leaked its value", key.as_str());
+        for spec in CONFIG_KEYS {
+            let shown = spec.displayed("ghp_secret", HIDDEN_SECRET);
+            if spec.secret {
+                assert_eq!(shown, HIDDEN_SECRET, "{} leaked its value", spec.key);
             } else {
-                assert_eq!(shown, "ghp_secret", "{} must show its value", key.as_str());
+                assert_eq!(shown, "ghp_secret", "{} must show its value", spec.key);
             }
         }
-        assert!(ConfigKey::GitHubToken.is_secret());
+        assert!(config::find_config_key("github.token").unwrap().secret);
+        assert!(
+            config::find_config_key("jira.confluence.token")
+                .unwrap()
+                .secret
+        );
     }
 
     #[test]
@@ -916,21 +689,21 @@ mod tests {
 
         assert_eq!(
             effective_value(
-                ConfigKey::Url,
+                config::find_config_key("url").unwrap(),
                 &[("global", &global_cfg), ("project", &project_cfg)]
             ),
             Some(("https://project.example.com".to_string(), "project"))
         );
         assert_eq!(
             effective_value(
-                ConfigKey::Email,
+                config::find_config_key("email").unwrap(),
                 &[("global", &global_cfg), ("project", &project_cfg)]
             ),
             Some(("global@example.com".to_string(), "global"))
         );
         assert_eq!(
             effective_value(
-                ConfigKey::Token,
+                config::find_config_key("token").unwrap(),
                 &[("global", &global_cfg), ("project", &project_cfg)]
             ),
             None
@@ -942,9 +715,9 @@ mod tests {
         // `config show` prints a section header whenever the section changes,
         // so top-level keys must come first and each section's keys must be
         // contiguous.
-        let sections: Vec<Option<&str>> = ConfigKey::ALL
+        let sections: Vec<Option<&str>> = CONFIG_KEYS
             .iter()
-            .map(|key| key.as_str().split_once('.').map(|(section, _)| section))
+            .map(|spec| spec.key.split_once('.').map(|(section, _)| section))
             .collect();
         for (index, section) in sections.iter().enumerate() {
             let first = sections.iter().position(|s| s == section).unwrap();

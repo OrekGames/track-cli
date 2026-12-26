@@ -1,44 +1,28 @@
 {
   "id": "2-8",
-  "id_readable": "DEMO-8",
-  "summary": "Issue with links",
-  "description": "This issue has multiple linked issues",
+  "key": "DEMO-8",
   "project": {
     "id": "0-1",
-    "short_name": "DEMO"
+    "key": "DEMO",
+    "name": null
   },
-  "custom_fields": [
-    {
-      "State": {
-        "name": "State",
-        "value": "Open",
-        "is_resolved": false
-      }
-    }
-  ],
-  "links": [
-    {
-      "type": "Relates",
-      "direction": "outward",
-      "issues": [
-        {
-          "id_readable": "DEMO-9",
-          "summary": "Related issue"
-        }
-      ]
-    },
-    {
-      "type": "Depends",
-      "direction": "outward",
-      "issues": [
-        {
-          "id_readable": "DEMO-10",
-          "summary": "Dependency"
-        }
-      ]
-    }
-  ],
-  "created": "2024-01-10T09:00:00Z",
-  "tags": [],
-  "updated": "2024-01-10T09:00:00Z"
+  "kind": null,
+  "milestone": null,
+  "title": "Issue with links",
+  "body": "This issue has multiple linked issues",
+  "body_lossy": false,
+  "status": {
+    "name": "Open",
+    "stage": "todo"
+  },
+  "priority": null,
+  "assignees": [],
+  "labels": [],
+  "parent_key": null,
+  "attributes": {},
+  "url": null,
+  "version": null,
+  "created_at": "2024-01-10T09:00:00Z",
+  "updated_at": "2024-01-10T09:00:00Z",
+  "resolved_at": null
 }

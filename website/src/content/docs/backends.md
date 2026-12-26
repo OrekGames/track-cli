@@ -270,11 +270,11 @@ track -b yt field list</code></pre>
       </div>
       <div>
         <h3>Rich text</h3>
-        <p>Issue descriptions and comments use Atlassian Document Format. Rich-text custom fields are surfaced as rendered plain text.</p>
+        <p>Issue descriptions and comments use Atlassian Document Format. Projected Markdown sets <code>body_lossy: true</code>; prefer <code>--append-body</code> on updates.</p>
       </div>
       <div>
         <h3>Fields and labels</h3>
-        <p>System and custom fields are preserved in <code>custom_fields</code>. Jira labels appear as <code>track</code> tags.</p>
+        <p>Non-core system and custom fields live in <code>attributes</code> (<code>{"kind", "value"}</code>). Jira labels appear in <code>labels</code>.</p>
       </div>
     </div>
   </div>

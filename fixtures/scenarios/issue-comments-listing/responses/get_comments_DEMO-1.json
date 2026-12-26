@@ -1,20 +1,29 @@
 [
   {
     "id": "comment-1",
-    "text": "First comment on this issue",
-    "author": { "login": "john.doe", "name": "John Doe" },
-    "created": "2024-01-12T10:00:00Z"
+    "body": "First comment on this issue",
+    "author": {
+      "handle": "john.doe",
+      "name": "John Doe"
+    },
+    "created_at": "2024-01-12T10:00:00Z"
   },
   {
     "id": "comment-2",
-    "text": "Second comment with update",
-    "author": { "login": "jane.smith", "name": "Jane Smith" },
-    "created": "2024-01-13T11:00:00Z"
+    "body": "Second comment with update",
+    "author": {
+      "handle": "jane.smith",
+      "name": "Jane Smith"
+    },
+    "created_at": "2024-01-13T11:00:00Z"
   },
   {
     "id": "comment-3",
-    "text": "Third comment",
-    "author": { "login": "john.doe", "name": "John Doe" },
-    "created": "2024-01-14T12:00:00Z"
+    "body": "Third comment",
+    "author": {
+      "handle": "john.doe",
+      "name": "John Doe"
+    },
+    "created_at": "2024-01-14T12:00:00Z"
   }
 ]

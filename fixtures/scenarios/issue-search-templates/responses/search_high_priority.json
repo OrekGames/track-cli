@@ -1,44 +1,64 @@
 [
   {
     "id": "2-5",
-    "id_readable": "DEMO-5",
-    "summary": "Critical security fix",
+    "key": "DEMO-5",
     "project": {
       "id": "0-1",
-      "short_name": "DEMO"
+      "key": "DEMO",
+      "name": null
     },
-    "custom_fields": [
-      {
-        "SingleEnum": {
-          "name": "Priority",
-          "value": "High"
-        }
-      }
-    ],
-    "tags": [],
-    "updated": "2024-01-15T14:30:00Z",
-    "description": null,
-    "created": "2024-01-15T14:30:00Z"
+    "kind": null,
+    "milestone": null,
+    "title": "Critical security fix",
+    "body": null,
+    "body_lossy": false,
+    "status": {
+      "name": "Open",
+      "stage": "todo"
+    },
+    "priority": {
+      "name": "High",
+      "level": "high"
+    },
+    "assignees": [],
+    "labels": [],
+    "parent_key": null,
+    "attributes": {},
+    "url": null,
+    "version": null,
+    "created_at": "2024-01-15T14:30:00Z",
+    "updated_at": "2024-01-15T14:30:00Z",
+    "resolved_at": null
   },
   {
     "id": "2-6",
-    "id_readable": "DEMO-6",
-    "summary": "Urgent bug fix",
+    "key": "DEMO-6",
     "project": {
       "id": "0-1",
-      "short_name": "DEMO"
+      "key": "DEMO",
+      "name": null
     },
-    "custom_fields": [
-      {
-        "SingleEnum": {
-          "name": "Priority",
-          "value": "Critical"
-        }
-      }
-    ],
-    "tags": [],
-    "updated": "2024-01-15T14:30:00Z",
-    "description": null,
-    "created": "2024-01-15T14:30:00Z"
+    "kind": null,
+    "milestone": null,
+    "title": "Urgent bug fix",
+    "body": null,
+    "body_lossy": false,
+    "status": {
+      "name": "Open",
+      "stage": "todo"
+    },
+    "priority": {
+      "name": "Critical",
+      "level": "urgent"
+    },
+    "assignees": [],
+    "labels": [],
+    "parent_key": null,
+    "attributes": {},
+    "url": null,
+    "version": null,
+    "created_at": "2024-01-15T14:30:00Z",
+    "updated_at": "2024-01-15T14:30:00Z",
+    "resolved_at": null
   }
 ]

@@ -124,16 +124,16 @@ log_error() {
     echo -e "${RED}✗${NC} $1" >&2
 }
 
-# Build the binary if needed
+# Build the binaries if needed (track with default mock feature enabled)
 ensure_binary() {
-    if [[ ! -x "$TRACK_AGENT" ]]; then
-        log_info "Building track-agent (release mode)..."
-        cargo build --release --package agent-harness -q
+    if [[ ! -x "$TRACK_AGENT" || ! -x "$PROJECT_ROOT/target/release/track" ]]; then
+        log_info "Building track and track-agent (release mode)..."
+        cargo build --release -p track -p agent-harness -q
         if [[ ! -x "$TRACK_AGENT" ]]; then
             log_error "Failed to build track-agent"
             exit 1
         fi
-        log_success "Built track-agent"
+        log_success "Built track and track-agent"
     fi
 }
 

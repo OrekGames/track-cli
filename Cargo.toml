@@ -1,18 +1,9 @@
 [workspace]
-members = ["crates/tracker-core", "crates/youtrack-backend", "crates/jira-backend", "crates/github-backend", "crates/gitlab-backend", "crates/linear-backend", "crates/track", "crates/tracker-mock", "crates/agent-harness"]
+members = ["crates/track", "crates/agent-harness"]
 default-members = ["crates/track"]
 resolver = "2"
 
 [workspace.dependencies]
-# Internal crates
-tracker-core = { path = "crates/tracker-core" }
-youtrack-backend = { path = "crates/youtrack-backend" }
-jira-backend = { path = "crates/jira-backend" }
-github-backend = { path = "crates/github-backend" }
-gitlab-backend = { path = "crates/gitlab-backend" }
-linear-backend = { path = "crates/linear-backend" }
-tracker-mock = { path = "crates/tracker-mock" }
-
 # HTTP & serialization
 ureq = { version = "3.1", features = ["json", "multipart"] }
 # TLS trust roots: the Mozilla set as whole certificates, and the OS store
@@ -29,9 +20,8 @@ clap_complete = "4.5"
 colored = "3.1.1"
 
 # Configuration
-figment = { version = "0.10", features = ["toml", "env"] }
 directories = "6.0.0"
-toml = "1.0"
+toml = "0.8"
 open = "5.3"
 
 # Error handling
@@ -42,11 +32,15 @@ anyhow = "1.0"
 pulldown-cmark = { version = "0.13", default-features = false }
 
 # Testing
-tokio = { version = "1", features = ["rt", "macros"] }
-wiremock = "0.6"
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 assert_cmd = "2.0"
 predicates = "3.1"
-glob = "0.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+

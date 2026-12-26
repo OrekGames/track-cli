@@ -4,82 +4,93 @@ Read for the exact output contract: what goes to stdout and stderr, `-o agent`, 
 
 ## Exit Codes & Output Streams
 
-- **Exit code**: `0` = success; a failure exits 1-7 by kind (see Errors). A partially-applied update (some fields ignored by the backend) still exits `0` — with a warning on stderr.
-- **stdout** carries only the result: pretty-printed JSON in `-o json` mode, or the same document as compact JSON Lines in `-o jsonl` mode. JSONL is root-aware: an array (list commands such as `i s`, `p ls`, `i comments`) prints one element per line and an empty array prints nothing; anything else (an object such as `i g`, a batch summary, a report) prints on a single line. Nested arrays stay inside their line. Every command that prints JSON accepts `-o jsonl`; `completions` rejects it.
-- **stderr** carries ALL diagnostics — warnings, pagination hints and progress as plain text, and the error (as one JSON object in JSON mode). Never parse stdout for error objects; check the exit code and read stderr.
+- **Exit code**: `0` = success; failures exit `1`–`7` by kind (see Errors). A partially applied write (some fields ignored by the backend) still exits `0` with a warning on stderr.
+- **stdout** carries only the result: pretty-printed JSON in `-o json`, or compact JSON Lines in `-o jsonl`. JSONL is root-aware: top-level arrays (`i s`, `p ls`, `i comments`, `i history`) print one element per line (empty array prints nothing); single objects print on one line. Nested arrays remain inside their line. `completions` rejects `-o jsonl`.
+- **stderr** carries ALL diagnostics — warnings, pagination hints, progress, and errors (one JSON object on a single line in JSON/JSONL mode). Never parse stdout for error objects; check the exit code and read stderr.
 
-## Agent output (`-o agent`)
+## Agent output (default, `-o agent`)
 
-`-o agent` is text written for an AI agent to read: no colour, no decoration, and nothing cut
-without saying so. Set `TRACK_OUTPUT=agent` to make it the default (an explicit `-o` still
-wins; an empty or unknown value is ignored).
+`agent` is the default output format in `track` v3.0: compact text written for AI agents with no color, no decoration, and explicit completeness footers. Pass `-o text` or set `TRACK_OUTPUT=text` for human-oriented colored text (`TRACK_OUTPUT` overrides the default when `-o` is omitted; an explicit `-o` always wins, and empty or unknown values are ignored).
 
+```text
+$ track i s --stage todo,in_progress --limit 2
+# key	stage	status	priority	assignee	title
+PROJ-123	in_progress	In Development	Major	jdoe	Fix login timeout under proxy
+PROJ-124	todo	Open	-	-	Add CLI --cursor flag
+# 2 shown of 42; more may exist: --skip 2, or --all for everything
 ```
-$ track -o agent i s "project: DEMO #Unresolved" --limit 2
-# id	state	priority	assignee	summary
-DEMO-1	Open	Normal	jdoe	Implement user authentication
-DEMO-2	In Progress	High	-	Fix login timeout
-# 2 shown of 57; more may exist: --skip 2, or --all for everything
+
+Both canonical `stage` and backend-exact `status` appear on every row. Multiple assignees are comma-joined (`jdoe,bob`).
+
+Single-item detail (`track PROJ-123`):
+```text
+PROJ-123  Fix login timeout under proxy
+status: In Progress [in_progress] | priority: Major [high] | kind: Bug | assignees: jdoe | milestone: v3.0 | parent: PROJ-100
+Components: TLS, Auth | Story Points: 3
+project: PROJ | labels: networking | created: 2026-05-01 | updated: 2026-05-01
+body:
+Reproduces when `SSL_CERT_FILE` is set.
+```
+When `body_lossy` is `true`, the body heading reads: `body (lossy markdown projection; prefer --append-body on update):`.
+
+Write acknowledgement (`track i u ...`, `i start`, `i done`, `i new`):
+```text
+updated PROJ-123  Fix login timeout under proxy | status: Done [done] | priority: Major | assignees: jdoe | Components: TLS, Auth
 ```
 
 | Command | Agent output |
 |---------|--------------|
-| `issue search` | One tab-separated line per issue, then a last line that says `complete` or how to get the rest |
-| `issue get` | Summary, every set field on one line, then the full description |
-| `issue get --full` | The same, plus every link (with its link id) and the last 20 comments in full; more are named with the command that lists them |
-| `issue create` / `update` | One line: what was done and the field values the issue ended up with |
-| `issue comments`, `project fields`, batch results | One line per item; `project fields` includes the values |
-| `article list` / `search` | One line per article, without its content (`article get` prints it whole), then the same last line as `issue search` |
-| `context` | The `track prime` briefing |
-| everything else | The usual text, uncoloured |
-
-It is typically a third to a fifth of the size of the JSON for the same data.
+| `issue search` | TSV rows with header `# key\tstage\tstatus\tpriority\tassignee\ttitle`, then completeness footer |
+| `issue get` | Key + title, core metadata line, attributes line, project/labels/dates line, then full body |
+| `issue get --full` | Same, plus `Relations:` (`[id] kind -> target_key`) and `Comments (N):` |
+| `issue create` / `update` / `start` / `done` | Single-line acknowledgement showing final status, stage, and set fields |
+| `issue comments`, `project fields`, batch results | One compact line per item |
+| `article list` / `search` | One line per document without body (`article get` prints full body), plus completeness footer |
+| `context` | `track prime` briefing (plus unresolved items TSV when `--include-issues`) |
+| everything else | Uncolored plain text |
 
 ## Errors
 
-A failure prints up to three lines on stderr and exits with a code that names its kind:
+Failures print up to three lines on stderr and exit with a code that names the kind:
 
-```
-Error: Unknown field 'Prio'. Did you mean 'Priority'? Available fields: State, Priority, Type
+```text
+Error: Unknown field 'Prio'. Did you mean 'Priority'? Available fields: Status, Priority, Type
 Code: unknown_field
 Hint: `track prime` lists this project's fields and their values; --no-validate sends the fields as given.
 ```
 
-`Code:` is a short, stable name to branch on; `Hint:` is the next step, when one is known.
-With `-o json` or `-o jsonl` the error is one JSON object on one line of stderr instead:
-`{"error": {"code", "message", "hint", "retryable"}}`. `--error-format text|json` (or
-`TRACK_ERROR_FORMAT`) chooses explicitly. `retryable` is true when the same command may work
-if run again later.
-
-The exit code says what kind of failure it was:
+With `-o json` or `-o jsonl`, stderr receives one single-line JSON object:
+`{"error": {"code": "...", "message": "...", "hint": "...", "retryable": false}}`.
+`--error-format text|json` (or `TRACK_ERROR_FORMAT`) overrides explicitly.
 
 | Exit | Meaning | Codes |
 |------|---------|-------|
-| 0 | Success (a write the tracker only partly applied still exits 0, with a warning on stderr) | |
+| 0 | Success (partially applied writes emit `⚠ Warning:` on stderr) | |
 | 1 | Any other failure | `api`, `parse`, `io`, `pagination_stalled`, `error` |
-| 2 | The command line did not parse | (clap's own message) |
-| 3 | Not found | `issue_not_found`, `project_not_found`, `not_found`, `template_not_found`, `unknown_topic` |
-| 4 | Not allowed or not set up | `auth`, `permission`, `not_configured`, `token_refused` |
-| 5 | Refused as given: fix the command | `unknown_field`, `invalid_value`, `read_only_field`, `invalid_state`, `invalid_input`, `select_no_match`, `unsupported`, `conflict` |
+| 2 | Usage: command line did not parse | (clap's own message) |
+| 3 | Not found | `item_not_found`, `project_not_found`, `not_found`, `template_not_found`, `unknown_topic` |
+| 4 | Not allowed or not configured | `auth`, `permission`, `not_configured`, `token_refused` |
+| 5 | Refused as given: fix the command | `unknown_field`, `invalid_value`, `read_only_field`, `invalid_state`, `invalid_input`, `select_no_match`, `unsupported`, `unsupported_filter`, `conflict` |
 | 6 | Some items of a batch failed | `partial_failure` |
-| 7 | Retryable: run it again later | `network`, `rate_limited`, `server` |
-
+| 7 | Retryable: run again later | `network`, `rate_limited`, `server` |
 
 | Code | Meaning |
 |------|---------|
-| `auth` | The token was rejected |
-| `permission` | The token is valid but may not do this |
-| `issue_not_found`, `project_not_found`, `not_found` | No such issue, project or other resource (or the token cannot see it). `project_not_found` names the closest cached project key |
-| `unknown_field`, `invalid_value`, `read_only_field` | Field validation failed; the message lists what is valid |
-| `invalid_state` | `issue start` / `complete` asked for a state the project does not have |
-| `template_not_found` | No such `-T` template, or it does not apply to this project |
-| `unknown_topic` | `track guide` has no such topic; the message lists the topics |
-| `select_no_match` | `--select` paths are not in this command's JSON (a read; after a write it is a warning) |
-| `not_configured`, `token_refused` | No usable config, or a repository config tried to redirect the token |
-| `invalid_input`, `unsupported`, `conflict`, `api` | The tracker refused the request |
-| `rate_limited`, `server`, `network` | Retryable: the tracker is limiting, failing or unreachable |
-| `parse`, `pagination_stalled`, `io` | An unexpected response or a local file problem |
+| `auth` | Token was rejected |
+| `permission` | Token is valid but lacks permission |
+| `item_not_found`, `project_not_found`, `not_found` | Resource missing or invisible; `project_not_found` suggests the nearest cached project key |
+| `unknown_field`, `invalid_value`, `read_only_field` | Pre-write schema validation failed; message lists valid names/values |
+| `invalid_state` | Transition requested a status/stage invalid for this project/kind |
+| `template_not_found` | Unknown `-T` template |
+| `unknown_topic` | Unknown `track guide` topic; message lists valid topics |
+| `select_no_match` | `--select` matched nothing on a read (warning on writes) |
+| `not_configured`, `token_refused` | Missing config, or repo `.track.toml` tried to redirect token |
+| `invalid_input`, `unsupported` | Bad flags/JSON or capability port not implemented by this backend |
+| `unsupported_filter` | Structured `FilterSpec` predicate unsupported by this backend (e.g. `is_ready`) |
+| `conflict` | Optimistic concurrency / `expected_version` mismatch |
+| `partial_failure` | Some items in a batch or `--strict` inspect failed |
+| `rate_limited`, `server`, `network` | Retryable backend or connectivity failure |
+| `parse`, `pagination_stalled`, `io` | Unexpected response or local I/O error |
 | `error` | Anything else |
 
-Per-issue failures in batch results (`issue update A,B`, `issue inspect`) carry the same
-`code` beside their `error` text.
+Per-item failures in batch results (`issue update A,B`, `issue inspect`) include `code` beside `error`.

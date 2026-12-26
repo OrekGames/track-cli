@@ -1,18 +1,38 @@
-use crate::cli::{OutputFormat, ProjectCommands};
-use crate::lookup::Lookup;
-use crate::output::{output_list, output_result};
+//! Project command handlers (`list`, `get`, `fields`, plus `SchemaAdminPort`
+//! `create` and `attach-field`).
+
 use anyhow::{Context, Result};
-use tracker_core::{AttachFieldToProject, CreateProject, IssueTracker};
+
+use crate::app::AppContext;
+use crate::cli::ProjectCommands;
+use crate::domain::{AttachFieldToProject, CreateProject};
+use crate::errors::{CliCode, CliError};
+use crate::output::Presenter;
 
 pub fn handle_project(
-    lookup: &Lookup,
+    ctx: &AppContext<'_>,
     action: &ProjectCommands,
-    format: OutputFormat,
+    presenter: &Presenter<'_>,
 ) -> Result<()> {
-    let client = lookup.client();
     match action {
-        ProjectCommands::List => handle_list(client, format),
-        ProjectCommands::Get { id } => handle_get(client, id, format),
+        ProjectCommands::List => {
+            let projects = ctx
+                .backend
+                .list_projects()
+                .context("Failed to list projects")?;
+            presenter.render_list(&projects)
+        }
+        ProjectCommands::Get { id } => {
+            let project_key = ctx
+                .lookup()
+                .resolve_project_key(id)
+                .with_context(|| format!("Failed to resolve project '{id}'"))?;
+            let project = ctx
+                .backend
+                .get_project(&project_key)
+                .with_context(|| format!("Failed to fetch project '{id}'"))?;
+            presenter.render_item(&project)
+        }
         ProjectCommands::Create {
             name,
             short_name,
@@ -20,133 +40,62 @@ pub fn handle_project(
             body_file,
             leader,
         } => {
+            let admin = ctx.require_schema_admin()?;
+            if leader.as_deref().is_some_and(|l| l.trim().is_empty()) {
+                return Err(CliError::new(
+                    CliCode::InvalidInput,
+                    "--leader must not be empty: pass a user ID, handle, or \"me\", \
+                     or omit --leader to make yourself the project leader",
+                )
+                .into());
+            }
             let resolved_desc = super::resolve_body(description.as_deref(), body_file.as_deref())?;
-            handle_create(
-                lookup,
-                name,
-                short_name,
-                resolved_desc,
-                leader.as_deref(),
-                format,
-            )
+            let project = admin
+                .create_project(&CreateProject {
+                    name: name.clone(),
+                    key: short_name.clone(),
+                    description: resolved_desc,
+                    leader: leader.clone(),
+                })
+                .context("Failed to create project")?;
+            ctx.lookup().record_project(&project);
+            presenter.render_item(&project)
         }
-        ProjectCommands::Fields { id } => handle_fields(lookup, id, format),
+        ProjectCommands::Fields { id } => {
+            let project_key = ctx.lookup().resolve_project_key(id)?;
+            let schema = ctx.lookup().schema_live(&project_key)?;
+            if presenter.is_json() {
+                presenter.render_json(schema.as_ref())
+            } else {
+                presenter.render_list(&schema.fields)
+            }
+        }
         ProjectCommands::AttachField {
             project,
             field,
             bundle,
             required,
             empty_text,
-        } => handle_attach_field(
-            lookup,
-            project,
-            field,
-            bundle.as_deref(),
-            *required,
-            empty_text.clone(),
-            format,
-        ),
-    }
-}
-
-fn handle_list(client: &dyn IssueTracker, format: OutputFormat) -> Result<()> {
-    let projects = client.list_projects().context("Failed to list projects")?;
-
-    output_list(&projects, format)?;
-    Ok(())
-}
-
-fn handle_create(
-    lookup: &Lookup,
-    name: &str,
-    short_name: &str,
-    description: Option<String>,
-    leader: Option<&str>,
-    format: OutputFormat,
-) -> Result<()> {
-    // Only an omitted --leader means "me"; an empty one (e.g. an unset shell
-    // variable) is a mistake that would otherwise pick a leader silently.
-    if leader.is_some_and(|leader| leader.trim().is_empty()) {
-        anyhow::bail!(
-            "--leader must not be empty: pass a user ID, login, or \"me\", \
-             or omit --leader to make yourself the project leader"
-        );
-    }
-
-    let create = CreateProject {
-        name: name.to_string(),
-        short_name: short_name.to_string(),
-        description,
-        leader: leader.map(String::from),
-    };
-
-    let project = lookup
-        .client()
-        .create_project(&create)
-        .context("Failed to create project")?;
-    lookup.record_project(&project);
-
-    output_result(&project, format)?;
-    Ok(())
-}
-
-fn handle_get(client: &dyn IssueTracker, id: &str, format: OutputFormat) -> Result<()> {
-    // Resolve shortName to internal ID if needed
-    let project_id = client
-        .resolve_project_id(id)
-        .with_context(|| format!("Failed to resolve project '{}'", id))?;
-
-    let project = client
-        .get_project(&project_id)
-        .with_context(|| format!("Failed to fetch project '{}'", id))?;
-
-    output_result(&project, format)?;
-    Ok(())
-}
-
-fn handle_fields(lookup: &Lookup, id: &str, format: OutputFormat) -> Result<()> {
-    // The schema always comes from the tracker; the cache learns it.
-    let project_id = lookup.project_id(id)?;
-    let fields =
-        lookup.with_project_id(&project_id, |project_id| lookup.schema_live(project_id))?;
-
-    output_list(&fields, format)?;
-    Ok(())
-}
-
-fn handle_attach_field(
-    lookup: &Lookup,
-    project: &str,
-    field_id: &str,
-    bundle_id: Option<&str>,
-    required: bool,
-    empty_text: Option<String>,
-    format: OutputFormat,
-) -> Result<()> {
-    let attachment = AttachFieldToProject {
-        field_id: field_id.to_string(),
-        bundle_id: bundle_id.map(String::from),
-        can_be_empty: !required,
-        empty_field_text: empty_text,
-        field_type: None,  // Will default to EnumProjectCustomField
-        bundle_type: None, // Will default to EnumBundle
-    };
-
-    let project_id = lookup.project_id(project)?;
-    let attached = lookup.with_project_id(&project_id, |project_id| {
-        let attached = lookup
-            .client()
-            .attach_field_to_project(project_id, &attachment)
-            .with_context(|| {
-                format!(
-                    "Failed to attach field '{}' to project '{}'",
-                    field_id, project
+        } => {
+            let admin = ctx.require_schema_admin()?;
+            let project_key = ctx.lookup().resolve_project_key(project)?;
+            let attached = admin
+                .attach_field_to_project(
+                    &project_key,
+                    &AttachFieldToProject {
+                        field_id: field.clone(),
+                        bundle_id: bundle.clone(),
+                        can_be_empty: !required,
+                        empty_field_text: empty_text.clone(),
+                        field_type: None,
+                        bundle_type: None,
+                    },
                 )
-            })?;
-        lookup.forget_schema(project_id);
-        Ok(attached)
-    })?;
-
-    output_result(&attached, format)?;
-    Ok(())
+                .with_context(|| {
+                    format!("Failed to attach field '{field}' to project '{project}'")
+                })?;
+            ctx.lookup().invalidate_schema(&project_key);
+            presenter.render_item(&attached)
+        }
+    }
 }

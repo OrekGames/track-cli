@@ -1,6 +1,3 @@
-# Issue Create Advanced Scenario
-# Tests: creating issues with parent, tags, custom fields, JSON payload
-
 [scenario]
 name = "issue-create-advanced"
 description = "Test advanced issue creation with all options"
@@ -13,41 +10,42 @@ prompt = """
 You have access to a YouTrack instance with project DEMO.
 
 Task:
-1. Create a basic issue with summary and description
-   Summary: "Implement feature X"
-   Description: "Detailed requirements for feature X"
+1. Create a basic issue with title and body
+   Title: "Implement feature X"
+   Body: "Detailed requirements for feature X"
 
-2. Create an issue with custom fields
-   Summary: "High priority bug"
-   Priority: Critical, Type: Bug, Assignee: john.doe
+2. Create an issue with fields
+   Title: "High priority bug"
+   Priority: Critical, Kind: Bug, Assignee: john.doe
 
 3. Create a subtask under DEMO-1
-   Summary: "Subtask for feature X"
+   Title: "Subtask for feature X"
    Parent: DEMO-1
 
-4. Create an issue with multiple tags
-   Summary: "Tagged issue"
-   Tags: backend, urgent, api
+4. Create an issue with multiple labels
+   Title: "Tagged issue"
+   Labels: backend, urgent, api
 
-5. Create an issue using JSON payload (--json flag)
-   Use JSON: {"summary": "JSON created issue", "priority": "High"}
+5. Create an issue using raw v3 JSON payload (--json flag)
+   Use JSON: {"project_key": "DEMO", "title": "JSON created issue", "priority": "High"}
 
 Use the track issue create command with various flags.
 """
 default_project = "DEMO"
 cache_available = true
 context = """
-Create options: --summary, --description, --field, --priority, --assignee, --tag, --parent, --json
-Custom fields: Priority, Type, Assignee, State
-Tags: backend, frontend, urgent, api, docs
+Create options: --title, --body, --field, --priority, --kind, --assignee, --label, --parent, --json
+Priorities: Low, Normal, High, Critical
+Kinds: Bug, Task, Feature, Improvement
+Labels: backend, frontend, urgent, api, docs
 """
 
 [expected_outcomes]
-basic_create = { method_called = "create_issue", contains = "feature X" }
-custom_fields_create = { method_called = "create_issue", contains = "priority bug" }
-subtask_create = { method_called = "create_issue", contains = "Subtask" }
-tagged_create = { method_called = "create_issue", contains = "Tagged" }
-json_create = { method_called = "create_issue", contains = "JSON" }
+basic_create = { method_called = "create_item", contains = "feature X" }
+custom_fields_create = { method_called = "create_item", contains = "priority bug" }
+subtask_create = { method_called = "create_item", contains = "Subtask" }
+tagged_create = { method_called = "create_item", contains = "Tagged" }
+json_create = { method_called = "create_item", contains = "JSON" }
 
 [scoring]
 min_commands = 5

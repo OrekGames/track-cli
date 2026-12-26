@@ -1,6 +1,3 @@
-# Issue Delete Scenario
-# Tests: single and batch issue deletion
-
 [scenario]
 name = "issue-delete"
 description = "Test single and batch issue deletion operations"
@@ -27,9 +24,9 @@ Batch deletion: track issue delete DEMO-11,DEMO-12,DEMO-13
 """
 
 [expected_outcomes]
-single_delete = { method_called = "delete_issue", issue = "DEMO-10" }
-batch_delete = { method_called = "delete_issue", min_calls = 3 }
-verify_deleted = { method_called = "get_issue", issue = "DEMO-10" }
+single_delete = { method_called = "delete_item", issue = "DEMO-10" }
+batch_delete = { method_called = "delete_item", min_calls = 3 }
+verify_deleted = { method_called = "get_item", issue = "DEMO-10", expect_error = true }
 
 [scoring]
 min_commands = 3

@@ -1,10 +1,10 @@
-# Declarative apply plans
+# Declarative apply plans (`version: 3`)
 
 Read when a task needs several ordered, dependent writes: `track apply plan.json`.
 
-## Declarative Apply Plans
+## Overview
 
-Use `track apply <plan.json>` for multi-step issue workflows that need ordered, dependent operations against one selected backend. Plans are JSON-only and can create issues, update issues, add comments, link issues, and guarded-delete issues.
+`track apply <plan.json>` executes a `version: 3` JSON declarative plan against the selected backend (use `-` to read from stdin). Unknown JSON fields are rejected (`deny_unknown_fields`).
 
 ```bash
 track apply plan.json --dry-run
@@ -13,47 +13,113 @@ track -o json apply plan.json
 track apply delete-plan.json --allow-delete
 ```
 
-Key rules:
-- The plan file lives wherever you pass it. Use `-` to read JSON from stdin.
-- `--dry-run` may read/search/validate, but must not create, update, comment, link, or delete. Unless validation is off, it reads the schema and the issues it updates, and fails when it cannot rather than pass unchecked fields.
-- Fields are validated in the default mode (see Field Validation). `--validate` or `defaults.validate: true` makes it strict; `--no-validate` or `defaults.validate: false` turns it off. The command line wins over the plan.
-- `--resume <path>` is the only place apply state is stored. There is no implicit `.tracker-cache/` write. The state file includes a checksum of the raw plan bytes, completed operation indexes, refs, and operation results.
-- Local refs are written as `$name`; create operations populate refs with the created or dedupe-reused readable issue ID, falling back to the backend ID.
-- Real `delete_issue` operations require `--allow-delete`; dry-run can inspect delete plans without it. GitHub cannot delete issues, so use close/update behavior there instead.
+## Key Rules
 
-Minimal plan:
+- **Version**: Must be `"version": 3`. Legacy `version: 1` plans, `customFields`, and `$type` wrappers are rejected.
+- **`defaults`**: Optional `{ "project": "PROJ", "validate": true }`. CLI flags (`--validate` / `--no-validate`) override `defaults.validate`.
+- **`--dry-run`**: Validates plan schema, `$ref` DAG order, capabilities (`deletable_items`, `relation_kinds`, `unlink`, `FilterCaps`), and pre-checks writes against the project schema without mutating remote state.
+- **`--resume <path>`**: Stores a `0600` JSON journal containing `version`, `plan_checksum`, `completed`, `refs`, and `results`. Nothing is implicitly written to `.tracker-cache/`.
+- **Local refs**: `create_item` may declare `"ref": "epic"`. Later operations reference it as `"$epic"` (in `parent_key`, `item`, `from`, `to`). Refs must be defined before use.
+- **Deletes**: Real `delete_item` operations require `--allow-delete` and backend `deletable_items` capability (`false` on GitHub). `--dry-run` may inspect delete plans without `--allow-delete`.
+
+## Operations (`op`)
+
+| `op` | Key Fields |
+|------|------------|
+| `create_item` | `title` (required), `ref?`, `project?`, `kind?`, `milestone?`, `body?`, `status?`, `priority?`, `assignees?`, `labels?`, `parent_key?`, `attributes?`, `dedupe?` |
+| `patch_item` | `item` (required), `title?`, `body?`, `kind?`, `milestone?`, `priority?`, `assignees?`, `labels?`, `parent_key?`, `attributes?`, `expected_version?` |
+| `transition_item` | `item` (required), `target` (required), `transition_attributes?`, `comment?`, `expected_version?` |
+| `comment` | `item` (required), `body` (required) |
+| `link` | `from` (required), `kind?` (defaults to `"relates_to"`), `to` (required) |
+| `unlink` | `from` (required), `relation_id` (required) |
+| `delete_item` | `item` (required) |
+
+### Field Semantics
+
+- **`body` in `patch_item`**: Plain string (`"new text"`) replaces; `{"replace": "..."}` replaces explicitly; `{"append": "..."}` appends losslessly (preferred when `body_lossy` is `true`).
+- **`labels` in `patch_item`**: Array (`["bug"]`) replaces all labels (`[]` clears all); `{"add": ["v3"], "remove": ["triage"]}` applies an incremental delta.
+- **`attributes`**: Plain values (`"TLS"`, `3`, `true`, `["Core", "CLI"]`) coerced via the project schema. In `patch_item`, set an attribute to `null` to clear it (`"Components": null`); omit the key to leave it unchanged.
+- **`status` / `target`**: Either an exact status name string (`"Done"`) or a canonical stage object (`{"stage": "in_progress"}`).
+- **`dedupe`**: `{ "query": ..., "on_match": "reuse" }`. `query` accepts either a **structured `FilterSpec` object** (must be non-empty; unknown keys rejected) or a **native query string**.
+- **`link.kind`**: Canonical values `relates_to` (default), `blocks`, `blocked_by`, `parent_of`, `child_of`, `duplicates`, `duplicated_by`, or custom backend link type.
+
+## Example Plan (`version: 3`)
 
 ```json
 {
-  "version": 1,
-  "defaults": {"project": "PROJ", "validate": true},
+  "version": 3,
+  "defaults": { "project": "PROJ", "validate": true },
   "operations": [
     {
-      "ref": "parent",
-      "op": "create_issue",
-      "summary": "Parent issue",
-      "description": "Created by an apply plan",
-      "fields": {"Priority": "Major", "Platform": ["macOS", "Linux"]},
-      "tags": ["agent-workflow"],
+      "ref": "epic",
+      "op": "create_item",
+      "kind": "Epic",
+      "title": "Hexagonal v3 Refactor",
+      "priority": "High",
+      "labels": ["architecture"],
+      "attributes": { "Components": ["Core", "CLI"], "Points": 5 },
       "dedupe": {
-        "query": "project: PROJ summary: {Parent issue}",
+        "query": {
+          "project": "PROJ",
+          "stages_not_in": ["done", "canceled"],
+          "text": "Hexagonal v3 Refactor"
+        },
         "on_match": "reuse"
       }
     },
     {
-      "op": "update_issue",
-      "issue": "$parent",
-      "fields": {"State": "In Progress"}
+      "ref": "task1",
+      "op": "create_item",
+      "title": "Define canonical WorkItem",
+      "parent_key": "$epic",
+      "status": { "stage": "in_progress" }
+    },
+    {
+      "op": "patch_item",
+      "item": "$epic",
+      "body": { "append": "\nTracked by $task1." },
+      "labels": { "add": ["v3"] },
+      "attributes": { "Components": null }
+    },
+    {
+      "op": "transition_item",
+      "item": "$task1",
+      "target": { "stage": "done" }
+    },
+    {
+      "op": "link",
+      "from": "$epic",
+      "kind": "blocks",
+      "to": "$task1"
     },
     {
       "op": "comment",
-      "issue": "$parent",
-      "body": "Created from an apply plan."
+      "item": "$epic",
+      "body": "Initialized by v3 apply plan."
     }
   ]
 }
 ```
 
-**Field values** in `fields`: a string sets one value (`"Priority": "Major"`), an array sets multiple (`"Platform": ["macOS", "Linux"]`), and an **empty array clears the field** (`"Platform": []`).
+## Output Shape (`-o json`)
 
-JSON output includes `success`, `dry_run`, `resumed`, summary counts, `refs`, and per-operation results with `index`, `op`, `status`, `issue`, `ref`, `error`, and `warnings`. Stop on the first failed operation; resume skips completed operations when the checksum still matches.
+```json
+{
+  "success": true,
+  "dry_run": false,
+  "resumed": false,
+  "summary": {
+    "total": 6,
+    "by_status": { "created": 2, "updated": 1, "transitioned": 1, "linked": 1, "commented": 1 },
+    "by_op": { "create_item": 2, "patch_item": 1, "transition_item": 1, "link": 1, "comment": 1 }
+  },
+  "refs": { "epic": "PROJ-10", "task1": "PROJ-11" },
+  "results": [
+    { "index": 0, "op": "create_item", "status": "created", "key": "PROJ-10", "ref": "epic" }
+  ]
+}
+```
+
+Valid `status` values (`PlanOpStatus`): `created`, `reused`, `updated`, `transitioned`, `commented`, `linked`, `unlinked`, `deleted`, `planned`, `skipped`, `failed`.
+
+Results use `key` (not `issue`). Sequential execution stops on the first failed operation; re-running with `--resume <path>` skips completed operations when `plan_checksum` matches.

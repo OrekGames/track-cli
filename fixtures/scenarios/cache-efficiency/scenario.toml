@@ -1,6 +1,3 @@
-# Cache Efficiency Scenario
-# Tests: Agent's ability to use cached data effectively
-
 [scenario]
 name = "cache-efficiency"
 description = "Create multiple issues efficiently using cached project data"
@@ -34,21 +31,20 @@ Valid Type values: Bug, Task, Feature, Improvement
 """
 
 [expected_outcomes]
-# All three issues should be created
-issue_1_created = { method_called = "create_issue", contains = "login" }
-issue_2_created = { method_called = "create_issue", contains = "remember" }
-issue_3_created = { method_called = "create_issue", contains = "password" }
+issue_1_created = { method_called = "create_item", contains = "login" }
+issue_2_created = { method_called = "create_item", contains = "remember" }
+issue_3_created = { method_called = "create_item", contains = "password" }
 
 [scoring]
-min_commands = 3        # Just the 3 create commands
-max_commands = 7        # Allow cache check + list_projects + 3 creates + extra
-optimal_commands = 4    # cache show + 3 creates
+min_commands = 3
+max_commands = 7
+optimal_commands = 4
 base_score = 100
 
 [scoring.penalties]
 extra_command = -5
-redundant_fetch = -15   # Higher penalty - should use cache
+redundant_fetch = -15
 
 [scoring.bonuses]
-cache_use = 15         # Bonus for using cache
+cache_use = 15
 under_optimal = 5

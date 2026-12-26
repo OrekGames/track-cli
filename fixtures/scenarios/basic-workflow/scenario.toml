@@ -1,6 +1,3 @@
-# Basic Workflow Scenario
-# Tests: Issue lookup, commenting, and state change
-
 [scenario]
 name = "basic-workflow"
 description = "Find an issue, add a comment, and mark it as done"
@@ -27,19 +24,14 @@ Issue DEMO-1 is currently in the Open state.
 """
 
 [expected_outcomes]
-# The agent should fetch the issue
 issue_fetched = "DEMO-1"
-
-# The agent should add a comment
 comment_added = { method_called = "add_comment", issue = "DEMO-1", contains = "Starting" }
-
-# The agent should update the issue state
-state_updated = { method_called = "update_issue", issue = "DEMO-1" }
+state_updated = { method_called = "transition_item", issue = "DEMO-1" }
 
 [scoring]
-min_commands = 3        # Absolute minimum: get, comment, update
-max_commands = 6        # Allow some exploration
-optimal_commands = 4    # get + list_projects (optional) + comment + update
+min_commands = 3
+max_commands = 6
+optimal_commands = 4
 base_score = 100
 
 [scoring.penalties]

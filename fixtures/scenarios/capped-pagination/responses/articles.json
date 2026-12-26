@@ -1,53 +1,59 @@
 [
   {
     "id": "kb-1",
-    "id_readable": "KB-A-1",
-    "summary": "Getting Started",
-    "content": "Getting Started content.",
+    "key": "KB-A-1",
     "project": {
       "id": "0-1",
-      "name": "Demo Project",
-      "short_name": "DEMO"
+      "key": "DEMO",
+      "name": "Demo Project"
     },
-    "parent_article": null,
+    "title": "Getting Started",
+    "body": "Getting Started content.",
+    "body_lossy": false,
+    "parent": null,
     "has_children": false,
-    "tags": [],
-    "created": "2024-01-01T10:00:00Z",
-    "updated": "2024-01-15T14:00:00Z",
-    "reporter": null
+    "labels": [],
+    "author": null,
+    "url": null,
+    "created_at": "2024-01-01T10:00:00Z",
+    "updated_at": "2024-01-15T14:00:00Z"
   },
   {
     "id": "kb-2",
-    "id_readable": "KB-A-2",
-    "summary": "API Reference",
-    "content": "API Reference content.",
+    "key": "KB-A-2",
     "project": {
       "id": "0-1",
-      "name": "Demo Project",
-      "short_name": "DEMO"
+      "key": "DEMO",
+      "name": "Demo Project"
     },
-    "parent_article": null,
+    "title": "API Reference",
+    "body": "API Reference content.",
+    "body_lossy": false,
+    "parent": null,
     "has_children": false,
-    "tags": [],
-    "created": "2024-01-01T10:00:00Z",
-    "updated": "2024-01-15T14:00:00Z",
-    "reporter": null
+    "labels": [],
+    "author": null,
+    "url": null,
+    "created_at": "2024-01-01T10:00:00Z",
+    "updated_at": "2024-01-15T14:00:00Z"
   },
   {
     "id": "kb-3",
-    "id_readable": "KB-A-3",
-    "summary": "Release Notes",
-    "content": "Release Notes content.",
+    "key": "KB-A-3",
     "project": {
       "id": "0-1",
-      "name": "Demo Project",
-      "short_name": "DEMO"
+      "key": "DEMO",
+      "name": "Demo Project"
     },
-    "parent_article": null,
+    "title": "Release Notes",
+    "body": "Release Notes content.",
+    "body_lossy": false,
+    "parent": null,
     "has_children": false,
-    "tags": [],
-    "created": "2024-01-01T10:00:00Z",
-    "updated": "2024-01-15T14:00:00Z",
-    "reporter": null
+    "labels": [],
+    "author": null,
+    "url": null,
+    "created_at": "2024-01-01T10:00:00Z",
+    "updated_at": "2024-01-15T14:00:00Z"
   }
 ]

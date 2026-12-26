@@ -32,9 +32,9 @@ uses. What a command can do still depends on the service;
   configured can actually do before you rely on it.
 - **Rich context & workflows** — context aggregation, query templates, and
   workflow hints for humans and AI automation.
-- **Output Formats** — human-readable text, JSON (`-o json`), JSON Lines
-  (`-o jsonl`), and compact text for AI agents (`-o agent`); `--select` keeps
-  only the JSON fields you need.
+- **Output Formats** — compact text for AI agents by default (`-o agent`),
+  human-oriented colored text (`-o text`), JSON (`-o json`), and JSON Lines
+  (`-o jsonl`); `--select` keeps only the JSON fields you need.
 - **Flexible Config** — CLI flags, environment variables, or a config file.
 
 ## Next steps

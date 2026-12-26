@@ -2,22 +2,22 @@
   {
     "id": "lt-1",
     "name": "Subtask",
-    "source_to_target": "is parent for",
-    "target_to_source": "is subtask of",
-    "directed": true
+    "directed": true,
+    "outward": "is parent for",
+    "inward": "is subtask of"
   },
   {
     "id": "lt-2",
     "name": "Relates",
-    "source_to_target": "relates to",
-    "target_to_source": "relates to",
-    "directed": false
+    "directed": false,
+    "outward": "relates to",
+    "inward": "relates to"
   },
   {
     "id": "lt-3",
     "name": "Depend",
-    "source_to_target": "depends on",
-    "target_to_source": "is required for",
-    "directed": true
+    "directed": true,
+    "outward": "depends on",
+    "inward": "is required for"
   }
 ]

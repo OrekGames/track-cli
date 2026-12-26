@@ -6,10 +6,10 @@
 //! `docs/design/agent-integrations.md`). A tool without a documented
 //! mechanism gets nothing for it rather than a guess.
 
-use crate::cli::{AgentCommands, AgentScope, AgentTool, HookAgent, OutputFormat};
+use crate::cli::{AgentCommands, AgentScope, AgentTool, HookAgent};
 use crate::config::{env_path, home_dir};
 use crate::fsutil;
-use crate::output::{OUTPUT_ENV, OUTPUT_ENV_VALUE, output_json};
+use crate::output::{OUTPUT_ENV, OUTPUT_ENV_VALUE, Presenter};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
 use indexmap::IndexMap;
@@ -112,7 +112,7 @@ const PROJECT_INSTRUCTIONS: &str = "\
 This project's issues are managed with the `track` CLI.
 
 - Before reading or changing issues, run `track prime`. It prints this project's state names, required fields, valid values and users. Use those; do not guess them.
-- Add `-o agent` for compact output, or `-o json` to parse.
+- Output defaults to compact `agent` format; add `-o json` to parse (or `-o text` for colored human output).
 - A failed command prints `Code:` and often `Hint:`; follow the hint.
 - `track guide` lists reference topics, such as this backend's query syntax.";
 
@@ -123,7 +123,7 @@ const USER_INSTRUCTIONS: &str = "\
 In a project with a `.track.toml`, issues are managed with the `track` CLI.
 
 - Before reading or changing issues there, run `track prime`. It prints the project's state names, required fields, valid values and users. Use those; do not guess them.
-- Add `-o agent` for compact output, or `-o json` to parse.
+- Output defaults to compact `agent` format; add `-o json` to parse (or `-o text` for colored human output).
 - A failed command prints `Code:` and often `Hint:`; follow the hint.
 - `track guide` lists reference topics, such as the backend's query syntax.";
 
@@ -1089,16 +1089,16 @@ fn scope_name(scope: AgentScope) -> &'static str {
     }
 }
 
-pub fn handle_agent(action: &AgentCommands, format: OutputFormat) -> Result<()> {
+pub fn handle_agent(action: &AgentCommands, presenter: &Presenter<'_>) -> Result<()> {
     match action {
         AgentCommands::Install {
             scope,
             tools,
             skills_only,
             hooks_only,
-        } => install(*scope, tools, !*hooks_only, !*skills_only, format),
-        AgentCommands::Uninstall { scope, tools } => uninstall(*scope, tools, format),
-        AgentCommands::Status => status(format),
+        } => install(*scope, tools, !*hooks_only, !*skills_only, presenter),
+        AgentCommands::Uninstall { scope, tools } => uninstall(*scope, tools, presenter),
+        AgentCommands::Status => status(presenter),
     }
 }
 
@@ -1107,7 +1107,7 @@ fn install(
     tools: &[AgentTool],
     skills: bool,
     hooks: bool,
-    format: OutputFormat,
+    presenter: &Presenter<'_>,
 ) -> Result<()> {
     let roots = Roots::new(scope)?;
     let tools = selected(tools);
@@ -1196,42 +1196,41 @@ fn install(
         tools: reports,
         notes,
     };
-    match format {
-        OutputFormat::Json => output_json(&report)?,
-        OutputFormat::Text => {
-            use colored::Colorize;
-            for tool in &report.tools {
-                let nothing = tool.skill.is_none()
-                    && tool.session_hook.is_none()
-                    && tool.environment.is_none()
-                    && tool.instructions.is_empty()
-                    && tool.errors.is_empty();
-                if nothing {
-                    continue;
-                }
-                println!("{}:", tool.tool.bold());
-                if let Some(path) = &tool.skill {
-                    println!("  {} skill: {path}", "Installed".green());
-                }
-                if let Some(path) = &tool.session_hook {
-                    println!("  {} session hook: {path}", "Installed".green());
-                }
-                if let Some(path) = &tool.environment {
-                    println!(
-                        "  {} {OUTPUT_ENV}={OUTPUT_ENV_VALUE}: {path}",
-                        "Set".green()
-                    );
-                }
-                for path in &tool.instructions {
-                    println!("  {} instructions: {path}", "Updated".green());
-                }
-                for error in &tool.errors {
-                    println!("  {} {error}", "Not set up:".red());
-                }
+    if presenter.is_json() {
+        presenter.render_json(&report)?;
+    } else {
+        use colored::Colorize;
+        for tool in &report.tools {
+            let nothing = tool.skill.is_none()
+                && tool.session_hook.is_none()
+                && tool.environment.is_none()
+                && tool.instructions.is_empty()
+                && tool.errors.is_empty();
+            if nothing {
+                continue;
             }
-            for note in &report.notes {
-                println!("{} {note}", "Note:".yellow());
+            println!("{}:", tool.tool.bold());
+            if let Some(path) = &tool.skill {
+                println!("  {} skill: {path}", "Installed".green());
             }
+            if let Some(path) = &tool.session_hook {
+                println!("  {} session hook: {path}", "Installed".green());
+            }
+            if let Some(path) = &tool.environment {
+                println!(
+                    "  {} {OUTPUT_ENV}={OUTPUT_ENV_VALUE}: {path}",
+                    "Set".green()
+                );
+            }
+            for path in &tool.instructions {
+                println!("  {} instructions: {path}", "Updated".green());
+            }
+            for error in &tool.errors {
+                println!("  {} {error}", "Not set up:".red());
+            }
+        }
+        for note in &report.notes {
+            println!("{} {note}", "Note:".yellow());
         }
     }
     if !failed.is_empty() {
@@ -1240,7 +1239,7 @@ fn install(
     Ok(())
 }
 
-fn uninstall(scope: AgentScope, tools: &[AgentTool], format: OutputFormat) -> Result<()> {
+fn uninstall(scope: AgentScope, tools: &[AgentTool], presenter: &Presenter<'_>) -> Result<()> {
     let roots = Roots::new(scope)?;
     let tools = selected(tools);
     let mut removed: Vec<String> = Vec::new();
@@ -1347,33 +1346,32 @@ fn uninstall(scope: AgentScope, tools: &[AgentTool], format: OutputFormat) -> Re
         prune_empty_folders(&roots.project, &visited);
     }
 
-    match format {
-        OutputFormat::Json => output_json(&serde_json::json!({
+    if presenter.is_json() {
+        presenter.render_json(&serde_json::json!({
             "success": failed.is_empty(),
             "scope": scope_name(scope),
             "removed": removed,
             "kept": kept,
-        }))?,
-        OutputFormat::Text => {
-            if removed.is_empty() && kept.is_empty() {
-                println!("Nothing to remove for the {} scope.", scope_name(scope));
-            }
-            for item in &removed {
-                println!("Removed {item}");
-            }
-            for item in &kept {
-                println!("Kept {item}");
-            }
-            if !kept.is_empty() {
-                println!(
-                    "To remove what was kept, name those tools in --tools too, or run `track agent uninstall{}` without --tools.",
-                    if scope == AgentScope::Project {
-                        " --scope project"
-                    } else {
-                        ""
-                    }
-                );
-            }
+        }))?;
+    } else {
+        if removed.is_empty() && kept.is_empty() {
+            println!("Nothing to remove for the {} scope.", scope_name(scope));
+        }
+        for item in &removed {
+            println!("Removed {item}");
+        }
+        for item in &kept {
+            println!("Kept {item}");
+        }
+        if !kept.is_empty() {
+            println!(
+                "To remove what was kept, name those tools in --tools too, or run `track agent uninstall{}` without --tools.",
+                if scope == AgentScope::Project {
+                    " --scope project"
+                } else {
+                    ""
+                }
+            );
         }
     }
     if !failed.is_empty() {
@@ -1462,30 +1460,25 @@ fn scope_status(scope: AgentScope) -> Result<ScopeStatus> {
     })
 }
 
-fn status(format: OutputFormat) -> Result<()> {
+fn status(presenter: &Presenter<'_>) -> Result<()> {
     let scopes = vec![
         scope_status(AgentScope::User)?,
         scope_status(AgentScope::Project)?,
     ];
-    match format {
-        OutputFormat::Json => output_json(&serde_json::json!({ "scopes": scopes }))?,
-        OutputFormat::Text => {
-            for scope in &scopes {
-                println!("{} scope:", scope.scope);
+    if presenter.is_json() {
+        presenter.render_json(&serde_json::json!({ "scopes": scopes }))?;
+    } else {
+        for scope in &scopes {
+            println!("{} scope:", scope.scope);
+            println!(
+                "  {:<13} {:<14} {:<14} {:<14} environment",
+                "tool", "skill", "session hook", "instructions"
+            );
+            for tool in &scope.tools {
                 println!(
-                    "  {:<13} {:<14} {:<14} {:<14} environment",
-                    "tool", "skill", "session hook", "instructions"
+                    "  {:<13} {:<14} {:<14} {:<14} {}",
+                    tool.tool, tool.skill, tool.session_hook, tool.instructions, tool.environment
                 );
-                for tool in &scope.tools {
-                    println!(
-                        "  {:<13} {:<14} {:<14} {:<14} {}",
-                        tool.tool,
-                        tool.skill,
-                        tool.session_hook,
-                        tool.instructions,
-                        tool.environment
-                    );
-                }
             }
         }
     }
@@ -1495,7 +1488,7 @@ fn status(format: OutputFormat) -> Result<()> {
 /// `track guide [topic]`: the references the skill points to, from the
 /// binary itself, so they match the version in use and reach agents whose
 /// tool does not load skills.
-pub fn handle_guide(topic: Option<&str>, format: OutputFormat) -> Result<()> {
+pub fn handle_guide(topic: Option<&str>, presenter: &Presenter<'_>) -> Result<()> {
     let topics: Vec<(&str, &str)> = SKILL_FILES
         .iter()
         .filter_map(|(path, content)| {
@@ -1513,20 +1506,19 @@ pub fn handle_guide(topic: Option<&str>, format: OutputFormat) -> Result<()> {
     };
 
     let Some(topic) = topic else {
-        match format {
-            OutputFormat::Json => output_json(
+        if presenter.is_json() {
+            presenter.render_json(
                 &topics
                     .iter()
                     .map(|(name, content)| {
                         serde_json::json!({"topic": name, "read_when": purpose(content)})
                     })
                     .collect::<Vec<_>>(),
-            )?,
-            OutputFormat::Text => {
-                println!("Topics (track guide <topic>):");
-                for (name, content) in &topics {
-                    println!("  {name}: {}", purpose(content));
-                }
+            )?;
+        } else {
+            println!("Topics (track guide <topic>):");
+            for (name, content) in &topics {
+                println!("  {name}: {}", purpose(content));
             }
         }
         return Ok(());
@@ -1541,9 +1533,10 @@ pub fn handle_guide(topic: Option<&str>, format: OutputFormat) -> Result<()> {
         )
         .into());
     };
-    match format {
-        OutputFormat::Json => output_json(&serde_json::json!({"topic": name, "text": content}))?,
-        OutputFormat::Text => print!("{content}"),
+    if presenter.is_json() {
+        presenter.render_json(&serde_json::json!({"topic": name, "text": content}))?;
+    } else {
+        print!("{content}");
     }
     Ok(())
 }

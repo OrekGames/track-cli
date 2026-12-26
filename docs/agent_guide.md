@@ -8,7 +8,7 @@
 |--------|---------|
 | **Binary** | `track` (or `target/release/track` if not installed) |
 | **Backends** | YouTrack (default), Jira (`-b jira`/`-b j`), GitHub (`-b github`/`-b gh`), GitLab (`-b gitlab`/`-b gl`), Linear (`-b linear`/`-b lin`) |
-| **Output** | Text (default), JSON (`-o json`), JSON Lines (`-o jsonl`), or compact agent text (`-o agent`, or `TRACK_OUTPUT=agent`) |
+| **Output** | Compact agent text (default, `-o agent`), human text (`-o text` / `TRACK_OUTPUT=text`), JSON (`-o json`), or JSON Lines (`-o jsonl`) |
 | **Config** | `.track.toml` (project), `~/.tracker-cli/.track.toml` (global), env vars, or CLI flags |
 | **Cache** | `.tracker-cache/` (project) or `~/.tracker-cli/cache/` (global) - run `track cache refresh` for context |
 | **AI Context** | `track context` - aggregated context in single command |
@@ -360,10 +360,10 @@ track config get default_project
 |-----------|---------|
 | List fields | `track field list` or `track field ls` |
 | Create field | `track field create "Name" -t enum` |
-| Create field with values + attach | `track field new "Name" -t enum -p PROJ -v "Val1,Val2,Val3"` |
+| Create field with values + attach | `track field new "Name" -t enum -p PROJ --values "Val1,Val2,Val3"` |
 | List bundles | `track bundle list -t enum` |
-| Create bundle | `track bundle create "Name" -t enum -v "Val1,Val2"` |
-| Add bundle value | `track bundle add-value <id> -t enum -v "NewValue"` |
+| Create bundle | `track bundle create "Name" -t enum --values "Val1,Val2"` |
+| Add bundle value | `track bundle add-value <id> -t enum --value "NewValue"` |
 
 **Field types**: `enum`, `multi-enum`, `state`, `text`, `date`, `integer`, `float`, `period`
 
@@ -371,8 +371,8 @@ track config get default_project
 
 **State fields with resolved markers**:
 ```bash
-track field new "Status" -t state -p PROJ -v "Open,In Progress,Done" --resolved "Done"
-track bundle create "Bug Status" -t state -v "Open,Fixed,Closed" --resolved "Fixed,Closed"
+track field new "Status" -t state -p PROJ --values "Open,In Progress,Done" --resolved "Done"
+track bundle create "Bug Status" -t state --values "Open,Fixed,Closed" --resolved "Fixed,Closed"
 ```
 
 ### Article Operations (Knowledge Base)
@@ -483,29 +483,30 @@ track i ix --ids - --include comments --jsonl < ids.txt
 ```
 
 The JSON report shape is
-`{"total": N, "succeeded": N, "failed": N, "issues": [...], "errors": [{"id", "error"}]}`.
+`{"total": N, "succeeded": N, "failed": N, "items": [...], "errors": [{"key", "error", "code?"}]}`.
 `total` counts the results in this report; in query mode a `query_total` field
 carries the backend-reported match count when known (it can exceed `total` if
 the page was truncated by `--limit`; text mode prints a truncation note).
-Each entry in `issues` is the issue object plus `comments`/`links`/`subtasks`/`history`
+Each entry in `items` is the work item object plus `comments`/`relations`/`subtasks`/`history`
 arrays for the requested includes; an unsupported include capability becomes a
-structured entry in that issue's `warnings` array. Other include fetch failures
-are per-issue errors.
+structured entry in that item's `warnings` array. Other include fetch failures
+are per-item errors.
 `--all` and `--include comments` honour the `TRACK_MAX_RESULTS` cap and say when
-it cut them short: a capped issue set adds `capped_at` (the cap) to the report,
-a stderr hint in JSON/JSONL and a note in the text report; an issue whose
+it cut them short: a capped item set adds `capped_at` (the cap) to the report,
+a stderr hint in JSON/JSONL and a note in the text report; an item whose
 comments were cut gets a `comments` entry in its `warnings`.
-`issue get --full` reads the whole comment thread under the same cap; when the
-cap cut it, the JSON envelope adds `comments_capped_at` and the agent view's
-comment header says the ones shown are not the newest.
+`issue get --full` reads the whole comment thread under the same cap; in JSON mode
+comments are wrapped in `{"items": [...], "capped": bool}`, so when the cap cut
+them `comments.capped` is `true` and the agent view's comment header says the ones
+shown are not the newest.
 `subtasks` is a links-derived view: the subset of issue links whose type is a
 subtask/parent relationship (including types mapped to the canonical `subtask`
 or `parent` keywords via `[backend.link_mappings]`). Positional IDs and
 `--ids` can be combined; the merged list is deduplicated in input order.
 
-### Declarative Apply Plans
+### Declarative Apply Plans (`version: 3`)
 
-Use `track apply <plan.json>` when a workflow needs several dependent issue operations in one backend-scoped run. Plans are JSON-only and support `create_issue`, `update_issue`, `comment`, `link`, and guarded `delete_issue` operations.
+Use `track apply <plan.json>` when a workflow needs several dependent operations in one backend-scoped run. Plans are JSON-only (`deny_unknown_fields`) and support `create_item`, `patch_item`, `transition_item`, `comment`, `link`, `unlink`, and guarded `delete_item` operations.
 
 ```bash
 track apply plan.json --dry-run
@@ -514,63 +515,60 @@ track -o json apply plan.json
 track apply delete-plan.json --allow-delete
 ```
 
-Local refs from create operations are written as `$name` and resolve to the created or dedupe-reused issue ID in later operations. `--resume` uses only the explicit JSON state path you pass; it does not write hidden project state. Real `delete_issue` operations require `--allow-delete`; dry-runs can inspect delete plans without it.
+Local refs from `create_item` are written as `$name` and resolve to the created or dedupe-reused work item `key` in later operations. `--resume` writes a `0600` JSON journal only to the explicit path you pass; it does not write hidden project state. Real `delete_item` operations require `--allow-delete`; dry-runs can inspect delete plans without it.
 
 ```json
 {
-  "version": 1,
+  "version": 3,
   "defaults": {"project": "PROJ", "validate": true},
   "operations": [
     {
       "ref": "parent",
-      "op": "create_issue",
-      "summary": "Parent issue",
-      "fields": {"Priority": "Major"}
+      "op": "create_item",
+      "title": "Parent item",
+      "priority": "High",
+      "attributes": {"Components": ["Core"]},
+      "dedupe": {
+        "query": {"project": "PROJ", "stages_not_in": ["done", "canceled"], "text": "Parent item"},
+        "on_match": "reuse"
+      }
+    },
+    {
+      "op": "patch_item",
+      "item": "$parent",
+      "body": {"append": "\nUpdated by apply plan."},
+      "attributes": {"Components": null}
+    },
+    {
+      "op": "transition_item",
+      "item": "$parent",
+      "target": {"stage": "in_progress"}
     },
     {
       "op": "comment",
-      "issue": "$parent",
+      "item": "$parent",
       "body": "Created from an apply plan."
     }
   ]
 }
 ```
 
-**Field values** in `fields`: a string sets one value, an array sets multiple, and an **empty array (`[]`) clears the field**.
+**Attribute values** in `attributes`: plain values (`"TLS"`, `3`, `true`, `["Core", "CLI"]`) coerced via the project schema; in `patch_item`, `null` clears an attribute and omitting leaves it unchanged. `body` accepts a string (replace) or `{"append": "..."}`.
 
 ### Batch Output Format
-
-Text output shows success/failure summary:
-```
- 3 issues updated
-   PROJ-1
-   PROJ-2
-   PROJ-3
-```
-
-Partial failures show both:
-```
- 2/3 issues updated (1 failed)
-   PROJ-1
-   PROJ-2 - Invalid value for field 'State'
-   PROJ-3
-```
 
 JSON output provides structured results:
 ```json
 {
-  "total": 3,
+  "action": "updated",
   "succeeded": 2,
   "failed": 1,
-  "results": [
-    {"id": "PROJ-1", "success": true, "id_readable": "PROJ-1"},
-    {"id": "PROJ-2", "success": false, "error": "Invalid value..."},
-    {"id": "PROJ-3", "success": true, "id_readable": "PROJ-3"}
-  ]
+  "items": [{"id": "10234", "key": "PROJ-1", "...": "..."}],
+  "errors": [{"key": "PROJ-2", "code": "invalid_state", "error": "Invalid state..."}]
 }
 ```
 
-Every result is printed first; the command then exits `1` if any issue failed.
+Every item is reported first; the command then exits `6` (`partial_failure`) if any item failed.
 
 ---
 
@@ -1259,76 +1257,77 @@ track --format json p ls
 track -o jsonl i s "project: PROJ #Unresolved"
 track -o jsonl PROJ-123              # an object prints on a single line
 
-# Projected JSON/JSONL for `issue search` only
-track i s "project: PROJ #Unresolved" -o json --select id_readable,summary
+# Projected JSON/JSONL
+track i s --stage in_progress -o json --select key,title,status.stage,attributes.Components.value
 ```
 
 **Always use `-o json` or `-o jsonl` when parsing output programmatically.**
 
 `-o jsonl` works for every command that prints JSON (`completions` rejects it) and prints the
-same document as `-o json`, rendered compactly. When the document is an array (list commands
-such as `i s`, `p ls`, `i comments`), each element is one line and an empty array prints
-nothing; anything else (an object such as `i g`, a batch summary, a report) is a single line.
-Nested arrays stay inside their line. In both modes stdout holds only JSON; warnings, progress
-and errors go to stderr. `issue inspect --jsonl` is different: it streams one result per issue
-instead of the report.
+same document as `-o json`, rendered compactly. List commands such as `issue search` (`i s`),
+`project list` (`p ls`), `issue comments`, and `issue history` return a bare JSON array `[...]`
+under `-o json` (not an object envelope); under `-o jsonl`, each element is one line and an empty
+array prints nothing. Anything else (an object such as `i g`, a batch summary, a report) is a
+single line. Nested arrays stay inside their line. In both modes stdout holds only JSON; warnings,
+progress and errors go to stderr. `issue inspect --jsonl` streams one result per item.
 
 `--select` keeps only the listed fields of whatever JSON a command prints: comma-separated
 dotted paths, on any command, with `-o json` or `-o jsonl`. Paths walk into nested arrays, so
 they work on the `--full` and `inspect` envelopes too.
 
 ```bash
-track -o json i s "project: PROJ #Unresolved" --select id_readable,summary,fields.Priority
-track -o json PROJ-1 --full --select issue.id_readable,issue.fields.Stage,comments.text
-track -o jsonl p ls --select short_name
+track -o json i s --stage in_progress --select key,title,status.stage,status.name,priority,assignees.handle,attributes.Components.value
+track -o json PROJ-1 --full --select item.key,item.status.stage,comments.items.body
+track -o jsonl p ls --select key,name
 ```
 
-- `fields.<Name>` is an issue's custom field by name, as a plain value
-  (`{"fields": {"Priority": "Major"}}`); a field the issue has but with no value is `null`. It
-  exists only under `--select`; the default JSON is unchanged. Quote a name that holds `.` or
-  `,`: `fields."Est. time"`.
+- `attributes.<Name>.value` reads a custom attribute by name (matched **case-insensitively**,
+  emitting the canonical key). Quote a name that holds `.` or `,`:
+  `attributes."Story Points".value`.
+- Selecting a child on a nullable object field (`priority.name`, `parent.key`, `author.handle`)
+  projects `null` when that object is `null`.
 - A path missing from one record is omitted from that record.
 - A selection that matches nothing at all is an error (`select_no_match`, exit 5), not `{}`.
   After a write (create, update, delete, comment, ...) it is a warning on stderr instead: the
   write is done, so the command prints its whole JSON output and exits 0.
 - Text output (including `-o agent`) rejects the flag.
 
-### Agent output (`-o agent`)
+### Agent output (default, `-o agent`)
 
-`-o agent` is text written for an AI agent to read: no colour, no decoration, and nothing cut
-without saying so. Set `TRACK_OUTPUT=agent` to make it the default (an explicit `-o` still
-wins; an empty or unknown value is ignored).
+`agent` is the default output format: compact text written for an AI agent to read, with no color,
+no decoration, and nothing cut without saying so. Pass `-o text` or set `TRACK_OUTPUT=text` for
+human-oriented colored text (`TRACK_OUTPUT` overrides the default when `-o` is omitted; an explicit
+`-o` always wins, and an empty or unknown value is ignored).
 
 ```
-$ track -o agent i s "project: DEMO #Unresolved" --limit 2
-# id	state	priority	assignee	summary
-DEMO-1	Open	Normal	jdoe	Implement user authentication
-DEMO-2	In Progress	High	-	Fix login timeout
+$ track i s --stage todo,in_progress --limit 2
+# key	stage	status	priority	assignee	title
+DEMO-1	todo	Open	Normal	jdoe	Implement user authentication
+DEMO-2	in_progress	In Progress	High	-	Fix login timeout
 # 2 shown of 57; more may exist: --skip 2, or --all for everything
 ```
 
 | Command | Agent output |
 |---------|--------------|
-| `issue search` | One tab-separated line per issue, then a last line that says `complete` or how to get the rest |
-| `issue get` | Summary, every set field on one line, then the full description |
-| `issue get --full` | The same, plus every link (with its link id) and the last 20 comments in full; more are named with the command that lists them |
-| `issue create` / `update` | One line: what was done and the field values the issue ended up with |
+| `issue search` | TSV rows (`# key\tstage\tstatus\tpriority\tassignee\ttitle`), then a last line stating completeness |
+| `issue get` | Key and title, status/stage/priority/kind/assignees/milestone/parent, attributes, dates, then full body |
+| `issue get --full` | Same, plus relations (`[id] kind -> target_key`) and comments |
+| `issue create` / `update` / `start` / `done` | One line: what was done and the final status/stage/field values |
 | `issue comments`, `project fields`, batch results | One line per item; `project fields` includes the values |
-| `article list` / `search` | One line per article, without its content (`article get` prints it whole), then the same last line as `issue search` |
-| `context` | The `track prime` briefing |
-| everything else | The usual text, uncoloured |
+| `article list` / `search` | One line per document without body (`article get` prints it whole), then completeness footer |
+| `context` | The `track prime` briefing (plus unresolved items TSV when `--include-issues`) |
+| everything else | Uncolored plain text |
 
 It is typically a third to a fifth of the size of the JSON for the same data.
 
-When a search or list fills its limit, a one-line hint with the next `--skip` value (and a
-total when one is known) goes to stderr, in JSON and JSONL mode too: a full page of JSON
+When a search or list fills its limit, a one-line hint with the next `--cursor` or `--skip` value
+(and a total when one is known) goes to stderr, in JSON and JSONL mode too: a full page of JSON
 otherwise looks exactly like a complete result. `-o agent` puts the verdict on the last line of
 stdout instead, `complete` or how to get the rest, for `issue search`, `article list` and
 `article search` alike.
 
-`issue start` / `issue complete` JSON reports what the tracker did, not only what was asked:
-`state` is the requested state, `actual_state` the one the issue is in afterwards, `verified`
-whether they agree, and `warnings` why not. `id_readable` is the issue id.
+`issue start` / `issue complete` JSON reports:
+`{"success": true, "id": "10234", "key": "PROJ-123", "action": "completed", "requested": {"stage": "done"}, "status": {"name": "Done", "stage": "done"}}`.
 
 Subcommand help lists that command's own options. The global options (`-o`, `--select`, `-v`,
 `--color`, `-b`, `--config`, `--url`, `--token`, `--no-cache`, `--error-format`) are documented
@@ -1361,7 +1360,7 @@ The exit code says what kind of failure it was:
 | 0 | Success (a write the tracker only partly applied still exits 0, with a warning on stderr) | |
 | 1 | Any other failure | `api`, `parse`, `io`, `pagination_stalled`, `error` |
 | 2 | The command line did not parse | (clap's own message) |
-| 3 | Not found | `issue_not_found`, `project_not_found`, `not_found`, `template_not_found`, `unknown_topic` |
+| 3 | Not found | `item_not_found`, `project_not_found`, `not_found`, `template_not_found`, `unknown_topic` |
 | 4 | Not allowed or not set up | `auth`, `permission`, `not_configured`, `token_refused` |
 | 5 | Refused as given: fix the command | `unknown_field`, `invalid_value`, `read_only_field`, `invalid_state`, `invalid_input`, `select_no_match`, `unsupported`, `conflict` |
 | 6 | Some items of a batch failed | `partial_failure` |
@@ -1372,7 +1371,7 @@ The exit code says what kind of failure it was:
 |------|---------|
 | `auth` | The token was rejected |
 | `permission` | The token is valid but may not do this |
-| `issue_not_found`, `project_not_found`, `not_found` | No such issue, project or other resource (or the token cannot see it). `project_not_found` names the closest cached project key |
+| `item_not_found`, `project_not_found`, `not_found` | No such issue, project or other resource (or the token cannot see it). `project_not_found` names the closest cached project key |
 | `unknown_field`, `invalid_value`, `read_only_field` | Field validation failed; the message lists what is valid |
 | `invalid_state` | `issue start` / `complete` asked for a state the project does not have |
 | `template_not_found` | No such `-T` template, or it does not apply to this project |
@@ -1434,9 +1433,9 @@ track p ls                         # List projects
 
 # === CUSTOM FIELD ADMIN (YouTrack only) ===
 track field list                   # List field definitions
-track field new "Priority" -t enum -p PROJ -v "Low,Medium,High"
+track field new "Priority" -t enum -p PROJ --values "Low,Medium,High"
 track bundle list -t enum          # List bundles
-track bundle create "Status" -t state -v "Open,Done" --resolved "Done"
+track bundle create "Status" -t state --values "Open,Done" --resolved "Done"
 
 # === JIRA (when default or with -b j) ===
 track -b j PROJ-123                # Get issue (or just 'track PROJ-123' if default is jira)

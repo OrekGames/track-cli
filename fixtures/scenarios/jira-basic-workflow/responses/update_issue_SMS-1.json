@@ -1,14 +1,31 @@
 {
   "id": "10001",
-  "id_readable": "SMS-1",
-  "summary": "Implement SMS gateway integration",
-  "description": "Integrate with SMS gateway provider",
-  "project": { "id": "10000", "name": "SMS Project", "short_name": "SMS" },
-  "custom_fields": [
-    { "State": { "name": "Status", "value": "In Progress", "is_resolved": false } },
-    { "SingleEnum": { "name": "Priority", "value": "Medium" } }
-  ],
-  "tags": [],
-  "created": "2024-01-10T09:00:00Z",
-  "updated": "2024-01-20T10:00:00Z"
+  "key": "SMS-1",
+  "project": {
+    "id": "10000",
+    "key": "SMS",
+    "name": "SMS Project"
+  },
+  "kind": null,
+  "milestone": null,
+  "title": "Implement SMS gateway integration",
+  "body": "Integrate with SMS gateway provider",
+  "body_lossy": false,
+  "status": {
+    "name": "In Progress",
+    "stage": "in_progress"
+  },
+  "priority": {
+    "name": "Medium",
+    "level": "normal"
+  },
+  "assignees": [],
+  "labels": [],
+  "parent_key": null,
+  "attributes": {},
+  "url": null,
+  "version": null,
+  "created_at": "2024-01-10T09:00:00Z",
+  "updated_at": "2024-01-20T10:00:00Z",
+  "resolved_at": null
 }

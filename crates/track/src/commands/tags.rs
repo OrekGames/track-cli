@@ -1,28 +1,66 @@
-use crate::cli::{OutputFormat, TagCommands};
-use crate::lookup::Lookup;
-use crate::output::{output_list, output_result};
-use anyhow::{Context, Result};
-use tracker_core::CreateTag;
+//! `track tags` / `track label` command handlers over `CorePort::list_labels`
+//! and optional `LabelWritePort`.
 
-pub fn handle_tags(lookup: &Lookup, action: &TagCommands, format: OutputFormat) -> Result<()> {
+use anyhow::{Context, Result};
+
+use crate::app::AppContext;
+use crate::cli::TagCommands;
+use crate::domain::UpsertLabel;
+use crate::output::Presenter;
+
+pub fn handle_tags(
+    ctx: &AppContext<'_>,
+    action: &TagCommands,
+    presenter: &Presenter<'_>,
+) -> Result<()> {
     match action {
-        TagCommands::List => handle_list(lookup, format),
+        TagCommands::List { project } => {
+            let project_key = project
+                .as_deref()
+                .map(|p| ctx.lookup().resolve_project_key(p))
+                .transpose()?;
+            let labels = ctx
+                .backend
+                .list_labels(project_key.as_deref())
+                .context("Failed to list labels")?;
+            ctx.lookup().record_labels(&labels);
+            presenter.render_list(&labels)
+        }
         TagCommands::Create {
             name,
             tag_color,
             description,
             body_file,
         } => {
+            let writer = ctx.require_label_write()?;
             let resolved_desc = super::resolve_body(description.as_deref(), body_file.as_deref())?;
-            handle_create(
-                lookup,
-                name,
-                tag_color.as_deref(),
-                resolved_desc.as_deref(),
-                format,
-            )
+            let cmd = UpsertLabel {
+                name: name.clone(),
+                color: tag_color.as_deref().map(with_hash_prefix),
+                description: resolved_desc,
+            };
+            let created = writer
+                .create_label(&cmd)
+                .context("Failed to create label")?;
+            ctx.lookup().record_label(&created);
+            presenter.render_item(&created)
         }
-        TagCommands::Delete { name } => handle_delete(lookup, name),
+        TagCommands::Delete { name } => {
+            let writer = ctx.require_label_write()?;
+            writer
+                .delete_label(name)
+                .context("Failed to delete label")?;
+            ctx.lookup().remove_label(name);
+            if presenter.is_json() {
+                presenter.render_json(&serde_json::json!({
+                    "success": true,
+                    "deleted": name,
+                }))
+            } else {
+                eprintln!("Deleted label: {name}");
+                Ok(())
+            }
+        }
         TagCommands::Update {
             name,
             new_name,
@@ -30,59 +68,23 @@ pub fn handle_tags(lookup: &Lookup, action: &TagCommands, format: OutputFormat) 
             description,
             body_file,
         } => {
+            let writer = ctx.require_label_write()?;
             let resolved_desc = super::resolve_body(description.as_deref(), body_file.as_deref())?;
-            handle_update(
-                lookup,
-                name,
-                new_name.as_deref(),
-                tag_color.as_deref(),
-                resolved_desc.as_deref(),
-                format,
-            )
+            let cmd = UpsertLabel {
+                name: new_name.as_deref().unwrap_or(name).to_string(),
+                color: tag_color.as_deref().map(with_hash_prefix),
+                description: resolved_desc,
+            };
+            let updated = writer
+                .update_label(name, &cmd)
+                .context("Failed to update label")?;
+            if updated.name != *name {
+                ctx.lookup().remove_label(name);
+            }
+            ctx.lookup().record_label(&updated);
+            presenter.render_item(&updated)
         }
     }
-}
-
-fn handle_list(lookup: &Lookup, format: OutputFormat) -> Result<()> {
-    let tags = lookup.client().list_tags().context("Failed to list tags")?;
-    lookup.store_tags(&tags);
-
-    output_list(&tags, format)?;
-    Ok(())
-}
-
-fn handle_create(
-    lookup: &Lookup,
-    name: &str,
-    color: Option<&str>,
-    description: Option<&str>,
-    format: OutputFormat,
-) -> Result<()> {
-    let tag = CreateTag {
-        name: name.to_string(),
-        color: color.map(with_hash_prefix),
-        description: description.map(|d| d.to_string()),
-    };
-
-    let created = lookup
-        .client()
-        .create_tag(&tag)
-        .context("Failed to create tag")?;
-    lookup.record_tag(&created, None);
-
-    output_result(&created, format)?;
-    Ok(())
-}
-
-fn handle_delete(lookup: &Lookup, name: &str) -> Result<()> {
-    lookup
-        .client()
-        .delete_tag(name)
-        .context("Failed to delete tag")?;
-    lookup.record_tag_deleted(name);
-
-    eprintln!("Deleted tag: {}", name);
-    Ok(())
 }
 
 /// Accept hex colors with or without the leading `#` and always send it.
@@ -90,32 +92,8 @@ fn with_hash_prefix(color: &str) -> String {
     if color.starts_with('#') {
         color.to_string()
     } else {
-        format!("#{}", color)
+        format!("#{color}")
     }
-}
-
-fn handle_update(
-    lookup: &Lookup,
-    current_name: &str,
-    new_name: Option<&str>,
-    color: Option<&str>,
-    description: Option<&str>,
-    format: OutputFormat,
-) -> Result<()> {
-    let tag = CreateTag {
-        name: new_name.unwrap_or(current_name).to_string(),
-        color: color.map(with_hash_prefix),
-        description: description.map(|d| d.to_string()),
-    };
-
-    let updated = lookup
-        .client()
-        .update_tag(current_name, &tag)
-        .context("Failed to update tag")?;
-    lookup.record_tag(&updated, Some(current_name));
-
-    output_result(&updated, format)?;
-    Ok(())
 }
 
 #[cfg(test)]

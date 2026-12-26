@@ -1,20 +1,37 @@
 {
   "id": "2-1",
-  "id_readable": "DEMO-1",
-  "summary": "Implement user authentication",
-  "description": null,
+  "key": "DEMO-1",
   "project": {
     "id": "0-1",
-    "name": "Demo Project",
-    "short_name": "DEMO"
+    "key": "DEMO",
+    "name": "Demo Project"
   },
-  "custom_fields": [
-    { "State": { "name": "State", "value": "Open", "is_resolved": false } }
+  "kind": null,
+  "milestone": null,
+  "title": "Implement user authentication",
+  "body": null,
+  "body_lossy": false,
+  "status": {
+    "name": "Open",
+    "stage": "todo"
+  },
+  "priority": null,
+  "assignees": [],
+  "labels": [
+    {
+      "id": "tag-1",
+      "name": "backend"
+    },
+    {
+      "id": "tag-4",
+      "name": "reviewed"
+    }
   ],
-  "tags": [
-    { "id": "tag-1", "name": "backend" },
-    { "id": "tag-4", "name": "reviewed" }
-  ],
-  "created": "2024-01-10T09:00:00Z",
-  "updated": "2024-01-20T10:00:00Z"
+  "parent_key": null,
+  "attributes": {},
+  "url": null,
+  "version": null,
+  "created_at": "2024-01-10T09:00:00Z",
+  "updated_at": "2024-01-20T10:00:00Z",
+  "resolved_at": null
 }

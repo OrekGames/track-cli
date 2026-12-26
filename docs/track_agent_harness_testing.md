@@ -194,13 +194,13 @@ issue_fetched = "DEMO-1"
 # Complex: check method, issue, and content
 comment_added = { method_called = "add_comment", issue = "DEMO-1", contains = "Starting" }
 
-# For create operations: checks summary field
-issue_created = { method_called = "create_issue", contains = "login" }
+# For create operations: checks title field
+issue_created = { method_called = "create_item", contains = "login" }
 ```
 
 The `contains` field checks different locations based on `method_called`:
-- `create_issue` → checks `summary` argument
-- `add_comment` → checks `text` argument
+- `create_item` → checks `title` argument
+- `add_comment` → checks `body` argument
 - Other methods → checks all string arguments
 
 ### Scoring
@@ -286,14 +286,14 @@ Max turns: 20
 Track binary: /path/to/target/debug/track
 
 Executing: track issue get DEMO-1 -o json
-Output: { "id": "2-1", "id_readable": "DEMO-1", ... }
+Output: { "id": "2-1", "key": "DEMO-1", ... }
 
 Agent: Issue DEMO-1 is in "Open" state. Adding comment and updating state.
 
 Executing: track issue comment DEMO-1 -m "Starting work on this issue"
 Output: Comment added to DEMO-1
 
-Executing: track issue update DEMO-1 --state "In Progress"
+Executing: track issue update DEMO-1 --status "In Progress"
 Output: DEMO-1 - Implement user authentication...
 
 Agent: Task completed successfully.
@@ -314,6 +314,18 @@ Expected Outcomes:
   ✓ issue_fetched
   ✓ comment_added
   ✓ state_updated
+```
+
+### Offline Call-Log Evaluation (formerly `track eval`)
+
+In v3.0, scenario evaluation and mock call-log management live on `track-agent`:
+
+```bash
+track-agent status                         # Show whether TRACK_MOCK_DIR is active
+track-agent evaluate <SCENARIO>            # Score existing call_log.jsonl (--min-score, --strict)
+track-agent evaluate-all --path ./fixtures/scenarios
+track-agent clear <SCENARIO>               # Clear one scenario call log
+track-agent clear-all --path ./fixtures/scenarios
 ```
 
 ## Test Results
@@ -376,17 +388,20 @@ Note: Claude Code must be installed and authenticated on the CI runner.
 | File | Purpose |
 |------|---------|
 | `crates/agent-harness/src/main.rs` | CLI entry point, provider dispatch |
+| `crates/agent-harness/src/eval_cli.rs` | Offline `evaluate`, `evaluate-all`, `status`, `clear`, `clear-all` commands |
+| `crates/agent-harness/src/evaluator.rs` | Outcome checking and scoring |
+| `crates/agent-harness/src/scenario.rs` | Scenario TOML loading |
 | `crates/agent-harness/src/runner.rs` | Anthropic API session runner |
 | `crates/agent-harness/src/claude_code.rs` | Claude Code CLI runner |
 | `crates/agent-harness/src/anthropic.rs` | Anthropic API client |
 | `crates/agent-harness/src/tools.rs` | Tool definitions and execution |
-| `crates/tracker-mock/src/evaluator.rs` | Outcome checking and scoring |
+| `crates/track/src/adapters/mock.rs` | Feature-gated `MockBackend` (`features = ["mock"]`) |
 
 ### Dependencies
 
 ```toml
 [dependencies]
-tracker-mock = { path = "../tracker-mock" }
+track = { path = "../track", features = ["mock"] }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

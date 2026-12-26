@@ -1,39 +1,24 @@
 [scenario]
-name = "GitLab Basic Workflow"
+name = "gitlab-basic-workflow"
 description = "Tests basic GitLab issue operations: get, comment, search, labels, links"
 backend = "gitlab"
+difficulty = "easy"
+tags = ["gitlab", "basic", "workflow"]
 
-[config]
-url = "https://gitlab.example.com/api/v4"
-token = "glpat-test-token"
-project_id = "42"
+[setup]
+prompt = """
+Fetch GitLab issue #1 in project myproject, add a comment saying "Starting work", search for open issues, and list project labels.
+"""
+default_project = "myproject"
 
-[[steps]]
-action = "get_issue"
-args = { issue_id = "#1" }
-expect = { id = "1", id_readable = "#1", summary = "Fix login bug" }
+[expected_outcomes]
+issue_fetched = { method_called = "get_item", issue = "1" }
+comment_added = { method_called = "add_comment", issue = "1", contains = "Starting" }
+issues_searched = { method_called = "search_items" }
+labels_listed = { method_called = "list_labels" }
 
-[[steps]]
-action = "add_comment"
-args = { issue_id = "#1", text = "Investigating the issue now" }
-expect = { author_login = "testuser" }
-
-[[steps]]
-action = "get_comments"
-args = { issue_id = "#1" }
-expect = { count = 1 }
-
-[[steps]]
-action = "search_issues"
-args = { query = "bug" }
-expect = { min_count = 1 }
-
-[[steps]]
-action = "list_tags"
-args = {}
-expect = { min_count = 2 }
-
-[[steps]]
-action = "get_issue_links"
-args = { issue_id = "#1" }
-expect = { count = 1 }
+[scoring]
+min_commands = 4
+max_commands = 8
+optimal_commands = 4
+base_score = 100

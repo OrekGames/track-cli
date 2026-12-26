@@ -1,81 +1,52 @@
+//! `track open` and `track <KEY> [--full]` shortcut handlers.
+
 use anyhow::Result;
+use colored::Colorize;
 
-use crate::cli::{self, Backend};
-use crate::config::Config;
-use crate::output;
-use tracker_core::IssueTracker;
+use crate::app::AppContext;
+use crate::errors::{CliCode, CliError};
+use crate::output::Presenter;
 
-/// Browser URL of `issue_id` on the tracker at `base_url`, or of the tracker
-/// itself (dashboard) when no issue is given.
-fn browser_url(backend: Backend, base_url: &str, issue_id: Option<&str>) -> String {
-    let base_url = base_url.trim_end_matches('/');
-    match issue_id {
-        // Jira serves issue pages under /browse/; YouTrack and Linear under /issue/.
-        Some(id) if backend == Backend::Jira => format!("{base_url}/browse/{id}"),
-        Some(id) => format!("{base_url}/issue/{id}"),
-        None => base_url.to_string(),
-    }
-}
-
+/// Open a work item or the tracker dashboard in the default browser using
+/// [`CorePort::web_url`](crate::ports::CorePort::web_url).
 pub fn handle_open(
-    client: &dyn IssueTracker,
+    ctx: &AppContext<'_>,
     id: Option<&str>,
-    config: &Config,
-    backend: Backend,
-    format: cli::OutputFormat,
+    presenter: &Presenter<'_>,
 ) -> Result<()> {
-    use colored::Colorize;
+    let url = ctx.backend.web_url(id)?;
+    let opened = open::that(&url).is_ok();
 
-    // GitHub and GitLab are configured with API URLs, so they build their own
-    // browser URLs; the other backends serve their UI from the configured URL.
-    let url = match client.web_url(id)? {
-        Some(url) => url,
-        None => {
-            let base_url = config
-                .url
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("No URL configured"))?;
-            browser_url(backend, base_url, id)
+    if presenter.is_json() {
+        if opened {
+            presenter.render_json(&serde_json::json!({
+                "success": true,
+                "url": url,
+            }))?;
+        } else {
+            presenter.render_json(&serde_json::json!({
+                "success": false,
+                "url": url,
+                "error": "Failed to open browser",
+            }))?;
         }
-    };
-
-    // Try to open in browser
-    let result = open::that(&url);
-
-    match format {
-        cli::OutputFormat::Json => {
-            if result.is_ok() {
-                output::output_json(&serde_json::json!({
-                    "success": true,
-                    "url": url
-                }))?;
-            } else {
-                output::output_json(&serde_json::json!({
-                    "success": false,
-                    "url": url,
-                    "error": "Failed to open browser"
-                }))?;
-            }
-        }
-        cli::OutputFormat::Text => {
-            if result.is_ok() {
-                if let Some(issue_id) = id {
-                    println!("Opening {} in browser...", issue_id.cyan().bold());
-                } else {
-                    println!("Opening dashboard in browser...");
-                }
-            } else {
-                // If we can't open the browser, at least print the URL
-                println!("Could not open browser. URL: {}", url.cyan());
-            }
-        }
+        return Ok(());
     }
 
+    if opened {
+        if let Some(item_key) = id {
+            presenter.render_text(&format!("Opening {} in browser...", item_key.cyan().bold()))?;
+        } else {
+            presenter.render_text("Opening dashboard in browser...")?;
+        }
+    } else {
+        presenter.render_text(&format!("Could not open browser. URL: {}", url.cyan()))?;
+    }
     Ok(())
 }
 
-/// Check if a string looks like an issue ID (e.g., PROJ-123)
-fn is_issue_id(s: &str) -> bool {
+/// Check if a string looks like a work item key (e.g., `PROJ-123`).
+pub fn is_issue_id(s: &str) -> bool {
     let parts: Vec<&str> = s.split('-').collect();
     parts.len() == 2
         && !parts[0].is_empty()
@@ -84,30 +55,51 @@ fn is_issue_id(s: &str) -> bool {
         && parts[1].chars().all(|c| c.is_ascii_digit())
 }
 
-/// The issue ID a `track PROJ-123 [--full]` shortcut names, or the error for
-/// an unrecognized subcommand.
-pub fn shortcut_issue_id(args: &[String]) -> Result<&str> {
-    match args.first() {
-        Some(id) if is_issue_id(id) => Ok(id),
-        Some(cmd) => Err(anyhow::anyhow!(
-            "unrecognized subcommand '{}'. Run 'track --help' for usage.",
-            cmd
-        )),
-        None => Err(anyhow::anyhow!(
-            "unrecognized subcommand. Run 'track --help' for usage."
-        )),
+fn parse_issue_shortcut(args: &[String]) -> Result<(&str, bool)> {
+    let key = match args.first() {
+        Some(id) if is_issue_id(id) => id.as_str(),
+        Some(cmd) => {
+            return Err(anyhow::anyhow!(
+                "unrecognized subcommand '{cmd}'. Run 'track --help' for usage."
+            ));
+        }
+        None => {
+            return Err(anyhow::anyhow!(
+                "unrecognized subcommand. Run 'track --help' for usage."
+            ));
+        }
+    };
+    let mut full = false;
+    for arg in &args[1..] {
+        if arg == "--full" {
+            full = true;
+        } else {
+            return Err(CliError::new(
+                CliCode::InvalidInput,
+                format!(
+                    "Unexpected argument '{arg}' in work item shortcut. Usage: track {key} [--full]"
+                ),
+            )
+            .into());
+        }
     }
+    Ok((key, full))
 }
 
-/// `track PROJ-123 [--full]` is shorthand for `track issue get PROJ-123 [--full]`.
+/// Extract the work item key from a `track PROJ-123 [--full]` shortcut, or
+/// return an error for an unrecognized subcommand or trailing flag.
+pub fn shortcut_issue_id(args: &[String]) -> Result<&str> {
+    parse_issue_shortcut(args).map(|(key, _)| key)
+}
+
+/// `track PROJ-123 [--full]` shorthand for `track issue get PROJ-123 [--full]`.
 pub fn handle_issue_shortcut(
-    client: &dyn IssueTracker,
+    ctx: &AppContext<'_>,
     args: &[String],
-    format: cli::OutputFormat,
+    presenter: &Presenter<'_>,
 ) -> Result<()> {
-    let id = shortcut_issue_id(args)?;
-    let full = args.iter().any(|a| a == "--full");
-    super::issue::handle_get(client, id, full, format)
+    let (key, full) = parse_issue_shortcut(args)?;
+    super::issue::handle_get(ctx, key, full, presenter)
 }
 
 #[cfg(test)]
@@ -115,73 +107,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn browser_url_uses_backend_issue_path() {
-        assert_eq!(
-            browser_url(Backend::Jira, "https://acme.atlassian.net/", Some("PROJ-1")),
-            "https://acme.atlassian.net/browse/PROJ-1"
-        );
-        assert_eq!(
-            browser_url(Backend::YouTrack, "https://yt.example.com", Some("PROJ-1")),
-            "https://yt.example.com/issue/PROJ-1"
-        );
-        assert_eq!(
-            browser_url(Backend::Linear, "https://linear.app/acme/", Some("ENG-7")),
-            "https://linear.app/acme/issue/ENG-7"
-        );
-        assert_eq!(
-            browser_url(Backend::Jira, "https://acme.atlassian.net/", None),
-            "https://acme.atlassian.net"
-        );
-    }
-
-    #[test]
-    fn is_issue_id_valid_standard() {
+    fn is_issue_id_validates_key_shape() {
         assert!(is_issue_id("PROJ-123"));
         assert!(is_issue_id("A-1"));
-        assert!(is_issue_id("DEMO-42"));
-        assert!(is_issue_id("MY2PROJ-99"));
-    }
-
-    #[test]
-    fn is_issue_id_valid_lowercase() {
         assert!(is_issue_id("proj-123"));
-        assert!(is_issue_id("demo-1"));
-    }
+        assert!(is_issue_id("MY2PROJ-99"));
 
-    #[test]
-    fn is_issue_id_invalid_no_dash() {
         assert!(!is_issue_id("PROJ123"));
-        assert!(!is_issue_id("abc"));
-        assert!(!is_issue_id("123"));
-    }
-
-    #[test]
-    fn is_issue_id_invalid_empty_parts() {
         assert!(!is_issue_id("-123"));
         assert!(!is_issue_id("PROJ-"));
-        assert!(!is_issue_id("-"));
-    }
-
-    #[test]
-    fn is_issue_id_invalid_multiple_dashes() {
         assert!(!is_issue_id("PROJ-SUB-123"));
-        assert!(!is_issue_id("A-B-1"));
-    }
-
-    #[test]
-    fn is_issue_id_invalid_non_digit_suffix() {
         assert!(!is_issue_id("PROJ-abc"));
-        assert!(!is_issue_id("PROJ-12a"));
-    }
-
-    #[test]
-    fn is_issue_id_invalid_special_chars_prefix() {
         assert!(!is_issue_id("PR@J-123"));
-        assert!(!is_issue_id("PR OJ-123"));
+        assert!(!is_issue_id(""));
     }
 
     #[test]
-    fn is_issue_id_empty_string() {
-        assert!(!is_issue_id(""));
+    fn shortcut_rejects_unknown_trailing_flags() {
+        let ok = vec!["PROJ-12".to_string(), "--full".to_string()];
+        assert_eq!(parse_issue_shortcut(&ok).unwrap(), ("PROJ-12", true));
+
+        let bad = vec!["PROJ-12".to_string(), "--bogus".to_string()];
+        let err = parse_issue_shortcut(&bad).unwrap_err();
+        assert_eq!(crate::errors::code_of(&err), "invalid_input");
     }
 }

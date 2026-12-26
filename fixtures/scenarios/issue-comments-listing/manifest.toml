@@ -1,8 +1,4 @@
-# Request-to-Response Mapping for issue-comments-listing scenario
-
-# =============================================================================
-# Project Operations
-# =============================================================================
+# v3.0 MockBackend manifest
 
 [[responses]]
 method = "list_projects"
@@ -12,62 +8,50 @@ file = "list_projects.json"
 method = "get_project"
 file = "get_project_DEMO.json"
 [responses.args]
-id = "DEMO"
+key = "DEMO"
 
 [[responses]]
-method = "get_project_custom_fields"
+method = "project_schema"
 file = "project_custom_fields.json"
 [responses.args]
-project_id = "*"
-
-# =============================================================================
-# Issue Operations
-# =============================================================================
+project = "*"
 
 [[responses]]
-method = "get_issue"
+method = "get_item"
 file = "get_issue_DEMO-1.json"
 [responses.args]
-id = "DEMO-1"
+key = "DEMO-1"
 
 [[responses]]
-method = "get_issue"
+method = "get_item"
 file = "get_issue_DEMO-2.json"
 [responses.args]
-id = "DEMO-2"
-
-# =============================================================================
-# Comment Operations
-# =============================================================================
+key = "DEMO-2"
 
 [[responses]]
-method = "get_comments"
+method = "list_comments"
 file = "get_comments_DEMO-1.json"
 [responses.args]
-issue_id = "DEMO-1"
+key = "DEMO-1"
 
 [[responses]]
-method = "get_comments"
+method = "list_comments"
 file = "get_comments_DEMO-2.json"
 [responses.args]
-issue_id = "DEMO-2"
+key = "DEMO-2"
 
 [[responses]]
 method = "add_comment"
 file = "add_comment_DEMO-1.json"
 [responses.args]
-issue_id = "DEMO-1"
+key = "DEMO-1"
 
 [[responses]]
 method = "add_comment"
 file = "add_comment_DEMO-2.json"
 [responses.args]
-issue_id = "DEMO-2"
-
-# =============================================================================
-# Supporting Operations
-# =============================================================================
+key = "DEMO-2"
 
 [[responses]]
-method = "list_tags"
+method = "list_labels"
 file = "list_tags.json"

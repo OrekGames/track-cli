@@ -94,16 +94,18 @@ track PROJ-123              # Get an issue (shortcut for `issue get`)
 track PROJ-123 --full       # With comments, links, and subtasks
 track open PROJ-123         # Open in browser
 
-track i s "project: PROJ #Unresolved"          # Search (YouTrack/Linear syntax)
-track i new -p PROJ -s "New issue"             # Create
-track i u PROJ-123 --field "Priority=Critical" # Update
+track i s --stage todo,in_progress             # Portable structured search
+track i s "project: PROJ #Unresolved"          # Native query (YouTrack syntax)
+track i new -p PROJ --title "New item"         # Create (-s/--summary alias also works)
+track i u PROJ-123 --priority High             # Update
 
 track wiki list -p PROJ                        # List wiki pages in a project
 ```
 
-Add `-o json` (or `--format json`) to any command for machine-readable output:
+Output defaults to compact `agent` text (no color, explicit completeness footers). Pass `-o text` (or set `TRACK_OUTPUT=text`) for human-oriented colored output, or `-o json` / `-o jsonl` for machine-readable output:
 
 ```bash
+track -o text PROJ-123
 track -o json PROJ-123
 ```
 

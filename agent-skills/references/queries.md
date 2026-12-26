@@ -1,62 +1,74 @@
-# Query syntax across backends and `-T` templates
+# Queries, structured filters, and `-T` templates
 
-Read when translating a search between backends, or using `-T` templates and workflow packs.
+Read when searching across backends, filtering portably, or configuring `[workflow_pack]` templates.
 
-## Syntax Comparison
+## Two Query Modes
 
-| Concept | YouTrack | Jira JQL | GitHub Search | GitLab Filters |
-|---------|----------|----------|---------------|----------------|
-| Project | `project: PROJ` | `project = PROJ` | implicit (owner/repo) | implicit (project_id) |
-| Unresolved | `#Unresolved` | `resolution IS EMPTY` | `is:open` | `state=opened` |
-| Resolved | `#Resolved` | `resolution IS NOT EMPTY` | `is:closed` | `state=closed` |
-| Status | `State: {In Progress}` | `status = "In Progress"` | `label:in-progress` | `labels=in-progress` |
-| Current user | `Assignee: me` | `assignee = currentUser()` | `assignee:@me` | `assignee_username=@me` |
-| Priority | `Priority: Major` | `priority = Major` | `label:priority-major` | `labels=priority::major` |
-| Text search | `summary: keyword` | `summary ~ "keyword"` | `keyword` (in query) | `search=keyword` |
+1. **Structured Filter (`FilterSpec`) — portable across backends**:
+   Pass CLI filter flags directly to `track i s` (or a structured JSON object in `apply` `dedupe.query` / `[[workflow_pack.queries]]`):
+   ```bash
+   track i s --stage triage,todo,in_progress
+   track i s --stage in_progress --priority urgent,high --assignee me
+   track i s --project PROJ --kind Bug --label networking --milestone v3.0 --text "timeout"
+   track i s --status "In Progress" --assignee unassigned
+   ```
+   Flags: `--stage`, `--status` (alias `--state`), `--priority` (`urgent|high|normal|low|none`), `--kind`, `--assignee` (`me|unassigned|<handle>`), `--label` (alias `--tag`, repeatable, ALL must match), `--milestone`, `--text`, `--project` (`-p`).
+   Each backend declares `FilterCaps` (visible in `track doctor -o json`). Requesting an unsupported predicate (for example `is_ready` on SaaS trackers or `--milestone` on YouTrack) fails fast with `unsupported_filter` (exit `5`).
 
-Jira fragments above must be embedded in a full query containing `=`/`AND`/`OR` (see passthrough rule); standalone fragments get rewritten as text search.
+2. **Native Query — passed verbatim**:
+   Pass a positional query string to `track i s "<query>"`. Each backend executes it in its native syntax.
 
-## Query Templates
+## Native Syntax Comparison
 
-Built-in templates are fitted to each project whose schema is cached (YouTrack and Jira): they
-use the project's own state field name, and `high_priority`, `in_progress` and `bugs` are built
-from the values the project really has. A template with no fitting value is left out for that
-project, and `-T` says so instead of running a query that matches nothing.
+| Concept | YouTrack | Jira JQL | GitHub Search | GitLab Filters | Linear |
+|---------|----------|----------|---------------|----------------|--------|
+| Project | `project: PROJ` | `project = PROJ` | implicit (`owner/repo`) | implicit (`project_id`) | `project: ORE` |
+| Unresolved | `#Unresolved` | `statusCategory != Done` | `is:open` | `state=opened` | `project: ORE #Unresolved` |
+| Resolved | `#Resolved` | `statusCategory = Done` | `is:closed` | `state=closed` | — |
+| Status | `State: {In Progress}` | `status = "In Progress"` | `label:in-progress` | `labels=in-progress` | `state: {In Progress}` |
+| Current user | `Assignee: me` | `assignee = currentUser()` | `assignee:@me` | `assignee_username=@me` | `assignee: me` |
+| Priority | `Priority: Major` | `priority = Major` | `label:priority-major` | `labels=priority::major` | `priority: High` |
+| Text search | `summary: keyword` | `summary ~ "keyword"` | `keyword` | `search=keyword` | `keyword` |
 
-`-T` / `--template` matches a `[workflow_pack]` query in config first (case-insensitive), then cached built-ins. Pack queries are not written into `.tracker-cache/`. Built-ins still resolve from the **local cache** — run `track cache refresh` if no pack defines the name, or `-T` fails with "Template not found". Cached built-ins are backend-scoped: the cache records the backend that wrote it, and `workflow list` / `-T` resolution only use templates matching the selected backend; a cache refreshed for another backend is ignored, not leaked.
+## `-T` Query Templates & Precedence
+
+`track i s -T <name>` resolves templates in strict precedence order:
+1. **Repo/user `[workflow_pack]`** (selected whole from `--config`, else `./.track.toml`, else `~/.tracker-cli/.track.toml`).
+2. **Cached server templates** (`ProjectSchema.server_templates` in `snapshot.json`).
+3. **Universal portable `FilterSpec` built-ins** (always available offline — no backend-specific query syntax required):
+   - `unresolved`: `stages_not_in: ["done", "canceled"]`
+   - `in_progress`: `stages_in: ["in_progress"]`
+   - `my_issues`: `assignee: "me", stages_not_in: ["done", "canceled"]`
+   - `high_priority`: `priorities_in: ["urgent", "high"], stages_not_in: ["done", "canceled"]`
+   - `bugs`: `kinds_in: ["Bug"], stages_not_in: ["done", "canceled"]`
+   - `recent`: `updated_since: now - 7d, sort: "updated_desc"`
+
+```bash
+track workflow list             # Effective pack + server templates + built-ins (offline)
+track workflow show             # Selected pack, source, and queries
+track workflow validate         # Offline validation (shadows_builtin is a warning)
+track i s -T unresolved -p PROJ
+track i s -T ready -p PROJ
+```
+
+### `[workflow_pack]` Format
+
+Queries accept either a **native string** (`query = "..."` or `raw = "..."`) or a **structured `FilterSpec` table**:
 
 ```toml
 [workflow_pack]
-name = "Orek backlog"
+name = "Team Backlog"
 default_project = "PROJ"
 
 [[workflow_pack.queries]]
 name = "ready"
-description = "Issues ready for implementation."
+description = "Items ready for implementation."
+query = { stages_in = ["todo"], labels_all = ["ready"] }
+
+[[workflow_pack.queries]]
+name = "yt_custom"
+description = "Native YouTrack query."
 query = "project: {PROJECT} #Unresolved State: {Ready}"
 ```
 
-```bash
-track workflow list                 # Pack first, then unshadowed built-ins (offline)
-track workflow show                 # Selected pack + source
-track workflow validate             # Offline; shadows_builtin is a warning
-track i s -T ready -p PROJ          # Pack query when defined
-track i s -T unresolved -p PROJ     # All unresolved issues (or pack override)
-track i s -T my_issues -p PROJ      # Assigned to current user
-track i s -T recent -p PROJ         # Recently updated
-track i s -T high_priority -p PROJ  # High-priority issues
-track i s -T in_progress -p PROJ    # Currently in progress
-track i s -T bugs -p PROJ           # Bug type issues
-```
-
-Availability and meaning vary by backend:
-
-| Template | YouTrack | Jira | GitHub | GitLab | Linear |
-|----------|----------|------|--------|--------|--------|
-| `unresolved`, `my_issues`, `bugs` | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `recent` | ✓ (7 days) | ✓ (7 days) | ✓ (sort only) | ✓ (sort only) | — |
-| `high_priority` | ✓ (Critical/Major) | ✓ (Highest/High) | — | ✓ (`priority::high` label) | ✓ (High) |
-| `in_progress` | ✓ | ✓ | — | — | ✓ |
-| GitHub extras | | | `enhancements`, `no_assignee` | | |
-
-**Pack validation & precedence**: one pack is selected whole — `--config` / `TRACKER_CONFIG`, else `./.track.toml`, else `~/.tracker-cli/.track.toml`; a project pack shadows the global one. Query names must be lowercase snake_case (`^[a-z][a-z0-9_]*$`), unique within the pack (case-insensitive), with non-empty name/description/query; semantic errors (empty name, duplicates, unknown keys) fail `-T` search and `workflow` commands with a nonzero exit instead of silently falling back to built-ins. `shadows_builtin` is a warning, not an error. Cache behavior: pack queries are never written into `.tracker-cache/`; cached built-ins are backend-scoped (see above).
+Query names must be lowercase snake_case (`^[a-z][a-z0-9_]*$`) and unique case-insensitively. Semantic errors fail `workflow` and `-T` commands instead of silently falling back to built-ins. Pack queries are never written into `.tracker-cache/`.

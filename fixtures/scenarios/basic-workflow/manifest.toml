@@ -1,11 +1,4 @@
-# Request-to-Response Mapping for basic-workflow scenario
-#
-# Each [[responses]] entry maps a method call to a response file.
-# Supports: exact matching, wildcards, sequences, and conditional matching.
-
-# =============================================================================
-# Project Operations
-# =============================================================================
+# v3.0 MockBackend manifest
 
 [[responses]]
 method = "list_projects"
@@ -15,87 +8,67 @@ file = "list_projects.json"
 method = "get_project"
 file = "get_project_DEMO.json"
 [responses.args]
-id = "DEMO"
+key = "DEMO"
 
 [[responses]]
-method = "get_project_custom_fields"
+method = "project_schema"
 file = "project_custom_fields.json"
 [responses.args]
-project_id = "*"
+project = "*"
 
-# =============================================================================
-# Issue Operations
-# =============================================================================
-
-# Get issue DEMO-1 (the main issue in this scenario)
 [[responses]]
-method = "get_issue"
+method = "get_item"
 file = "get_issue_DEMO-1.json"
 [responses.args]
-id = "DEMO-1"
+key = "DEMO-1"
 
-# Search for issues in DEMO project
 [[responses]]
-method = "search_issues"
+method = "search_items"
 file = "search_issues_DEMO.json"
 [responses.args]
 query = "*"
 
-# Update issue DEMO-1 (returns updated issue)
 [[responses]]
-method = "update_issue"
+method = "patch_item"
 file = "update_issue_DEMO-1.json"
 [responses.args]
-id = "DEMO-1"
+key = "DEMO-1"
 
-# =============================================================================
-# Comment Operations
-# =============================================================================
+[[responses]]
+method = "transition_item"
+file = "update_issue_DEMO-1.json"
+[responses.args]
+key = "DEMO-1"
 
-# Add comment to DEMO-1
 [[responses]]
 method = "add_comment"
 file = "add_comment_DEMO-1.json"
 [responses.args]
-issue_id = "DEMO-1"
+key = "DEMO-1"
 
-# Get comments for DEMO-1
 [[responses]]
-method = "get_comments"
+method = "list_comments"
 file = "get_comments_DEMO-1.json"
 [responses.args]
-issue_id = "DEMO-1"
-
-# =============================================================================
-# Link Operations
-# =============================================================================
+key = "DEMO-1"
 
 [[responses]]
-method = "get_issue_links"
+method = "list_relations"
 file = "get_issue_links_DEMO-1.json"
 [responses.args]
-issue_id = "DEMO-1"
+key = "DEMO-1"
 
 [[responses]]
 method = "list_link_types"
 file = "list_link_types.json"
 
-# =============================================================================
-# Tag Operations
-# =============================================================================
-
 [[responses]]
-method = "list_tags"
+method = "list_labels"
 file = "list_tags.json"
 
-# =============================================================================
-# Error Responses (for testing error handling)
-# =============================================================================
-
-# 404 for non-existent issues
 [[responses]]
-method = "get_issue"
+method = "get_item"
 file = "error_404.json"
 status = 404
 [responses.args]
-id = "NOTFOUND-999"
+key = "NOTFOUND-999"

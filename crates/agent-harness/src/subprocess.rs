@@ -10,11 +10,49 @@ use std::thread::JoinHandle;
 /// where the cause usually is.
 const STDERR_TAIL_BYTES: usize = 2000;
 
-/// The environment of a scored `track` command, wherever it is spawned: the
-/// scenario's mock backend plus the run's `env` (see `RunSetup::track_env`).
-/// Set on `track` itself, or on an agent CLI whose children inherit it.
+const SCRUBBED_ENV_PREFIXES: &[&str] = &[
+    "TRACK_",
+    "TRACKER_",
+    "YOUTRACK_",
+    "JIRA_",
+    "GITHUB_",
+    "GITLAB_",
+    "LINEAR_",
+];
+
+const SCRUBBED_ENV_NAMES: &[&str] = &[
+    "CLAUDE_ENV_FILE",
+    "CODEX_HOME",
+    "OREK_HOME",
+    "XDG_CONFIG_HOME",
+];
+
+fn should_scrub_env(name: &str) -> bool {
+    SCRUBBED_ENV_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        || SCRUBBED_ENV_NAMES.contains(&name)
+}
+
+/// Remove host tracker, backend, and agent-config env vars so mock runs never
+/// inherit credentials, config locations, or output overrides from the caller.
+pub(crate) fn scrub_track_env(cmd: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if let Some(name) = key.to_str()
+            && should_scrub_env(name)
+        {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
+/// The environment of a scored `track` command, wherever it is spawned:
+/// scrubbed host env vars, the scenario's mock backend, plus the run's `env`
+/// (see `RunSetup::track_env`). Set on `track` itself, or on an agent CLI whose
+/// children inherit it.
 pub(crate) fn mock_track_env(cmd: &mut Command, scenario_path: &Path, env: &[(&str, String)]) {
-    cmd.env(tracker_mock::MOCK_DIR_ENV, scenario_path);
+    scrub_track_env(cmd);
+    cmd.env(track::mock::MOCK_DIR_ENV, scenario_path);
     cmd.envs(env.iter().map(|(name, value)| (name, value)));
 }
 
@@ -32,8 +70,13 @@ pub(crate) fn route_track_to_mock(
     if let Some(bin_dir) = Path::new(track_bin).parent()
         && !bin_dir.as_os_str().is_empty()
     {
-        let current_path = std::env::var("PATH").unwrap_or_default();
-        cmd.env("PATH", format!("{}:{}", bin_dir.display(), current_path));
+        let mut paths = vec![bin_dir.to_path_buf()];
+        if let Some(current_path) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&current_path));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
     }
 }
 
@@ -112,7 +155,7 @@ mod tests {
 
         for cmd in [&track, &agent] {
             assert_eq!(
-                env_of(cmd, tracker_mock::MOCK_DIR_ENV),
+                env_of(cmd, track::mock::MOCK_DIR_ENV),
                 Some(OsStr::new("/scenarios/basic"))
             );
             assert_eq!(

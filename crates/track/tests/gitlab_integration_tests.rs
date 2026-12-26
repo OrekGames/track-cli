@@ -79,10 +79,7 @@ fn test_gitlab_project_list() {
     let project = &projects[0];
     assert!(project["id"].is_string(), "Project should have id");
     assert!(project["name"].is_string(), "Project should have name");
-    assert!(
-        project["short_name"].is_string(),
-        "Project should have short_name"
-    );
+    assert!(project["key"].is_string(), "Project should have short_name");
 }
 
 #[test]
@@ -114,7 +111,7 @@ fn test_gitlab_project_get() {
     let json: Value = serde_json::from_str(&output_str).unwrap();
 
     assert!(json["name"].is_string());
-    assert!(json["short_name"].is_string());
+    assert!(json["key"].is_string());
 }
 
 #[test]
@@ -213,15 +210,15 @@ fn test_gitlab_issue_create_and_delete() {
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
 
-    let issue_id_readable = created["id_readable"].as_str().unwrap();
+    let issue_key = created["key"].as_str().unwrap();
     assert!(
-        issue_id_readable.starts_with('#'),
+        issue_key.starts_with('#'),
         "GitLab issue should start with #, got: {}",
-        issue_id_readable
+        issue_key
     );
 
     // Strip the # for the issue number
-    let issue_iid = issue_id_readable.trim_start_matches('#');
+    let issue_iid = issue_key.trim_start_matches('#');
 
     // Get the issue we just created
     let get_output = track_gitlab_json()
@@ -234,7 +231,7 @@ fn test_gitlab_issue_create_and_delete() {
 
     let get_str = String::from_utf8(get_output).unwrap();
     let fetched: Value = serde_json::from_str(&get_str).unwrap();
-    assert_eq!(fetched["summary"], "Integration Test Issue - DELETE ME");
+    assert_eq!(fetched["title"], "Integration Test Issue - DELETE ME");
 
     // Delete the issue
     track_gitlab()
@@ -273,7 +270,7 @@ fn test_gitlab_issue_attachment_upload_creates_note() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_id = created["id_readable"].as_str().unwrap();
+    let issue_id = created["key"].as_str().unwrap();
 
     let upload_output = track_gitlab_json()
         .args(["issue", "attach", issue_id])
@@ -339,7 +336,7 @@ fn test_gitlab_issue_update() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_iid = created["id_readable"]
+    let issue_iid = created["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -370,7 +367,7 @@ fn test_gitlab_issue_update() {
 
     let get_str = String::from_utf8(get_output).unwrap();
     let fetched: Value = serde_json::from_str(&get_str).unwrap();
-    assert_eq!(fetched["summary"], "Updated Test Issue Summary");
+    assert_eq!(fetched["title"], "Updated Test Issue Summary");
 
     // Clean up
     track_gitlab()
@@ -404,14 +401,14 @@ fn test_gitlab_issue_create_with_labels() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_iid = created["id_readable"]
+    let issue_iid = created["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
         .to_string();
 
     // Verify tags were applied
-    let tags = created["tags"].as_array();
+    let tags = created["labels"].as_array();
     if let Some(tags) = tags {
         let has_bug = tags.iter().any(|t| t["name"].as_str() == Some("bug"));
         assert!(has_bug, "Issue should have 'bug' label");
@@ -447,7 +444,7 @@ fn test_gitlab_issue_close_and_reopen() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_iid = created["id_readable"]
+    let issue_iid = created["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -470,15 +467,9 @@ fn test_gitlab_issue_close_and_reopen() {
 
     let closed_str = String::from_utf8(closed_output).unwrap();
     let closed: Value = serde_json::from_str(&closed_str).unwrap();
-    let state_field = closed["custom_fields"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f.get("State").is_some())
-        .expect("Should have a State custom field");
     assert_eq!(
-        state_field["State"]["is_resolved"], true,
-        "Issue should be resolved after closing"
+        closed["status"]["stage"], "done",
+        "Issue should be done after closing"
     );
 
     // Reopen the issue
@@ -498,15 +489,9 @@ fn test_gitlab_issue_close_and_reopen() {
 
     let reopened_str = String::from_utf8(reopened_output).unwrap();
     let reopened: Value = serde_json::from_str(&reopened_str).unwrap();
-    let state_field = reopened["custom_fields"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f.get("State").is_some())
-        .expect("Should have a State custom field");
     assert_eq!(
-        state_field["State"]["is_resolved"], false,
-        "Issue should not be resolved after reopening"
+        reopened["status"]["stage"], "todo",
+        "Issue should be todo after reopening"
     );
 
     // Clean up
@@ -543,7 +528,7 @@ fn test_gitlab_issue_get_shortcut() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_iid = created["id_readable"]
+    let issue_iid = created["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -586,12 +571,12 @@ fn test_gitlab_issue_get_with_hash_prefix() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_id_readable = created["id_readable"].as_str().unwrap().to_string();
-    let issue_iid = issue_id_readable.trim_start_matches('#');
+    let issue_key = created["key"].as_str().unwrap().to_string();
+    let issue_iid = issue_key.trim_start_matches('#');
 
     // Get with # prefix should also work
     track_gitlab()
-        .args(["issue", "get", &issue_id_readable])
+        .args(["issue", "get", &issue_key])
         .assert()
         .success()
         .stdout(predicate::str::contains("Test Hash Prefix"));
@@ -642,7 +627,7 @@ fn test_gitlab_issue_get_with_full_flag() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_iid = created["id_readable"]
+    let issue_iid = created["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -688,7 +673,7 @@ fn test_gitlab_issue_comments() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_iid = created["id_readable"]
+    let issue_iid = created["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -948,12 +933,12 @@ fn test_gitlab_issue_link() {
 
     let issue1: Value = serde_json::from_str(&String::from_utf8(create1_output).unwrap()).unwrap();
     let issue2: Value = serde_json::from_str(&String::from_utf8(create2_output).unwrap()).unwrap();
-    let iid1 = issue1["id_readable"]
+    let iid1 = issue1["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
         .to_string();
-    let iid2 = issue2["id_readable"]
+    let iid2 = issue2["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -1023,12 +1008,12 @@ fn test_gitlab_issue_link_depends() {
 
     let issue1: Value = serde_json::from_str(&String::from_utf8(create1_output).unwrap()).unwrap();
     let issue2: Value = serde_json::from_str(&String::from_utf8(create2_output).unwrap()).unwrap();
-    let iid1 = issue1["id_readable"]
+    let iid1 = issue1["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
         .to_string();
-    let iid2 = issue2["id_readable"]
+    let iid2 = issue2["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -1083,7 +1068,7 @@ fn test_gitlab_issue_link_subtask() {
         .clone();
 
     let parent1: Value = serde_json::from_str(&String::from_utf8(create_parent1).unwrap()).unwrap();
-    let parent1_iid = parent1["id_readable"]
+    let parent1_iid = parent1["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -1108,7 +1093,7 @@ fn test_gitlab_issue_link_subtask() {
         .clone();
 
     let child: Value = serde_json::from_str(&String::from_utf8(create_child).unwrap()).unwrap();
-    let child_iid = child["id_readable"]
+    let child_iid = child["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -1131,7 +1116,7 @@ fn test_gitlab_issue_link_subtask() {
         .clone();
 
     let parent2: Value = serde_json::from_str(&String::from_utf8(create_parent2).unwrap()).unwrap();
-    let parent2_iid = parent2["id_readable"]
+    let parent2_iid = parent2["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -1175,7 +1160,7 @@ fn test_gitlab_issue_link_parent() {
         .clone();
 
     let parent1: Value = serde_json::from_str(&String::from_utf8(create_parent1).unwrap()).unwrap();
-    let parent1_iid = parent1["id_readable"]
+    let parent1_iid = parent1["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -1200,7 +1185,7 @@ fn test_gitlab_issue_link_parent() {
         .clone();
 
     let child: Value = serde_json::from_str(&String::from_utf8(create_child).unwrap()).unwrap();
-    let child_iid = child["id_readable"]
+    let child_iid = child["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -1223,7 +1208,7 @@ fn test_gitlab_issue_link_parent() {
         .clone();
 
     let parent2: Value = serde_json::from_str(&String::from_utf8(create_parent2).unwrap()).unwrap();
-    let parent2_iid = parent2["id_readable"]
+    let parent2_iid = parent2["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -1311,7 +1296,7 @@ fn test_gitlab_create_issue_with_parent() {
         .clone();
 
     let parent: Value = serde_json::from_str(&String::from_utf8(parent_output).unwrap()).unwrap();
-    let parent_iid = parent["id_readable"]
+    let parent_iid = parent["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -1336,7 +1321,7 @@ fn test_gitlab_create_issue_with_parent() {
         .clone();
 
     let child: Value = serde_json::from_str(&String::from_utf8(child_output).unwrap()).unwrap();
-    let child_iid = child["id_readable"]
+    let child_iid = child["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -1374,7 +1359,7 @@ fn test_gitlab_update_issue_with_parent() {
         .clone();
 
     let parent1: Value = serde_json::from_str(&String::from_utf8(parent1_output).unwrap()).unwrap();
-    let parent1_iid = parent1["id_readable"]
+    let parent1_iid = parent1["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -1399,7 +1384,7 @@ fn test_gitlab_update_issue_with_parent() {
         .clone();
 
     let child: Value = serde_json::from_str(&String::from_utf8(child_output).unwrap()).unwrap();
-    let child_iid = child["id_readable"]
+    let child_iid = child["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -1422,7 +1407,7 @@ fn test_gitlab_update_issue_with_parent() {
         .clone();
 
     let parent2: Value = serde_json::from_str(&String::from_utf8(parent2_output).unwrap()).unwrap();
-    let parent2_iid = parent2["id_readable"]
+    let parent2_iid = parent2["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -1466,7 +1451,7 @@ fn test_gitlab_subtask_link_sets_parent() {
         .clone();
 
     let parent1: Value = serde_json::from_str(&String::from_utf8(parent1_output).unwrap()).unwrap();
-    let parent1_iid = parent1["id_readable"]
+    let parent1_iid = parent1["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -1491,7 +1476,7 @@ fn test_gitlab_subtask_link_sets_parent() {
         .clone();
 
     let child: Value = serde_json::from_str(&String::from_utf8(child_output).unwrap()).unwrap();
-    let child_iid = child["id_readable"]
+    let child_iid = child["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -1514,7 +1499,7 @@ fn test_gitlab_subtask_link_sets_parent() {
         .clone();
 
     let parent2: Value = serde_json::from_str(&String::from_utf8(parent2_output).unwrap()).unwrap();
-    let parent2_iid = parent2["id_readable"]
+    let parent2_iid = parent2["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -1567,14 +1552,8 @@ fn test_gitlab_issue_structure() {
 
     // Verify the structure matches tracker-core Issue
     assert!(issue.get("id").is_some(), "Issue should have 'id'");
-    assert!(
-        issue.get("id_readable").is_some(),
-        "Issue should have 'id_readable'"
-    );
-    assert!(
-        issue.get("summary").is_some(),
-        "Issue should have 'summary'"
-    );
+    assert!(issue.get("key").is_some(), "Issue should have 'key'");
+    assert!(issue.get("title").is_some(), "Issue should have 'summary'");
     assert!(
         issue.get("project").is_some(),
         "Issue should have 'project'"
@@ -1588,10 +1567,7 @@ fn test_gitlab_issue_structure() {
         "Issue should have 'updated'"
     );
 
-    let issue_iid = issue["id_readable"]
-        .as_str()
-        .unwrap()
-        .trim_start_matches('#');
+    let issue_iid = issue["key"].as_str().unwrap().trim_start_matches('#');
 
     // Clean up
     track_gitlab()
@@ -1623,7 +1599,7 @@ fn test_gitlab_comment_structure() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let issue: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_iid = issue["id_readable"]
+    let issue_iid = issue["key"]
         .as_str()
         .unwrap()
         .trim_start_matches('#')
@@ -1687,7 +1663,7 @@ fn test_gitlab_project_structure() {
         assert!(project.get("id").is_some(), "Project should have 'id'");
         assert!(project.get("name").is_some(), "Project should have 'name'");
         assert!(
-            project.get("short_name").is_some(),
+            project.get("key").is_some(),
             "Project should have 'short_name'"
         );
     }
@@ -1854,7 +1830,7 @@ fn test_gitlab_pagination_hint_on_full_page() {
     let port = server.port();
 
     let cfg = write_gitlab_mock_config(&dir, port);
-    let output = track_in(&dir)
+    let agent_output = track_in(&dir)
         .args(["-b", "gitlab", "--config"])
         .arg(&cfg)
         .args(["issue", "search", "#open", "--limit", "2"])
@@ -1864,10 +1840,27 @@ fn test_gitlab_pagination_hint_on_full_page() {
         .get_output()
         .clone();
 
-    let stderr = String::from_utf8(output.stderr).unwrap();
+    let agent_stdout = String::from_utf8(agent_output.stdout).unwrap();
+    assert!(
+        agent_stdout.contains("# 2 shown of 10; more may exist:"),
+        "Default agent output should include pagination footer on stdout, got:\n{}",
+        agent_stdout
+    );
+
+    let text_output = track_in(&dir)
+        .args(["-o", "text", "-b", "gitlab", "--config"])
+        .arg(&cfg)
+        .args(["issue", "search", "#open", "--limit", "2"])
+        .timeout(Duration::from_secs(5))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let stderr = String::from_utf8(text_output.stderr).unwrap();
     assert!(
         stderr.contains("results shown"),
-        "Should show pagination hint on full page, got stderr: {}",
+        "Should show pagination hint on stderr in -o text mode, got stderr: {}",
         stderr
     );
 }
@@ -1912,7 +1905,6 @@ fn test_gitlab_no_hint_on_partial_page() {
 #[test]
 fn test_gitlab_unlink_text_output() {
     let dir = temp_dir();
-    // GitLab returns 200 OK on delete issue link
     let mock_response = String::new();
     let server = MockHttp::repeat(3, Response::ok(mock_response));
     let port = server.port();
@@ -1926,7 +1918,7 @@ fn test_gitlab_unlink_text_output() {
         .assert()
         .success()
         .stdout(predicate::str::contains("#42"))
-        .stdout(predicate::str::contains("unlinked"))
+        .stdout(predicate::str::contains("Unlinked"))
         .stdout(predicate::str::contains("789"));
 }
 
@@ -1952,8 +1944,8 @@ fn test_gitlab_unlink_json_output() {
     let output_str = String::from_utf8(output).unwrap();
     let json: Value = serde_json::from_str(&output_str).unwrap();
     assert_eq!(json["success"], true);
-    assert_eq!(json["source"], "#42");
-    assert_eq!(json["linkId"], "789");
+    assert_eq!(json["from"], "#42");
+    assert_eq!(json["relation_id"], "789");
 }
 
 // ============================================================================
@@ -1963,7 +1955,6 @@ fn test_gitlab_unlink_json_output() {
 #[test]
 fn test_gitlab_link_depends_text_output() {
     let dir = temp_dir();
-    // GitLab returns 201 Created on POST to issue links
     let mock_response = serde_json::json!({
         "source_issue": mock_gitlab_issue_simple(1, "Source"),
         "target_issue": mock_gitlab_issue_simple(2, "Target")
@@ -1981,7 +1972,7 @@ fn test_gitlab_link_depends_text_output() {
         .assert()
         .success()
         .stdout(predicate::str::contains("#1"))
-        .stdout(predicate::str::contains("depends on"))
+        .stdout(predicate::str::contains("blocks"))
         .stdout(predicate::str::contains("#2"));
 }
 
@@ -2010,10 +2001,9 @@ fn test_gitlab_link_depends_json_output() {
 
     let json: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
     assert_eq!(json["success"], true);
-    assert_eq!(json["source"], "#1");
-    assert_eq!(json["target"], "#2");
-    assert_eq!(json["linkType"], "depends");
-    assert_eq!(json["description"], "depends on");
+    assert_eq!(json["from"], "#1");
+    assert_eq!(json["to"], "#2");
+    assert_eq!(json["kind"], "blocks");
 }
 
 #[test]
@@ -2035,7 +2025,7 @@ fn test_gitlab_link_relates_text_output() {
         .timeout(Duration::from_secs(5))
         .assert()
         .success()
-        .stdout(predicate::str::contains("relates to"));
+        .stdout(predicate::str::contains("relates_to"));
 }
 
 #[test]
@@ -2063,7 +2053,7 @@ fn test_gitlab_link_custom_type_passthrough() {
 
     let json: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
     assert_eq!(json["success"], true);
-    assert_eq!(json["linkType"], "clones");
+    assert_eq!(json["kind"], "clones");
 }
 
 /// Write a GitLab mock config with custom link_mappings.
@@ -2077,7 +2067,7 @@ url = "http://127.0.0.1:{}/api/v4"
 project_id = "1"
 
 [gitlab.link_mappings]
-depends = "is_blocked_by"
+blocks = "is_blocked_by"
 "#,
         port
     );
@@ -2110,5 +2100,13 @@ fn test_gitlab_link_with_config_mappings() {
 
     let json: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
     assert_eq!(json["success"], true);
-    assert_eq!(json["linkType"], "depends");
+    assert_eq!(json["kind"], "blocks");
+
+    let reqs = server.requests();
+    let post = reqs
+        .iter()
+        .find(|r| r.method == "POST")
+        .expect("expected POST link request");
+    let body: Value = serde_json::from_str(&post.body_text()).unwrap();
+    assert_eq!(body["link_type"], "is_blocked_by");
 }
