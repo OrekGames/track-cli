@@ -87,6 +87,8 @@ pub struct YouTrackAdapter {
     capabilities: Capabilities,
     /// Maps lowercased project shortName -> `(canonical_short_name, internal_id)`.
     project_id_cache: Mutex<HashMap<String, (String, String)>>,
+    /// Assignee is a core field, so its native cardinality stays on this adapter.
+    assignee_kinds: Mutex<HashMap<String, YtFieldKind>>,
 }
 
 impl YouTrackAdapter {
@@ -106,6 +108,7 @@ impl YouTrackAdapter {
             link_types: LinkTypeMap::new(LINK_TYPE_DEFAULTS, HashMap::new()),
             capabilities: build_capabilities(),
             project_id_cache: Mutex::new(HashMap::new()),
+            assignee_kinds: Mutex::new(HashMap::new()),
         }
     }
 
@@ -241,13 +244,32 @@ impl YouTrackAdapter {
         project_id: &str,
     ) -> DomainResult<Vec<YtProjectCustomFieldExt>> {
         let enc_id = urlencoding::encode(project_id);
-        self.get_all_pages(
+        let fields = self.get_all_pages(
             &format!("project '{project_id}' custom fields"),
             &format!(
                 "{}/api/admin/projects/{enc_id}/customFields?fields={PROJECT_CUSTOM_FIELD_FIELDS}",
                 self.base_url
             ),
-        )
+        )?;
+        let kind = find_project_field_kind(&fields, "Assignee").unwrap_or(YtFieldKind::SingleUser);
+        self.assignee_kinds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(project_id.to_owned(), kind);
+        Ok(fields)
+    }
+
+    fn assignee_kind(&self, project_id: &str) -> DomainResult<YtFieldKind> {
+        if let Some(&kind) = self
+            .assignee_kinds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(project_id)
+        {
+            return Ok(kind);
+        }
+        let fields = self.list_raw_project_fields(project_id)?;
+        Ok(find_project_field_kind(&fields, "Assignee").unwrap_or(YtFieldKind::SingleUser))
     }
 
     fn list_raw_projects(&self) -> DomainResult<Vec<YtProject>> {
@@ -465,34 +487,16 @@ impl YouTrackAdapter {
                 value: Some(YtNameInput { name: kind.clone() }),
             });
         }
-        let project_fields_opt = if cmd.assignees.len() > 1 {
+        let project_fields_opt = if cmd.assignees.len() > 1 && !cmd.attributes.is_empty() {
             Some(self.list_raw_project_fields(&project_id)?)
         } else {
             None
         };
         if !cmd.assignees.is_empty() {
-            let assignee_kind = project_fields_opt
-                .as_deref()
-                .and_then(|pf| find_project_field_kind(pf, "Assignee"));
-            if assignee_kind == Some(YtFieldKind::MultiUser) {
-                custom_fields.push(YtCustomFieldUpdate::MultiUser {
-                    name: "Assignee".to_string(),
-                    value: cmd
-                        .assignees
-                        .iter()
-                        .map(|login| YtLoginInput {
-                            login: login.clone(),
-                        })
-                        .collect(),
-                });
-            } else if let Some(assignee) = cmd.assignees.first() {
-                custom_fields.push(YtCustomFieldUpdate::SingleUser {
-                    name: "Assignee".to_string(),
-                    value: Some(YtLoginInput {
-                        login: assignee.clone(),
-                    }),
-                });
-            }
+            custom_fields.push(assignee_update(
+                self.assignee_kind(&project_id)?,
+                &cmd.assignees,
+            )?);
         }
         for (name, val) in &cmd.attributes {
             let kind = project_fields_opt
@@ -971,6 +975,7 @@ impl Backend for YouTrackAdapter {
     fn issue_policy(&self) -> IssuePolicy {
         IssuePolicy {
             aliases: &[
+                ("Assignee", IssueField::Assignee),
                 ("Priority", IssueField::Priority),
                 ("Type", IssueField::Kind),
             ],
@@ -978,6 +983,14 @@ impl Backend for YouTrackAdapter {
             milestone_read_only: Some("YouTrack does not support a built-in milestone field"),
             ..Default::default()
         }
+    }
+
+    fn check_assignee_count(&self, project: &str, count: usize) -> DomainResult<()> {
+        if count > 1 {
+            let id = self.resolve_project_id_internal(project)?;
+            validate_assignee_count(self.assignee_kind(&id)?, count)?;
+        }
+        Ok(())
     }
 
     fn capabilities(&self) -> &Capabilities {
@@ -1440,35 +1453,14 @@ impl CorePort for YouTrackAdapter {
             }),
         }
 
-        match &patch.assignees {
-            Patch::Unchanged => {}
-            Patch::Clear => {
-                let kind = resolve_field_kind("Assignee")?.unwrap_or(YtFieldKind::SingleUser);
-                update
-                    .custom_fields
-                    .push(YtCustomFieldUpdate::clear("Assignee", Some(kind)));
-            }
-            Patch::Set(list) => {
-                let kind = resolve_field_kind("Assignee")?.unwrap_or(YtFieldKind::SingleUser);
-                if kind == YtFieldKind::MultiUser {
-                    update.custom_fields.push(YtCustomFieldUpdate::MultiUser {
-                        name: "Assignee".to_string(),
-                        value: list
-                            .iter()
-                            .map(|login| YtLoginInput {
-                                login: login.clone(),
-                            })
-                            .collect(),
-                    });
-                } else {
-                    update.custom_fields.push(YtCustomFieldUpdate::SingleUser {
-                        name: "Assignee".to_string(),
-                        value: list.first().map(|login| YtLoginInput {
-                            login: login.clone(),
-                        }),
-                    });
-                }
-            }
+        if !patch.assignees.is_unchanged() {
+            let kind = resolve_field_kind("Assignee")?.unwrap_or(YtFieldKind::SingleUser);
+            let logins = patch
+                .assignees
+                .as_set()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            update.custom_fields.push(assignee_update(kind, logins)?);
         }
 
         let current_tags: Vec<String> = existing
@@ -2800,6 +2792,35 @@ fn extract_state_schema(raw_fields: &[YtProjectCustomFieldExt]) -> (String, Vec<
         }
     }
     ("State".to_string(), Vec::new())
+}
+
+fn validate_assignee_count(kind: YtFieldKind, count: usize) -> DomainResult<()> {
+    if count > 1 && kind != YtFieldKind::MultiUser {
+        return Err(DomainError::InvalidInput(
+            "YouTrack Assignee accepts only one user in this project".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Single-user fields clear with null, multi-user fields with an empty array.
+fn assignee_update(kind: YtFieldKind, logins: &[String]) -> DomainResult<YtCustomFieldUpdate> {
+    validate_assignee_count(kind, logins.len())?;
+    let name = "Assignee".to_string();
+    let user = |login: &String| YtLoginInput {
+        login: login.clone(),
+    };
+    Ok(if kind == YtFieldKind::MultiUser {
+        YtCustomFieldUpdate::MultiUser {
+            name,
+            value: logins.iter().map(user).collect(),
+        }
+    } else {
+        YtCustomFieldUpdate::SingleUser {
+            name,
+            value: logins.first().map(user),
+        }
+    })
 }
 
 fn find_project_field_kind(
