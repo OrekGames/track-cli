@@ -1137,20 +1137,38 @@ fn completed_results_match(journal: &ResumeJournal, completed: &[PlanOp]) -> boo
             || result.ref_name.as_deref() != op.defined_ref()
             || result.error.is_some()
             || result.error_code.is_some()
-            || matches!(
-                result.status,
-                PlanOpStatus::Planned | PlanOpStatus::Skipped | PlanOpStatus::Failed
-            )
+        {
+            return false;
+        }
+        let Some(key) = result.key.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return false;
+        };
+        // The journal stores the source key for a link and the target item
+        // for other mutations. Only a create can introduce a new key.
+        let target = match (op, result.status) {
+            (PlanOp::CreateItem { .. }, PlanOpStatus::Created)
+            | (
+                PlanOp::CreateItem {
+                    dedupe: Some(_), ..
+                },
+                PlanOpStatus::Reused,
+            ) => None,
+            (PlanOp::PatchItem { item, .. }, PlanOpStatus::Updated)
+            | (PlanOp::TransitionItem { item, .. }, PlanOpStatus::Transitioned)
+            | (PlanOp::Comment { item, .. }, PlanOpStatus::Commented)
+            | (PlanOp::DeleteItem { item }, PlanOpStatus::Deleted) => Some(item),
+            (PlanOp::Link { from, .. }, PlanOpStatus::Linked)
+            | (PlanOp::Unlink { from, .. }, PlanOpStatus::Unlinked) => Some(from),
+            _ => return false,
+        };
+        if let Some(target) = target
+            && resolve_ref(target, &journal.refs, ExecMode::Execute).as_deref() != Ok(key)
         {
             return false;
         }
         if let Some(name) = op.defined_ref() {
             refs += 1;
-            if result
-                .key
-                .as_ref()
-                .is_none_or(|k| k.trim().is_empty() || journal.refs.get(name) != Some(k))
-            {
+            if journal.refs.get(name).map(String::as_str) != Some(key) {
                 return false;
             }
         }
@@ -1429,6 +1447,10 @@ mod unit_tests {
             if self.fail_comment_once.swap(false, Ordering::SeqCst) {
                 return Err(DomainError::Http("transient error".into()));
             }
+            self.writes.lock().unwrap().push(ResolvedPlanOp::Comment {
+                key: key.into(),
+                body: body.into(),
+            });
             Ok(Comment {
                 id: "c1".into(),
                 author: None,
@@ -1605,10 +1627,12 @@ mod unit_tests {
                 .all(|r| r.status == PlanOpStatus::Skipped)
         );
         let writes = backend.writes.lock().unwrap();
-        assert_eq!(writes.len(), 1);
         assert!(matches!(
-            writes[0],
-            ResolvedPlanOp::CreateItem { ref_name: None, .. }
+            writes.as_slice(),
+            [
+                ResolvedPlanOp::CreateItem { ref_name: None, .. },
+                ResolvedPlanOp::Comment { key, body }
+            ] if key == "PROJ-1" && body == "Ready"
         ));
     }
 
@@ -1743,6 +1767,35 @@ mod unit_tests {
             ));
         }
         assert_eq!(backend.writes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn completed_checkpoints_require_the_right_operation_status_and_target() {
+        let backend = graph_backend(false);
+        let cache = InMemoryMetadataCache::new("stub", "scope");
+        let ctx = AppContext::new(&backend, &cache, "stub", "https://stub.local", "scope");
+        let store = TestJournal::default();
+        let opts = PlanExecOpts {
+            journal: Some(&store),
+            ..Default::default()
+        };
+        assert!(ctx.plan().execute(RESUMABLE, &opts).unwrap().success);
+        let saved = store.load().unwrap().unwrap();
+        for edit in [
+            |j: &mut ResumeJournal| j.results[0].status = PlanOpStatus::Deleted,
+            |j: &mut ResumeJournal| j.results[0].status = PlanOpStatus::Reused,
+            |j: &mut ResumeJournal| j.results[1].key = None,
+            |j: &mut ResumeJournal| j.results[1].key = Some("PROJ-2".into()),
+        ] {
+            let mut invalid = saved.clone();
+            edit(&mut invalid);
+            store.save(&invalid).unwrap();
+            assert!(matches!(
+                ctx.plan().execute(RESUMABLE, &opts),
+                Err(DomainError::InvalidInput(_))
+            ));
+        }
+        assert_eq!(backend.writes.lock().unwrap().len(), 2);
     }
 
     #[test]
