@@ -287,6 +287,7 @@ impl<'a> WorkItemService<'a> {
             let lookup = self.ctx.lookup();
             lookup
                 .resolve_target_schema_key(key, None, self.ctx.default_project.as_deref())
+                .ok()
                 .and_then(|project| lookup.schema(&project).ok())
         } else {
             None
@@ -715,28 +716,31 @@ impl<'a> WorkItemService<'a> {
             })
         };
 
-        if let Some(assignees) = patch_draft.and_then(|p| p.assignees.as_set())
-            && assignees.len() > 1
-        {
-            let project = lookup.resolve_target_schema_key(
-                key,
-                project_hint,
-                self.ctx.default_project.as_deref(),
-            );
-            backend
-                .check_assignee_count(project.as_deref().unwrap_or_default(), assignees.len())?;
-        }
+        let assignee_count = patch_draft
+            .and_then(|p| p.assignees.as_set())
+            .map_or(0, Vec::len);
         let needs_schema = validation_mode != ValidationMode::Off
             || patch_draft.is_some_and(|p| !p.attributes.is_empty())
             || transition_draft.is_some_and(|t| !t.transition_attributes.is_empty());
 
-        let project_key = if needs_schema {
-            lookup.resolve_target_schema_key(key, project_hint, self.ctx.default_project.as_deref())
-        } else {
-            None
-        };
+        let project_key = (needs_schema || assignee_count > 1)
+            .then(|| {
+                lookup.resolve_target_schema_key(
+                    key,
+                    project_hint,
+                    self.ctx.default_project.as_deref(),
+                )
+            })
+            .transpose()?;
 
-        if let Some(ref pkey) = project_key {
+        if let Some(pkey) = &project_key
+            && assignee_count > 1
+        {
+            backend.check_assignee_count(pkey, assignee_count)?;
+        }
+        if let Some(pkey) = &project_key
+            && needs_schema
+        {
             let (schema, (coerced_patch, coerced_trans), mut report) = lookup
                 .validate_with_live_retry(pkey, |s| {
                     let mut combined = ValidationReport::default();

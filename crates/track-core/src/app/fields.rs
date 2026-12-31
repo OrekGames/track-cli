@@ -35,11 +35,11 @@ impl WorkItemService<'_> {
             FieldTarget::Items(ids) => {
                 let mut answer = None;
                 for id in *ids {
-                    let project = lookup
-                        .resolve_target_schema_key(id, None, self.ctx.default_project.as_deref())
-                        .ok_or_else(|| {
-                            DomainError::InvalidInput(format!("Cannot resolve project for {id}"))
-                        })?;
+                    let project = lookup.resolve_target_schema_key(
+                        id,
+                        None,
+                        self.ctx.default_project.as_deref(),
+                    )?;
                     let value = matches(lookup.schema(&project)?.as_ref());
                     if answer.replace(value).is_some_and(|prev| prev != value) {
                         return Err(DomainError::InvalidInput(

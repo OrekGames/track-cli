@@ -958,3 +958,87 @@ fn apply_text_output_renders_compact_uncolored_summary() {
     assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
     assert!(!stdout.contains('✓') && !stdout.contains('⚠'), "{stdout}");
 }
+
+#[test]
+fn opaque_item_keys_use_the_actual_project_for_direct_and_planned_validation() {
+    let dir = temp_dir();
+    let mut responses = standard_responses();
+    responses.push((
+        "opaque.json",
+        item_json("opaque~47", "Example", "Open", "Normal"),
+    ));
+    let scenario = write_scenario(
+        &dir,
+        &base_manifest(
+            r#"
+[[responses]]
+method = "get_item"
+file = "opaque.json"
+[responses.args]
+key = "opaque~47"
+"#,
+        ),
+        &responses,
+    );
+    for (priority, valid) in [("Impossible", false), ("Major", true)] {
+        let mut direct = track_mock(&dir, &scenario);
+        direct.args([
+            "--no-cache",
+            "-o",
+            "jsonl",
+            "i",
+            "u",
+            "opaque~47",
+            "--priority",
+            priority,
+            "--validate",
+            "--dry-run",
+        ]);
+        let mut plan = track_mock(&dir, &scenario);
+        plan.args([
+            "--no-cache",
+            "-o",
+            "jsonl",
+            "apply",
+            "-",
+            "--validate",
+            "--dry-run",
+        ])
+        .write_stdin(
+            json!({"version": 3, "operations": [
+                {"op": "patch_item", "item": "opaque~47", "priority": priority}
+            ]})
+            .to_string(),
+        );
+        for cmd in [&mut direct, &mut plan] {
+            if valid {
+                cmd.assert().success();
+            } else {
+                let output = cmd.assert().failure().get_output().clone();
+                let error = [output.stdout, output.stderr].concat();
+                assert!(String::from_utf8_lossy(&error).contains("Impossible"));
+            }
+        }
+    }
+    // A failed project lookup must not turn validation off for an actual write.
+    track_mock(&dir, &scenario)
+        .args([
+            "--no-cache",
+            "i",
+            "u",
+            "unknown~1",
+            "--title",
+            "Rejected",
+            "--validate",
+        ])
+        .assert()
+        .failure();
+    track_mock(&dir, &scenario)
+        .args(["--no-cache", "apply", "-", "--validate"])
+        .write_stdin(r#"{"version":3,"operations":[{"op":"patch_item","item":"unknown~1","title":"Rejected"}]}"#)
+        .assert()
+        .failure();
+    let methods = mock_call_methods(&scenario);
+    assert_eq!(method_count(&methods, "get_item"), 6);
+    assert_eq!(method_count(&methods, "patch_item"), 0);
+}

@@ -19,6 +19,7 @@ struct CachedInRunSchema {
 #[derive(Default)]
 pub(crate) struct LookupMemo {
     projects: Mutex<HashMap<String, String>>,
+    item_projects: Mutex<HashMap<String, String>>,
     schemas: Mutex<HashMap<String, CachedInRunSchema>>,
 }
 
@@ -169,28 +170,49 @@ impl<'a> SchemaLookup<'a> {
         Ok((fresh, fresh_value, fresh_report))
     }
 
-    /// Resolve a schema key for a target work item, falling back to `""` when
-    /// no project can be derived and the backend advertises a
-    /// `is_project_independent` schema (e.g. GitHub/GitLab `#42` or `42`).
+    /// Resolve a plan-local project hint before considering the key or a default.
+    /// Project-independent trackers accept an empty schema key. Otherwise an
+    /// opaque identifier needs a read, so it gets the same validation as any
+    /// other issue. Never let a failed lookup silently disable validation.
     pub(crate) fn resolve_target_schema_key(
         &self,
         item_key: &str,
         project_hint: Option<&str>,
         default_project: Option<&str>,
-    ) -> Option<String> {
+    ) -> DomainResult<String> {
         if let Some(hint) = project_hint {
-            return Some(hint.to_string());
+            return Ok(hint.to_owned());
         }
         if let Some(derived) = Self::derive_project_key(item_key) {
-            return Some(derived);
+            return Ok(derived);
         }
         if let Some(default) = default_project {
-            return Some(default.to_string());
+            return Ok(default.to_owned());
         }
-        self.schema("")
-            .ok()
-            .filter(|s| s.is_project_independent)
-            .map(|_| String::new())
+        if let Some(project) = self
+            .memo
+            .item_projects
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(item_key)
+        {
+            return Ok(project.clone());
+        }
+        if self.schema("").is_ok_and(|s| s.is_project_independent) {
+            return Ok(String::new());
+        }
+        let project = self.backend.get_item(item_key)?.project.key;
+        if project.trim().is_empty() {
+            return Err(DomainError::InvalidInput(format!(
+                "Cannot resolve project for {item_key}"
+            )));
+        }
+        self.memo
+            .item_projects
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(item_key.to_owned(), project.clone());
+        Ok(project)
     }
 
     /// Best-effort cache write-back after creating or updating a project.
