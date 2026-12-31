@@ -4,7 +4,6 @@
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 
-use crate::adapters::http::get_max_results;
 use crate::app::AppContext;
 use crate::cli::{
     ArticleAttachArgs, ArticleCommands, ArticleCommentArgs, ArticleCreateArgs, ArticleUpdateArgs,
@@ -37,7 +36,7 @@ pub fn handle_article(
             all,
         } => {
             let (docs, next_cursor, total, fetched) = if *all {
-                let capped = fetch_cursor_pages(get_max_results(), |cur, need| {
+                let capped = fetch_cursor_pages(ctx.max_results, |cur, need| {
                     let page = kb.list_docs(
                         project.as_deref(),
                         PageReq::new(need.min(100)).with_cursor(cur.map(str::to_string)),
@@ -82,7 +81,7 @@ pub fn handle_article(
             all,
         } => {
             let (docs, next_cursor, total, fetched) = if *all {
-                let capped = fetch_cursor_pages(get_max_results(), |cur, need| {
+                let capped = fetch_cursor_pages(ctx.max_results, |cur, need| {
                     let page = kb.search_docs(
                         query,
                         PageReq::new(need.min(100)).with_cursor(cur.map(str::to_string)),
@@ -174,7 +173,7 @@ pub fn handle_article(
                 .into());
             }
             let (comments, next_cursor, total, fetched) = if *all {
-                let capped = fetch_cursor_pages(get_max_results(), |cur, need| {
+                let capped = fetch_cursor_pages(ctx.max_results, |cur, need| {
                     let page = kb.list_doc_comments(
                         id,
                         PageReq::new(need.min(100)).with_cursor(cur.map(str::to_string)),

@@ -536,3 +536,35 @@ fn explicit_secondary_state_does_not_transition_the_primary_field() {
         json!([{"name":"TestBugStatus","$type":"StateIssueCustomField","value":{"name":"Open"}}])
     );
 }
+
+#[test]
+fn mixed_primary_and_secondary_workflow_fields_are_rejected_before_any_write() {
+    let mut other_fields = fields();
+    other_fields.as_array_mut().unwrap().swap(0, 3);
+    let server = MockHttp::start(18, move |req| match req.path() {
+        "/api/admin/projects" => Response::ok(
+            json!([
+                {"id":"0-5","shortName":"LAB","name":"Lab","customFields":fields()},
+                {"id":"0-6","shortName":"DEV","name":"Dev","customFields":other_fields}
+            ])
+            .to_string(),
+        ),
+        "/api/admin/projects/0-6/customFields" => Response::ok(other_fields.to_string()),
+        "/api/admin/projects/0-6/team" => Response::ok(json!({"users":[]}).to_string()),
+        _ => fixture(req),
+    });
+    cli(&temp_dir(), &server)
+        .args([
+            "i",
+            "start",
+            "LAB-7,DEV-8",
+            "--field",
+            "TestBugStatus",
+            "--state",
+            "Open",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("different roles across projects"));
+    assert!(server.requests().iter().all(|r| r.method == "GET"));
+}

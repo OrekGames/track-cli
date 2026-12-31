@@ -40,7 +40,7 @@ use crate::domain::schema::{
 use crate::domain::strings::{contains_ignore_case, unicode_eq_ignore_case};
 use crate::ports::{
     AttachmentPort, Backend, Capabilities, CorePort, DeletablePort, DocAttachmentPort, FilterCaps,
-    GraphPort, HistoryPort, KnowledgePort, LabelWritePort,
+    GraphPort, HistoryPort, IssueField, IssuePolicy, KnowledgePort, LabelWritePort,
 };
 
 use models::*;
@@ -523,17 +523,8 @@ impl GitLabAdapter {
         patch: &WorkItemPatch,
         transition: Option<&TransitionRequest>,
     ) -> DomainResult<WorkItem> {
-        if !matches!(patch.kind, Patch::Unchanged) {
-            return Err(DomainError::Unsupported(
-                "GitLab REST v4 issue patch does not support setting 'kind'".to_string(),
-            ));
-        }
-        if !matches!(patch.priority, Patch::Unchanged) {
-            return Err(DomainError::Unsupported(
-                "GitLab issues do not support setting 'priority'".to_string(),
-            ));
-        }
-
+        self.issue_policy()
+            .check_writable(!patch.kind.is_unchanged(), !patch.priority.is_unchanged())?;
         if transition.is_some_and(|req| !req.transition_attributes.is_empty()) {
             return Err(DomainError::Unsupported(
                 "GitLab does not support transition attributes".to_string(),
@@ -798,6 +789,17 @@ impl GitLabAdapter {
 }
 
 impl Backend for GitLabAdapter {
+    fn issue_policy(&self) -> IssuePolicy {
+        const UNSUPPORTED: &str =
+            "The GitLab adapter cannot write issue types or priorities. Use --label instead.";
+        IssuePolicy {
+            aliases: &[("Assignee", IssueField::Assignee)],
+            kind_read_only: Some(UNSUPPORTED),
+            priority_read_only: Some(UNSUPPORTED),
+            ..Default::default()
+        }
+    }
+
     fn capabilities(&self) -> &Capabilities {
         gitlab_capabilities()
     }
@@ -1035,16 +1037,8 @@ impl CorePort for GitLabAdapter {
         existing: Option<&str>,
         checkpoint: &mut dyn FnMut(&str) -> DomainResult<()>,
     ) -> DomainResult<WorkItem> {
-        if cmd.kind.is_some() {
-            return Err(DomainError::Unsupported(
-                "GitLab REST v4 issue creation does not support setting 'kind'".to_string(),
-            ));
-        }
-        if cmd.priority.is_some() {
-            return Err(DomainError::Unsupported(
-                "GitLab issues do not support setting 'priority'".to_string(),
-            ));
-        }
+        self.issue_policy()
+            .check_writable(cmd.kind.is_some(), cmd.priority.is_some())?;
         validate_no_commas_in_labels(&cmd.labels)?;
         let initial_event = cmd
             .initial_status

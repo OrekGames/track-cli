@@ -28,8 +28,8 @@ use crate::domain::schema::{
 };
 use crate::domain::strings::unicode_eq_ignore_case;
 use crate::ports::{
-    Backend, Capabilities, CorePort, DeletablePort, FilterCaps, GraphPort, HistoryPort,
-    LabelWritePort,
+    Backend, Capabilities, CorePort, DeletablePort, FilterCaps, GraphPort, HistoryPort, IssueField,
+    IssuePolicy, LabelWritePort,
 };
 
 use models::*;
@@ -711,6 +711,8 @@ impl LinearAdapter {
         patch: &WorkItemPatch,
         transition: Option<&TransitionRequest>,
     ) -> DomainResult<WorkItem> {
+        self.issue_policy()
+            .check_writable(!patch.kind.is_unchanged(), !patch.priority.is_unchanged())?;
         let existing = self.get_issue_raw(key)?;
         check_expected_version(
             patch.expected_version.as_deref(),
@@ -1055,6 +1057,25 @@ impl LinearAdapter {
 }
 
 impl Backend for LinearAdapter {
+    fn issue_policy(&self) -> IssuePolicy {
+        IssuePolicy {
+            aliases: &[
+                ("Assignee", IssueField::Assignee),
+                ("Labels", IssueField::Labels),
+                ("Label", IssueField::Labels),
+                ("Tags", IssueField::Labels),
+                ("Tag", IssueField::Labels),
+                ("Priority", IssueField::Priority),
+            ],
+            kind_read_only: Some("Linear does not support issue types. Use --label instead."),
+            ..Default::default()
+        }
+    }
+
+    fn canonical_priority<'a>(&self, value: &'a str) -> &'a str {
+        parse_priority(value).map(priority_label).unwrap_or(value)
+    }
+
     fn capabilities(&self) -> &Capabilities {
         linear_capabilities()
     }
@@ -1192,6 +1213,8 @@ impl CorePort for LinearAdapter {
     }
 
     fn create_item(&self, cmd: &CreateWorkItem) -> DomainResult<WorkItem> {
+        self.issue_policy()
+            .check_writable(cmd.kind.is_some(), cmd.priority.is_some())?;
         let team_id = self.resolve_team_id(&cmd.project_key)?;
         let state_id = cmd
             .initial_status
@@ -1645,10 +1668,6 @@ fn parse_priority(value: &str) -> Option<i64> {
         "4" | "low" => Some(4),
         _ => None,
     }
-}
-
-pub(crate) fn canonical_priority(value: &str) -> &str {
-    parse_priority(value).map(priority_label).unwrap_or(value)
 }
 
 const STATE_ALIASES: &[(&str, &[&str])] = &[

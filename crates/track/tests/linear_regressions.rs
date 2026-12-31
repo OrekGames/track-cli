@@ -500,3 +500,91 @@ fn repeated_graphql_cursor_fails_instead_of_replaying_the_page() {
         .failure()
         .stderr(predicates::str::contains("pagination_stalled"));
 }
+
+#[test]
+fn typed_writes_reject_unsupported_kinds_before_any_mutation() {
+    let dir = temp_dir();
+    let server = MockHttp::start(45, fixture);
+    for args in [
+        &[
+            "i",
+            "create",
+            "--json",
+            r#"{"project_key":"LAB","title":"QA","kind":"Bug"}"#,
+        ][..],
+        &[
+            "i",
+            "update",
+            "LAB-1",
+            "--json",
+            r#"{"title":"QA","kind":"Bug"}"#,
+        ],
+    ] {
+        cli(&dir, &server).args(args).assert().code(5);
+    }
+    assert!(mutations(&server).is_empty());
+}
+
+#[test]
+fn plan_rejects_late_unsupported_kinds_before_the_first_operation() {
+    let dir = temp_dir();
+    let server = MockHttp::start(45, fixture);
+    for unsupported in [
+        json!({"op":"create_item","project":"LAB","title":"QA","kind":"Bug"}),
+        json!({"op":"patch_item","item":"LAB-1","kind":null}),
+    ] {
+        for flag in ["--dry-run", "--no-validate"] {
+            let out = cli(&dir, &server)
+                .args(["apply", "-", flag])
+                .write_stdin(
+                    json!({"version":3,"operations":[
+                        {"op":"patch_item","item":"LAB-1","title":"change"},unsupported
+                    ]})
+                    .to_string(),
+                )
+                .assert()
+                .failure();
+            let report: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+            assert_eq!(report["results"][0]["index"], 1);
+            assert!(
+                report["results"][0]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("issue types")
+            );
+        }
+    }
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn priority_alias_is_normalized_before_validation_in_json_and_plans() {
+    let dir = temp_dir();
+    let server = MockHttp::start(55, fixture);
+    let plan = json!({"version":3,"operations":[
+        {"op":"create_item","project":"LAB","title":"QA","priority":"2"},
+        {"op":"patch_item","item":"LAB-1","priority":"2"}
+    ]})
+    .to_string();
+    cli(&dir, &server)
+        .args(["apply", "-", "--validate", "--dry-run"])
+        .write_stdin(plan.clone())
+        .assert()
+        .success();
+    assert!(mutations(&server).is_empty());
+    cli(&dir, &server)
+        .args(["apply", "-", "--validate"])
+        .write_stdin(plan)
+        .assert()
+        .success();
+    cli(&dir, &server)
+        .args(["i", "u", "LAB-1", "--json", r#"{"priority":"2"}"#])
+        .assert()
+        .success()
+        .stderr("");
+    let inputs = mutations(&server);
+    assert_eq!(inputs.len(), 3);
+    for input in inputs {
+        assert_eq!(input["priority"], 2);
+    }
+}

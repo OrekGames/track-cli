@@ -193,7 +193,7 @@ impl<T> BatchSummary<T> {
 
 pub(crate) struct PreparedUpdate {
     schema: Option<Arc<ProjectSchema>>,
-    pub(crate) patch_attrs: BTreeMap<String, Option<AttributeValue>>,
+    pub(crate) patch: Option<WorkItemPatch>,
     pub(crate) transition_attrs: BTreeMap<String, AttributeValue>,
     warnings: Vec<String>,
     destination: Option<TransitionDraft>,
@@ -201,7 +201,7 @@ pub(crate) struct PreparedUpdate {
 
 /// Pure application service for work item workflows.
 pub struct WorkItemService<'a> {
-    ctx: &'a AppContext<'a>,
+    pub(super) ctx: &'a AppContext<'a>,
 }
 
 impl<'a> WorkItemService<'a> {
@@ -282,7 +282,7 @@ impl<'a> WorkItemService<'a> {
         if let Some(field_filter) = field.map(str::trim).filter(|s| !s.is_empty()) {
             // Preserve native field names in output and support the portable status alias.
             let native_status = if is_state_field_name(field_filter)
-                && self.ctx.backend.capabilities().backend_kind == "youtrack"
+                && self.ctx.backend.issue_policy().named_state_fields
             {
                 let lookup = self.ctx.lookup();
                 lookup
@@ -540,6 +540,14 @@ impl<'a> WorkItemService<'a> {
         draft: &WorkItemDraft,
     ) -> DomainResult<(CreateWorkItem, Option<Arc<ProjectSchema>>, Vec<String>)> {
         let lookup = self.ctx.lookup();
+        let backend = self.ctx.backend;
+        backend
+            .issue_policy()
+            .check_writable(draft.kind.is_some(), draft.priority.is_some())?;
+        let priority = draft
+            .priority
+            .as_deref()
+            .map(|value| backend.canonical_priority(value));
         let project_key = lookup.resolve_project_key(&draft.project_key)?;
         let validation_mode = self.ctx.validation_mode;
 
@@ -561,7 +569,7 @@ impl<'a> WorkItemService<'a> {
                     combined.errors.extend(kr.errors);
                     combined.warnings.extend(kr.warnings);
                 }
-                if let Some(ref priority) = draft.priority {
+                if let Some(priority) = priority {
                     let pr = SchemaLookup::validate_priority(s, priority, validation_mode);
                     combined.errors.extend(pr.errors);
                     combined.warnings.extend(pr.warnings);
@@ -603,7 +611,7 @@ impl<'a> WorkItemService<'a> {
             title: draft.title.clone(),
             body: draft.body.clone(),
             initial_status: draft.initial_status.clone(),
-            priority: draft.priority.clone(),
+            priority: priority.map(str::to_owned),
             assignees: draft.assignees.clone(),
             labels: draft.labels.clone(),
             parent_key: draft.parent_key.clone(),
@@ -669,6 +677,32 @@ impl<'a> WorkItemService<'a> {
         let validation_mode = self.ctx.validation_mode;
         let mut warnings = Vec::new();
 
+        let backend = self.ctx.backend;
+        if let Some(pd) = patch_draft {
+            backend
+                .issue_policy()
+                .check_writable(!pd.kind.is_unchanged(), !pd.priority.is_unchanged())?;
+        }
+        let priority = match patch_draft.map(|pd| &pd.priority) {
+            Some(Patch::Set(value)) => Patch::Set(backend.canonical_priority(value).to_owned()),
+            Some(Patch::Clear) => Patch::Clear,
+            _ => Patch::Unchanged,
+        };
+        let prepared_patch = |attributes| {
+            patch_draft.map(|pd| WorkItemPatch {
+                title: pd.title.clone(),
+                body: pd.body.clone(),
+                kind: pd.kind.clone(),
+                milestone: pd.milestone.clone(),
+                priority: priority.clone(),
+                assignees: pd.assignees.clone(),
+                labels: pd.labels.clone(),
+                parent_key: pd.parent_key.clone(),
+                attributes,
+                expected_version: pd.expected_version.clone(),
+            })
+        };
+
         let needs_schema = validation_mode != ValidationMode::Off
             || patch_draft.is_some_and(|p| !p.attributes.is_empty())
             || transition_draft.is_some_and(|t| !t.transition_attributes.is_empty());
@@ -705,7 +739,7 @@ impl<'a> WorkItemService<'a> {
                             combined.warnings.extend(kr.warnings);
                         }
 
-                        if let Patch::Set(ref prio) = pd.priority {
+                        if let Patch::Set(ref prio) = priority {
                             let pr = SchemaLookup::validate_priority(s, prio, validation_mode);
                             combined.errors.extend(pr.errors);
                             combined.warnings.extend(pr.warnings);
@@ -790,7 +824,7 @@ impl<'a> WorkItemService<'a> {
             }
             Ok(PreparedUpdate {
                 schema: Some(schema),
-                patch_attrs: coerced_patch,
+                patch: prepared_patch(coerced_patch),
                 transition_attrs: coerced_trans,
                 warnings,
                 destination,
@@ -810,7 +844,7 @@ impl<'a> WorkItemService<'a> {
             }
             Ok(PreparedUpdate {
                 schema: None,
-                patch_attrs: coerced_patch_attrs,
+                patch: prepared_patch(coerced_patch_attrs),
                 transition_attrs: coerced_trans_attrs,
                 warnings,
                 destination: None,
@@ -891,10 +925,9 @@ impl<'a> WorkItemService<'a> {
         mode: ExecMode,
         project_hint: Option<&str>,
     ) -> DomainResult<MutationReceipt<WorkItem>> {
-        let has_patch = patch_draft.is_some_and(|p| !p.is_empty());
         let PreparedUpdate {
             schema: schema_opt,
-            patch_attrs: coerced_patch_attrs,
+            patch,
             transition_attrs: coerced_trans_attrs,
             mut warnings,
             destination,
@@ -908,19 +941,7 @@ impl<'a> WorkItemService<'a> {
             });
         }
 
-        let requested_attrs = has_patch.then(|| coerced_patch_attrs.clone());
-        let mut patch = patch_draft.filter(|_| has_patch).map(|pd| WorkItemPatch {
-            title: pd.title.clone(),
-            body: pd.body.clone(),
-            kind: pd.kind.clone(),
-            milestone: pd.milestone.clone(),
-            priority: pd.priority.clone(),
-            assignees: pd.assignees.clone(),
-            labels: pd.labels.clone(),
-            parent_key: pd.parent_key.clone(),
-            attributes: coerced_patch_attrs,
-            expected_version: pd.expected_version.clone(),
-        });
+        let mut patch = patch.filter(|p| !p.is_empty());
         let transition = transition_draft.map(|td| TransitionRequest {
             target: td.target.clone(),
             transition_attributes: coerced_trans_attrs,
@@ -957,8 +978,7 @@ impl<'a> WorkItemService<'a> {
         }
 
         verify_post_write_update(
-            patch_draft,
-            requested_attrs.as_ref(),
+            patch.as_ref(),
             destination.as_ref().or(transition_draft),
             &item,
             schema_opt.as_deref(),
@@ -1304,8 +1324,7 @@ fn verify_post_write_create(
 }
 
 fn verify_post_write_update(
-    patch_draft: Option<&WorkItemPatchDraft>,
-    requested_attrs: Option<&BTreeMap<String, Option<AttributeValue>>>,
+    patch_draft: Option<&WorkItemPatch>,
     transition_draft: Option<&TransitionDraft>,
     updated: &WorkItem,
     schema: Option<&ProjectSchema>,
@@ -1350,9 +1369,7 @@ fn verify_post_write_update(
             }
             _ => {}
         }
-    }
-    if let Some(attrs) = requested_attrs {
-        verify_attributes(&updated.key, attrs, &updated.attributes, warnings);
+        verify_attributes(&updated.key, &pd.attributes, &updated.attributes, warnings);
     }
 
     if let Some(td) = transition_draft {
@@ -1575,14 +1592,14 @@ mod unit_tests {
             assignable_users: vec![],
             server_templates: vec![],
         };
-        let patch = WorkItemPatchDraft {
+        let patch = WorkItemPatch {
             priority: Patch::Clear,
+            attributes: BTreeMap::from([(
+                "Severity".to_string(),
+                Some(AttributeValue::Enum("Critical".into())),
+            )]),
             ..Default::default()
         };
-        let req_attrs = BTreeMap::from([(
-            "Severity".to_string(),
-            Some(AttributeValue::Enum("Critical".into())),
-        )]);
         let trans = TransitionDraft {
             target: TransitionTarget::Stage {
                 stage: StageCategory::InProgress,
@@ -1594,7 +1611,6 @@ mod unit_tests {
         let mut warnings = Vec::new();
         verify_post_write_update(
             Some(&patch),
-            Some(&req_attrs),
             Some(&trans),
             &updated,
             Some(&schema),

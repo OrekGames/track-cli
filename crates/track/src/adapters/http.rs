@@ -13,9 +13,7 @@ use ureq::{Agent, RequestBuilder};
 
 use crate::domain::doc::AttachmentUploadFile;
 use crate::domain::error::{DomainError, DomainResult};
-pub use crate::domain::query::{
-    DEFAULT_MAX_RESULTS, RawPage, fetch_cursor_pages, fetch_pages_to_end,
-};
+pub use crate::domain::query::{DEFAULT_MAX_RESULTS, RawPage, fetch_pages_to_end};
 
 /// A response from a tracker API.
 pub type Response = ureq::http::Response<ureq::Body>;

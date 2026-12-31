@@ -176,10 +176,26 @@ impl<'a> PlanApplyService<'a> {
                         ));
                     }
                 }
+                PlanOp::PatchItem { kind, priority, .. } => {
+                    self.ctx
+                        .backend
+                        .issue_policy()
+                        .check_writable(!kind.is_unchanged(), !priority.is_unchanged())
+                        .map_err(|e| (idx, op.op_name(), e.to_string()))?;
+                }
                 PlanOp::CreateItem {
-                    dedupe: Some(d), ..
+                    kind,
+                    priority,
+                    dedupe,
+                    ..
                 } => {
-                    if let DedupeQuery::Filter(ref spec) = d.query
+                    self.ctx
+                        .backend
+                        .issue_policy()
+                        .check_writable(kind.is_some(), priority.is_some())
+                        .map_err(|e| (idx, op.op_name(), e.to_string()))?;
+                    if let Some(d) = dedupe
+                        && let DedupeQuery::Filter(ref spec) = d.query
                         && let Err(err) = validate_filter_against_caps(spec, &caps.filter)
                     {
                         return Err((idx, op.op_name(), err.to_string()));
@@ -939,23 +955,13 @@ fn resolve_plan_op_for_batch(
                 attributes: attributes.clone(),
                 expected_version: expected_version.clone(),
             };
-            let coerced_attrs = item_svc
+            let patch = item_svc
                 .prepare_update(item, Some(&draft), None, project_hint)?
-                .patch_attrs;
+                .patch
+                .expect("a patch draft always produces a prepared patch");
             Ok(ResolvedPlanOp::PatchItem {
                 key: item.clone(),
-                patch: WorkItemPatch {
-                    title: draft.title,
-                    body: draft.body,
-                    kind: draft.kind,
-                    milestone: draft.milestone,
-                    priority: draft.priority,
-                    assignees: draft.assignees,
-                    labels: draft.labels,
-                    parent_key: draft.parent_key,
-                    attributes: coerced_attrs,
-                    expected_version: draft.expected_version,
-                },
+                patch,
             })
         }
         PlanOp::TransitionItem {

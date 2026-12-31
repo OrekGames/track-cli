@@ -7,6 +7,9 @@
 //! supports them—zero stubbed `unsupported()` methods.
 
 pub mod cache;
+mod issue;
+
+pub use issue::{IssueField, IssuePolicy};
 
 pub use cache::{
     CACHE_VERSION, CacheRuntime, CacheSnapshot, CachedSchemaEntry, MAX_RECENT_ITEMS,
@@ -63,6 +66,15 @@ pub struct Capabilities {
 /// `Some(&dyn ...)` only for capabilities they genuinely implement.
 pub trait Backend: CorePort + Send + Sync {
     fn capabilities(&self) -> &Capabilities;
+
+    fn issue_policy(&self) -> IssuePolicy {
+        IssuePolicy::default()
+    }
+
+    /// Resolve native priority spellings before validating or verifying a write.
+    fn canonical_priority<'a>(&self, value: &'a str) -> &'a str {
+        value
+    }
 
     fn as_deletable(&self) -> Option<&dyn DeletablePort> {
         None

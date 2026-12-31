@@ -6,6 +6,7 @@
 
 pub mod context;
 pub mod doctor;
+mod fields;
 pub mod items;
 pub mod lookup;
 pub mod plan;
@@ -16,6 +17,7 @@ pub use context::{
     PrimeProjectSummary,
 };
 pub use doctor::{BackendDiagnostic, CheckResult, CheckStatus, DiagnosticOpts, DiagnosticService};
+pub use fields::{FieldTarget, IssueFields};
 pub use items::{
     BatchItemError, BatchItemOutcome, BatchSummary, ExecMode, IncludeMask, IncludeWarning,
     InspectError, InspectItem, InspectOutcome, InspectReport, InspectSelector,

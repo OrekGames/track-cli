@@ -504,3 +504,36 @@ query="state=closed"
     }
     assert_eq!(server.requests().len(), count);
 }
+
+#[test]
+fn read_only_core_fields_cannot_partially_apply_a_plan() {
+    let dir = temp_dir();
+    let server = MockHttp::start(5, fixture);
+    for (field, value) in [("kind", json!("Task")), ("priority", Value::Null)] {
+        for args in [
+            &["apply", "-", "--dry-run"][..],
+            &["apply", "-", "--no-validate"],
+        ] {
+            let out = gitlab(&dir, &server)
+                .args(args)
+                .write_stdin(
+                    json!({"version":3,"operations":[
+                        {"op":"patch_item","item":"42","title":"do not send"},
+                        {"op":"patch_item","item":"42", (field):value}
+                    ]})
+                    .to_string(),
+                )
+                .assert()
+                .failure();
+            let report: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+            assert_eq!(report["results"][0]["index"], 1);
+            assert!(
+                report["results"][0]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cannot write")
+            );
+        }
+    }
+    assert!(server.requests().is_empty());
+}

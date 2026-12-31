@@ -967,6 +967,17 @@ fn build_capabilities() -> Capabilities {
 // ============================================================================
 
 impl Backend for YouTrackAdapter {
+    fn issue_policy(&self) -> IssuePolicy {
+        IssuePolicy {
+            aliases: &[
+                ("Priority", IssueField::Priority),
+                ("Type", IssueField::Kind),
+            ],
+            named_state_fields: true,
+            ..Default::default()
+        }
+    }
+
     fn capabilities(&self) -> &Capabilities {
         &self.capabilities
     }

@@ -7,7 +7,6 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 
-use crate::adapters::http::get_max_results;
 use crate::app::{
     AppContext, IncludeMask, InspectError, InspectItem, InspectOutcome, InspectSelector, PagingMode,
 };
@@ -63,7 +62,7 @@ pub fn handle_inspect(
 
         let paging = if args.all {
             PagingMode::All {
-                max_results: get_max_results(),
+                max_results: ctx.max_results,
             }
         } else if let Some(cursor) = &args.cursor {
             PagingMode::Single(
@@ -100,7 +99,7 @@ pub fn handle_inspect(
 
         let stream_res =
             ctx.items()
-                .inspect_stream(selector, includes, get_max_results(), |outcome| {
+                .inspect_stream(selector, includes, ctx.max_results, |outcome| {
                     saw_any = true;
                     let line = match &outcome {
                         InspectOutcome::Success(item) => presenter.jsonl_line(&JsonlSuccess {
@@ -171,7 +170,7 @@ pub fn handle_inspect(
         return Ok(());
     }
 
-    let report = ctx.items().inspect(selector, includes, get_max_results())?;
+    let report = ctx.items().inspect(selector, includes, ctx.max_results)?;
 
     render_text_report(
         &report.outcomes,

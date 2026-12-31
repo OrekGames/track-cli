@@ -381,3 +381,20 @@ fn resume_checkpoints_before_read_and_recovers_without_duplicate_issues_or_trans
         ]
     );
 }
+
+#[test]
+fn conflicting_custom_fields_and_core_aliases_fail_without_writes() {
+    let dir = temp_dir();
+    let server = MockHttp::start(12, |req| fixture(req, false));
+    for fields in [
+        ["Type=Bug", "Issue Type=Task"],
+        ["Story Points=3", "story points=5"],
+    ] {
+        cli(&dir, &server)
+            .args(["i", "u", "LAB-1", "-f", fields[0], "-f", fields[1]])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("Duplicate value"));
+    }
+    assert!(server.requests().is_empty());
+}

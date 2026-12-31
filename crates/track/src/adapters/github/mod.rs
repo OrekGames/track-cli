@@ -33,7 +33,7 @@ use crate::domain::{
 };
 use crate::ports::{
     Backend, Capabilities, CorePort, DocAttachmentPort, FilterCaps, GraphPort, HistoryPort,
-    KnowledgePort, LabelWritePort,
+    IssueField, IssuePolicy, KnowledgePort, LabelWritePort,
 };
 
 use convert::{
@@ -473,10 +473,8 @@ impl GitHubAdapter {
     ) -> DomainResult<WorkItem> {
         reject_unknown_attributes(patch.attributes.keys().map(String::as_str))?;
 
-        reject_unsupported_fields(
-            !matches!(patch.kind, Patch::Unchanged),
-            !matches!(patch.priority, Patch::Unchanged),
-        )?;
+        self.issue_policy()
+            .check_writable(!patch.kind.is_unchanged(), !patch.priority.is_unchanged())?;
         let number = self.resolve_configured_issue_number(key)?;
         let parent = match &patch.parent_key {
             Patch::Set(parent_key) => {
@@ -714,6 +712,17 @@ impl GitHubAdapter {
 // ============================================================================
 
 impl Backend for GitHubAdapter {
+    fn issue_policy(&self) -> IssuePolicy {
+        const UNSUPPORTED: &str =
+            "The GitHub adapter cannot write issue types or priorities. Use --label instead.";
+        IssuePolicy {
+            aliases: &[("Assignee", IssueField::Assignee)],
+            kind_read_only: Some(UNSUPPORTED),
+            priority_read_only: Some(UNSUPPORTED),
+            ..Default::default()
+        }
+    }
+
     fn capabilities(&self) -> &Capabilities {
         &self.capabilities
     }
@@ -867,7 +876,8 @@ impl CorePort for GitHubAdapter {
         checkpoint: &mut dyn FnMut(&str) -> DomainResult<()>,
     ) -> DomainResult<WorkItem> {
         reject_unknown_attributes(cmd.attributes.keys().map(String::as_str))?;
-        reject_unsupported_fields(cmd.kind.is_some(), cmd.priority.is_some())?;
+        self.issue_policy()
+            .check_writable(cmd.kind.is_some(), cmd.priority.is_some())?;
         let (owner, repo) = self.resolve_repo_pair(Some(&cmd.project_key));
         let initial = cmd
             .initial_status
@@ -1329,16 +1339,6 @@ fn parse_issue_key(id: &str) -> DomainResult<(Option<(String, String)>, u64)> {
     Err(DomainError::InvalidInput(format!(
         "Invalid GitHub issue identifier: '{id}'. Expected a number or 'owner/repo#number' format."
     )))
-}
-
-fn reject_unsupported_fields(kind: bool, priority: bool) -> DomainResult<()> {
-    if kind || priority {
-        return Err(DomainError::Unsupported(
-            "The GitHub adapter cannot write issue types or priorities. Use --label instead."
-                .into(),
-        ));
-    }
-    Ok(())
 }
 
 fn reject_unknown_attributes<'a>(names: impl Iterator<Item = &'a str>) -> DomainResult<()> {

@@ -6,10 +6,9 @@ use std::str::FromStr;
 use anyhow::{Result, anyhow};
 use serde::Serialize;
 
-use crate::adapters::http::{fetch_cursor_pages, get_max_results};
 use crate::app::{
-    AppContext, BatchSummary, ExecMode, MutationReceipt, PagingMode, TransitionDraft,
-    ValidationMode, WorkItemDraft, WorkItemPatchDraft, parse_duration_str,
+    AppContext, BatchSummary, ExecMode, FieldTarget, IssueFields, MutationReceipt, PagingMode,
+    TransitionDraft, ValidationMode, WorkItemDraft, WorkItemPatchDraft, parse_duration_str,
 };
 use crate::cli::{
     IssueAttachArgs, IssueCommands, IssueCommentArgs, IssueCreateArgs, IssueSearchArgs,
@@ -17,7 +16,7 @@ use crate::cli::{
 };
 use crate::domain::{
     AttributeInput, BodyPatch, CreateWorkItem, DomainError, FilterSpec, LabelPatch, PageReq, Patch,
-    RelationKind, StageCategory, TransitionTarget, WorkItem, WorkItemPatch,
+    RelationKind, StageCategory, TransitionTarget, WorkItem, WorkItemPatch, fetch_cursor_pages,
 };
 use crate::errors::{self, CliCode, CliError};
 use crate::output::{Fetched, PageTotal, Presenter, clean_inline, item_ack};
@@ -147,151 +146,10 @@ fn parse_field_pairs(fields: &[String]) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
-// Backends expose core fields alongside custom fields in the v2 CLI.
-// Route them before attribute coercion so they get normal validation and writes.
-struct IssueFields {
-    priority: Option<String>,
-    status: Option<String>,
-    kind: Option<String>,
-    assignee: Option<String>,
-    labels: Option<String>,
-    custom: Vec<(String, String)>,
-}
-
-impl IssueFields {
-    fn assignees(&self, dedicated: &[String]) -> Result<Vec<String>> {
-        match &self.assignee {
-            Some(_) if !dedicated.is_empty() => {
-                Err(DomainError::InvalidInput("Specify Assignee only once".into()).into())
-            }
-            Some(value) => Ok(vec![value.clone()]),
-            None => Ok(dedicated.to_vec()),
-        }
-    }
-
-    fn labels(&self, dedicated: &[String]) -> Result<Vec<String>> {
-        match &self.labels {
-            Some(_) if !dedicated.is_empty() => {
-                Err(DomainError::InvalidInput("Specify Labels only once".into()).into())
-            }
-            Some(value) => Ok(value
-                .split(',')
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_owned)
-                .collect()),
-            None => Ok(dedicated.to_vec()),
-        }
-    }
-}
-
-fn has_custom_stage(ctx: &AppContext<'_>, project: Option<&str>) -> Result<bool> {
-    let Some(project) = project.or(ctx.default_project.as_deref()) else {
-        return Ok(false);
-    };
-    let schema = ctx.lookup().schema(project)?;
-    Ok(schema.find_field("Stage", None).is_some())
-}
-
-fn issue_fields(
-    ctx: &AppContext<'_>,
-    project: Option<&str>,
-    fields: &[String],
-    priority: &Option<String>,
-    status: &Option<String>,
-    stage: Option<StageCategory>,
-    kind: &Option<String>,
-) -> Result<IssueFields> {
-    let mut parsed = IssueFields {
-        priority: priority.clone(),
-        status: status.clone(),
-        kind: kind.clone(),
-        assignee: None,
-        labels: None,
-        custom: Vec::new(),
-    };
-    let backend = ctx.backend.capabilities().backend_kind.as_ref();
-    for (name, value) in parse_field_pairs(fields)? {
-        // A real Jira custom field named Stage takes precedence over this legacy alias.
-        let custom_stage = backend == "jira"
-            && name.eq_ignore_ascii_case("Stage")
-            && has_custom_stage(ctx, project)?;
-        let slot = if !matches!(
-            backend,
-            "youtrack" | "jira" | "linear" | "github" | "gitlab"
-        ) || custom_stage
-        {
-            None
-        } else if matches!(backend, "jira" | "linear" | "github" | "gitlab")
-            && name.eq_ignore_ascii_case("Assignee")
-        {
-            Some(&mut parsed.assignee)
-        } else if (backend == "jira" && name.eq_ignore_ascii_case("Labels"))
-            || (backend == "linear"
-                && matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "labels" | "label" | "tags" | "tag"
-                ))
-        {
-            Some(&mut parsed.labels)
-        } else if !matches!(backend, "github" | "gitlab") && name.eq_ignore_ascii_case("Priority") {
-            Some(&mut parsed.priority)
-        } else if (!matches!(backend, "linear" | "github" | "gitlab")
-            && name.eq_ignore_ascii_case("Type"))
-            || (backend == "jira"
-                && (name.eq_ignore_ascii_case("issuetype")
-                    || name.eq_ignore_ascii_case("Issue Type")))
-        {
-            Some(&mut parsed.kind)
-        } else if crate::domain::is_state_field_name(&name) {
-            if stage.is_some() || value.trim().is_empty() {
-                return Err(CliError::new(
-                    CliCode::InvalidInput,
-                    "Provide one non-empty workflow status or --stage",
-                )
-                .into());
-            }
-            Some(&mut parsed.status)
-        } else {
-            None
-        };
-        if let Some(slot) = slot {
-            if slot.replace(value).is_some() {
-                return Err(CliError::new(
-                    CliCode::InvalidInput,
-                    format!("Duplicate value for '{name}'"),
-                )
-                .into());
-            }
-        } else {
-            parsed.custom.push((name, value));
-        }
-    }
-    if matches!(backend, "github" | "gitlab")
-        && (parsed.kind.is_some() || parsed.priority.is_some())
-    {
-        let name = if backend == "github" {
-            "GitHub"
-        } else {
-            "GitLab"
-        };
-        return Err(DomainError::Unsupported(format!(
-            "The {name} adapter cannot write issue types or priorities. Use --label instead."
-        ))
-        .into());
-    }
-    if backend == "linear" {
-        if parsed.kind.is_some() {
-            return Err(DomainError::Unsupported(
-                "Linear does not support issue types. Use --label instead.".into(),
-            )
-            .into());
-        }
-        if let Some(p) = &mut parsed.priority {
-            *p = crate::adapters::linear::canonical_priority(p).to_owned();
-        }
-    }
-    Ok(parsed)
+fn status_input(status: &Option<String>, stage: Option<StageCategory>) -> Option<TransitionTarget> {
+    stage
+        .map(|stage| TransitionTarget::Stage { stage })
+        .or_else(|| status.clone().map(TransitionTarget::StatusName))
 }
 
 fn handle_create(
@@ -325,26 +183,18 @@ fn handle_create(
             .ok_or_else(|| CliError::new(CliCode::InvalidInput, "--title is required"))?;
         let body = resolve_body(args.body.as_deref(), args.body_file.as_deref())?;
 
-        let fields = issue_fields(
-            ctx,
-            Some(&project_key),
-            &args.fields,
-            &args.priority,
-            &args.status,
-            args.stage,
-            &args.kind,
+        let fields = ctx.items().resolve_fields(
+            FieldTarget::Project(&project_key),
+            IssueFields {
+                priority: args.priority.clone(),
+                status: status_input(&args.status, args.stage),
+                kind: args.kind.clone(),
+                assignees: args.assignees.clone(),
+                labels: (!args.labels.is_empty()).then(|| args.labels.clone()),
+                ..Default::default()
+            },
+            parse_field_pairs(&args.fields)?,
         )?;
-        let initial_status = if let Some(stage) = args.stage {
-            Some(TransitionTarget::Stage { stage })
-        } else {
-            fields
-                .status
-                .as_ref()
-                .map(|s| TransitionTarget::StatusName(s.clone()))
-        };
-
-        let assignees = fields.assignees(&args.assignees)?;
-        let labels = fields.labels(&args.labels)?;
         let mut attributes = BTreeMap::new();
         for (k, v) in fields.custom {
             attributes.insert(k, AttributeInput::Text(v));
@@ -356,10 +206,10 @@ fn handle_create(
             milestone: args.milestone.clone(),
             title,
             body,
-            initial_status,
+            initial_status: fields.status,
             priority: fields.priority,
-            assignees,
-            labels,
+            assignees: fields.assignees,
+            labels: fields.labels.unwrap_or_default(),
             parent_key: args.parent.clone(),
             attributes,
         }
@@ -573,16 +423,19 @@ fn handle_update(
             Some(v) => Patch::Set(v.clone()),
         };
 
-        let fields = issue_fields(
-            ctx,
-            crate::app::SchemaLookup::derive_project_key(&ids[0]).as_deref(),
-            &args.fields,
-            &args.priority,
-            &args.status,
-            args.stage,
-            &args.kind,
+        let fields = ctx.items().resolve_fields(
+            FieldTarget::Items(&ids),
+            IssueFields {
+                priority: args.priority.clone(),
+                status: status_input(&args.status, args.stage),
+                kind: args.kind.clone(),
+                assignees: args.assignees.clone(),
+                labels: (!args.labels.is_empty()).then(|| args.labels.clone()),
+                ..Default::default()
+            },
+            parse_field_pairs(&args.fields)?,
         )?;
-        let assignees = fields.assignees(&args.assignees)?;
+        let assignees = fields.assignees;
         let assignees = if assignees.is_empty() {
             Patch::Unchanged
         } else if assignees.len() == 1 && (assignees[0].is_empty() || assignees[0] == "0") {
@@ -599,8 +452,8 @@ fn handle_update(
             )
             .into());
         }
-        let labels = if fields.labels.is_some() || !args.labels.is_empty() {
-            LabelPatch::Replace(fields.labels(&args.labels)?)
+        let labels = if let Some(labels) = fields.labels {
+            LabelPatch::Replace(labels)
         } else if !args.add_labels.is_empty() || !args.remove_labels.is_empty() {
             LabelPatch::Modify {
                 add: args.add_labels.clone(),
@@ -632,21 +485,12 @@ fn handle_update(
             expected_version: args.expected_version.clone(),
         };
 
-        let transition_draft = if let Some(stage) = args.stage {
-            Some(TransitionDraft {
-                target: TransitionTarget::Stage { stage },
-                transition_attributes: BTreeMap::new(),
-                comment: None,
-                expected_version: args.expected_version.clone(),
-            })
-        } else {
-            fields.status.as_ref().map(|name| TransitionDraft {
-                target: TransitionTarget::StatusName(name.clone()),
-                transition_attributes: BTreeMap::new(),
-                comment: None,
-                expected_version: args.expected_version.clone(),
-            })
-        };
+        let transition_draft = fields.status.map(|target| TransitionDraft {
+            target,
+            transition_attributes: BTreeMap::new(),
+            comment: None,
+            expected_version: args.expected_version.clone(),
+        });
 
         (patch_draft, transition_draft)
     };
@@ -723,7 +567,7 @@ fn handle_search(
 
     let paging = if args.all {
         PagingMode::All {
-            max_results: get_max_results(),
+            max_results: ctx.max_results,
         }
     } else if let Some(cursor) = &args.cursor {
         PagingMode::Single(PageReq::new(args.limit).with_cursor(Some(cursor.clone())))
@@ -900,7 +744,7 @@ fn handle_comments(
     presenter: &Presenter<'_>,
 ) -> Result<()> {
     if all {
-        let capped = fetch_cursor_pages(get_max_results(), |cur, need| {
+        let capped = fetch_cursor_pages(ctx.max_results, |cur, need| {
             let page = ctx.backend.list_comments(
                 id,
                 PageReq::new(need.min(100)).with_cursor(cur.map(str::to_string)),
@@ -1032,61 +876,13 @@ fn handle_transition_shortcut(
     presenter: &Presenter<'_>,
 ) -> Result<()> {
     let ids = clean_batch_ids(raw_ids)?;
-    let mut patch = None;
-    if let Some(field) = field {
-        if ctx.backend.capabilities().backend_kind != "youtrack"
-            && !(matches!(
-                ctx.backend.capabilities().backend_kind.as_ref(),
-                "jira" | "linear" | "github" | "gitlab"
-            ) && crate::domain::is_state_field_name(field))
-        {
-            return Err(DomainError::Unsupported(
-                "--field on start/complete requires a YouTrack state field or Jira/Linear/GitHub/GitLab Status"
-                    .into(),
-            )
-            .into());
-        }
-        if !crate::domain::is_state_field_name(field) {
-            let lookup = ctx.lookup();
-            let mut primary = None;
-            for id in &ids {
-                let project = lookup
-                    .resolve_target_schema_key(id, None, ctx.default_project.as_deref())
-                    .ok_or_else(|| {
-                        DomainError::InvalidInput(format!("Cannot resolve project for {id}"))
-                    })?;
-                let schema = lookup.schema(&project)?;
-                let matches =
-                    crate::domain::unicode_eq_ignore_case(field, &schema.status_field_name);
-                if primary.replace(matches).is_some_and(|prev| prev != matches) {
-                    return Err(DomainError::InvalidInput(
-                        "Field has different roles across projects".into(),
-                    )
-                    .into());
-                }
-            }
-            if primary == Some(false) {
-                let value = explicit_status.ok_or_else(|| {
-                    DomainError::InvalidInput(
-                        "Specify --state for a secondary YouTrack state field".into(),
-                    )
-                })?;
-                patch = Some(WorkItemPatchDraft {
-                    attributes: BTreeMap::from([(
-                        field.to_string(),
-                        Some(AttributeInput::Text(value.into())),
-                    )]),
-                    ..Default::default()
-                });
-            }
-        }
-    }
     let target = match explicit_status {
         Some(name) => TransitionTarget::StatusName(name.to_string()),
         None => TransitionTarget::Stage {
             stage: default_stage,
         },
     };
+    let patch = ctx.items().secondary_state_patch(&ids, field, &target)?;
     let draft = TransitionDraft {
         target: target.clone(),
         transition_attributes: BTreeMap::new(),

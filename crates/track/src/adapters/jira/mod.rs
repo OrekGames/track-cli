@@ -642,6 +642,21 @@ fn build_capabilities(has_confluence: bool) -> Capabilities {
 // ============================================================================
 
 impl Backend for JiraAdapter {
+    fn issue_policy(&self) -> IssuePolicy {
+        IssuePolicy {
+            aliases: &[
+                ("Assignee", IssueField::Assignee),
+                ("Labels", IssueField::Labels),
+                ("Priority", IssueField::Priority),
+                ("Type", IssueField::Kind),
+                ("issuetype", IssueField::Kind),
+                ("Issue Type", IssueField::Kind),
+                ("Stage", IssueField::StatusUnlessCustom),
+            ],
+            ..Default::default()
+        }
+    }
+
     fn capabilities(&self) -> &Capabilities {
         &self.capabilities
     }
