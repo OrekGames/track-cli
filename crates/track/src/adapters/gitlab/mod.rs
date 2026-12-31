@@ -32,7 +32,7 @@ use crate::domain::mutation::{
 };
 use crate::domain::query::{
     AssigneeFilter, FilterSpec, NumberedPage, Page, PageReq, QueryInput, SortOrder,
-    paginate_numbered_pages, parse_offset_cursor,
+    WorkflowQueryDef, paginate_numbered_pages, parse_offset_cursor,
 };
 use crate::domain::schema::{
     FieldSchemaDef, FieldValueType, Project, ProjectSchema, StatusSchemaDef,
@@ -75,6 +75,7 @@ fn gitlab_capabilities() -> &'static Capabilities {
             parent_key: false,
             text: true,
             updated_since: true,
+            priority_sort: false,
             ready_dag: false,
         },
         deletable_items: true,
@@ -788,6 +789,45 @@ impl GitLabAdapter {
     }
 }
 
+/// Preserve v2 semantics. Priority is a label and recent orders *all* open
+/// issues by update time without a seven-day cutoff.
+pub(crate) fn template_overrides() -> Vec<WorkflowQueryDef> {
+    let open = |name: &str, description: &str, spec: FilterSpec| WorkflowQueryDef {
+        name: name.into(),
+        description: description.into(),
+        query: QueryInput::Filter(Box::new(FilterSpec {
+            stages_not_in: vec![StageCategory::Done, StageCategory::Canceled],
+            ..spec
+        })),
+    };
+    vec![
+        open(
+            "recent",
+            "Open issues by last update",
+            FilterSpec {
+                sort: Some(SortOrder::UpdatedDesc),
+                ..Default::default()
+            },
+        ),
+        open(
+            "high_priority",
+            "Open issues labeled priority::high",
+            FilterSpec {
+                labels_all: vec!["priority::high".into()],
+                ..Default::default()
+            },
+        ),
+        open(
+            "no_assignee",
+            "Unassigned open issues",
+            FilterSpec {
+                assignee: Some(AssigneeFilter::Unassigned),
+                ..Default::default()
+            },
+        ),
+    ]
+}
+
 impl Backend for GitLabAdapter {
     fn issue_policy(&self) -> IssuePolicy {
         const UNSUPPORTED: &str =
@@ -798,6 +838,21 @@ impl Backend for GitLabAdapter {
             priority_read_only: Some(UNSUPPORTED),
             ..Default::default()
         }
+    }
+
+    fn template_overrides(&self) -> Vec<WorkflowQueryDef> {
+        template_overrides()
+    }
+
+    fn native_query_warnings(&self, query: &str) -> Vec<String> {
+        let mut warnings = Vec::new();
+        parse_native_query(query, |key| {
+            warnings.push(format!(
+                "Ignoring unsupported filter '{}'",
+                key.escape_debug()
+            ));
+        });
+        warnings
     }
 
     fn capabilities(&self) -> &Capabilities {
@@ -1663,6 +1718,23 @@ fn compile_filter_spec(spec: &FilterSpec) -> DomainResult<Option<GitLabQueryPara
     validate_no_commas_in_labels(&spec.labels_any)?;
 
     let mut params = GitLabQueryParams::default();
+    match spec.sort {
+        Some(SortOrder::UpdatedDesc) => {
+            params.order_by = Some("updated_at".to_string());
+            params.sort = Some("desc".to_string());
+        }
+        Some(SortOrder::CreatedDesc) => {
+            params.order_by = Some("created_at".to_string());
+            params.sort = Some("desc".to_string());
+        }
+        Some(SortOrder::PriorityDesc) => {
+            return Err(DomainError::UnsupportedFilter(
+                "GitLab does not support priority sorting".into(),
+            ));
+        }
+        None => {}
+    }
+
     let mut allow_open = true;
     let mut allow_closed = true;
     if !spec.stages_in.is_empty() {
@@ -1727,18 +1799,6 @@ fn compile_filter_spec(spec: &FilterSpec) -> DomainResult<Option<GitLabQueryPara
         params.search = text.to_string();
     }
     params.updated_after = spec.updated_since.map(|d| d.to_rfc3339());
-    match spec.sort {
-        Some(SortOrder::UpdatedDesc) => {
-            params.order_by = Some("updated_at".to_string());
-            params.sort = Some("desc".to_string());
-        }
-        Some(SortOrder::CreatedDesc) => {
-            params.order_by = Some("created_at".to_string());
-            params.sort = Some("desc".to_string());
-        }
-        Some(SortOrder::PriorityDesc) | None => {}
-    }
-
     Ok(Some(params))
 }
 
@@ -1914,18 +1974,6 @@ fn resolve_transition_event(target: &TransitionTarget) -> DomainResult<&'static 
             })
         }),
     }
-}
-
-// Report ignored filters once per CLI invocation, even when fetching many pages.
-pub(crate) fn native_query_warnings(query: &str) -> Vec<String> {
-    let mut warnings = Vec::new();
-    parse_native_query(query, |key| {
-        warnings.push(format!(
-            "Ignoring unsupported filter '{}'",
-            key.escape_debug()
-        ));
-    });
-    warnings
 }
 
 fn convert_native_query_to_params(query: &str) -> GitLabQueryParams {
@@ -2992,6 +3040,13 @@ mod tests {
 
     #[test]
     fn unsupported_filter_rejected() {
+        assert!(matches!(
+            compile_filter_spec(&FilterSpec {
+                sort: Some(SortOrder::PriorityDesc),
+                ..Default::default()
+            }),
+            Err(DomainError::UnsupportedFilter(_))
+        ));
         let adapter = GitLabAdapter::new(
             "https://gitlab.example.com/api/v4",
             "tok",

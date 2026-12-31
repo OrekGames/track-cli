@@ -27,6 +27,9 @@ pub struct FilterCaps {
     pub stages: bool,
     pub statuses: bool,
     pub priorities: bool,
+    /// Priority ordering is distinct from matching one or more priorities.
+    #[serde(default)]
+    pub priority_sort: bool,
     pub kinds: bool,
     pub assignee: bool,
     pub labels: bool,
@@ -74,6 +77,17 @@ pub trait Backend: CorePort + Send + Sync {
     /// Resolve native priority spellings before validating or verifying a write.
     fn canonical_priority<'a>(&self, value: &'a str) -> &'a str {
         value
+    }
+
+    /// Provider defaults to replace or extend the portable search templates.
+    /// Supply the same data at offline registration, without fetching metadata.
+    fn template_overrides(&self) -> Vec<WorkflowQueryDef> {
+        Vec::new()
+    }
+
+    /// Diagnostics for a native query, emitted once before fetching any pages.
+    fn native_query_warnings(&self, _query: &str) -> Vec<String> {
+        Vec::new()
     }
 
     fn as_deletable(&self) -> Option<&dyn DeletablePort> {
@@ -302,6 +316,16 @@ mod tests {
         let back: Capabilities = serde_json::from_str(&json).unwrap();
         assert_eq!(back, caps);
         assert_eq!(back.backend_kind, "github");
+    }
+
+    #[test]
+    fn older_filter_caps_do_not_imply_priority_sort_support() {
+        let mut old = serde_json::to_value(FilterCaps::default()).unwrap();
+        old.as_object_mut().unwrap().remove("priority_sort");
+        old["priorities"] = true.into();
+        let caps: FilterCaps = serde_json::from_value(old).unwrap();
+        assert!(caps.priorities);
+        assert!(!caps.priority_sort);
     }
 
     #[test]

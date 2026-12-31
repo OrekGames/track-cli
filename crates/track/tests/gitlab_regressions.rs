@@ -537,3 +537,75 @@ fn read_only_core_fields_cannot_partially_apply_a_plan() {
     }
     assert!(server.requests().is_empty());
 }
+
+#[test]
+fn gitlab_native_query_warns_once_across_pages() {
+    let dir = temp_dir();
+    let server = MockHttp::start(2, |req| {
+        let issues = match req.query_param("page") {
+            Some("1") => (1..=100).map(issue).collect(),
+            Some("2") => vec![issue(101)],
+            other => panic!("unexpected page {other:?}"),
+        };
+        ok(Value::Array(issues))
+    });
+    let output = gitlab(&dir, &server)
+        .args(["i", "s", "--all", "state=opened&unknown=ignored"])
+        .assert()
+        .success();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    assert_eq!(
+        stderr.matches("unsupported filter 'unknown'").count(),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(common::parse_jsonl_stdout(output.get_output()).len(), 101);
+    assert_eq!(server.requests().len(), 2);
+    for req in server.requests() {
+        assert_eq!(req.query_param("state"), Some("opened"));
+        assert_eq!(req.query_param("unknown"), None);
+    }
+}
+
+#[test]
+fn gitlab_rejects_explicit_unsupported_filters_before_search() {
+    let dir = temp_dir();
+    let server = MockHttp::start(4, |_| ok(json!([])));
+    std::fs::write(
+        dir.join(".track.toml"),
+        r#"[workflow_pack]
+name = "Explicit predicates"
+
+[[workflow_pack.queries]]
+name = "bugs"
+description = "A real issue kind, not a label"
+filter = { kinds_in = ["Bug"] }
+
+[[workflow_pack.queries]]
+name = "ordered"
+description = "Order by priority"
+filter = { sort = "priority_desc" }
+"#,
+    )
+    .unwrap();
+    for (args, reason) in [
+        (&["-T", "bugs"][..], "kind/type filtering"),
+        (&["title", "--text", "different"], "conflicting --text"),
+        (&["-T", "ordered"], "priority sorting"),
+        (
+            &["-T", "high_priority", "--priority", "high"],
+            "priority filtering",
+        ),
+    ] {
+        let output = gitlab(&dir, &server)
+            .args(["i", "s"])
+            .args(args)
+            .assert()
+            .failure();
+        assert!(
+            String::from_utf8_lossy(&output.get_output().stderr).contains(reason),
+            "{output:?}"
+        );
+    }
+    assert!(server.requests().is_empty());
+}

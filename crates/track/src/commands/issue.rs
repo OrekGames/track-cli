@@ -577,10 +577,8 @@ fn handle_search(
         }
     };
 
-    if ctx.backend.capabilities().backend_kind == "gitlab"
-        && let crate::domain::QueryInput::Native { query, .. } = &query
-    {
-        presenter.warn(&crate::adapters::gitlab::native_query_warnings(query));
+    if let crate::domain::QueryInput::Native { query, .. } = &query {
+        presenter.warn(&ctx.backend.native_query_warnings(query));
     }
     let res = ctx.search().search(&query, paging)?;
     presenter.render_rows(&res.items)?;

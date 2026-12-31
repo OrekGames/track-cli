@@ -32,83 +32,91 @@ pub fn builtin_templates() -> Vec<WorkflowQueryDef> {
     SearchService::builtin_templates()
 }
 
-/// Backend defaults shared by search and offline discovery.
-pub(crate) fn builtin_templates_for(backend: &str) -> Vec<WorkflowQueryDef> {
-    let mut templates = builtin_templates();
-    if backend == "gitlab" {
-        // GitLab v2 uses labels for priority and sorts all open issues by
-        // update time for "recent", without a seven-day cutoff.
-        let open = || FilterSpec {
-            stages_not_in: vec![StageCategory::Done, StageCategory::Canceled],
-            ..Default::default()
-        };
-        for template in &mut templates {
-            let (description, spec) = match template.name.as_str() {
-                "recent" => (
-                    "Open issues by last update",
-                    FilterSpec {
-                        sort: Some(SortOrder::UpdatedDesc),
-                        ..open()
-                    },
-                ),
-                "high_priority" => (
-                    "Open issues labeled priority::high",
-                    FilterSpec {
-                        labels_all: vec!["priority::high".into()],
-                        ..open()
-                    },
-                ),
-                _ => continue,
-            };
-            template.description = description.into();
-            template.query = QueryInput::Filter(Box::new(spec));
-        }
-        templates.push(WorkflowQueryDef {
-            name: "no_assignee".into(),
-            description: "Unassigned open issues".into(),
-            query: QueryInput::Filter(Box::new(FilterSpec {
-                assignee: Some(AssigneeFilter::Unassigned),
-                ..open()
-            })),
-        });
-    }
-    templates
+/// Workflow inputs available without constructing an authenticated client.
+#[derive(Default)]
+pub struct TemplateSources<'a> {
+    pub pack: Option<&'a [WorkflowQueryDef]>,
+    pub overrides: Vec<WorkflowQueryDef>,
 }
 
-/// Merge query templates in precedence order with Unicode case-insensitive
-/// deduplication across and within every tier:
-/// 1. Repo/user `[workflow_pack]`
-/// 2. Cached `ProjectSchema.server_templates` for `project`
-/// 3. Backend defaults and portable `FilterSpec` built-ins
-pub(crate) fn merge_templates(
-    backend: &str,
-    pack: Option<&[WorkflowQueryDef]>,
-    snap: Option<&CacheSnapshot>,
-    project: Option<&str>,
-) -> Vec<WorkflowQueryDef> {
-    let mut merged: Vec<WorkflowQueryDef> = Vec::new();
-    let mut push_unique = |defs: &[WorkflowQueryDef]| {
-        for def in defs {
-            if !merged
-                .iter()
-                .any(|existing| unicode_eq_ignore_case(&existing.name, &def.name))
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TemplateSource {
+    Pack { shadows_builtin: bool },
+    Server,
+    Builtin,
+}
+
+impl<'a> TemplateSources<'a> {
+    pub(crate) fn from_context(ctx: &'a AppContext<'_>) -> Self {
+        Self {
+            pack: ctx.workflow_pack.as_deref(),
+            overrides: ctx.backend.template_overrides(),
+        }
+    }
+
+    /// Preserve the order of portable defaults, appending any new names.
+    fn builtins(self) -> Vec<WorkflowQueryDef> {
+        let mut defaults = builtin_templates();
+        let mut seen = HashSet::new();
+        for def in self.overrides {
+            if !seen.insert(case_key(&def.name)) {
+                continue;
+            }
+            if let Some(slot) = defaults
+                .iter_mut()
+                .find(|d| unicode_eq_ignore_case(&d.name, &def.name))
             {
-                merged.push(def.clone());
+                *slot = def;
+            } else {
+                defaults.push(def);
             }
         }
-    };
+        defaults
+    }
 
-    if let Some(pack) = pack {
-        push_unique(pack);
+    /// First definition wins within and across pack, cached server and default
+    /// tiers. Retain the source for discovery and for built-in-only adaptation.
+    pub(crate) fn entries(
+        self,
+        snap: Option<&CacheSnapshot>,
+        project: Option<&str>,
+    ) -> Vec<(WorkflowQueryDef, TemplateSource)> {
+        let pack = self.pack.unwrap_or_default();
+        let server = snap
+            .and_then(|snap| {
+                let selected = project.or(snap.default_project.as_deref())?;
+                let key = snap
+                    .find_project(selected)
+                    .map_or(selected, |p| p.key.as_str());
+                snap.find_schema(key)
+            })
+            .map_or(&[][..], |e| e.schema.server_templates.as_slice());
+        let defaults = self.builtins();
+        let mut seen = HashSet::new();
+        pack.iter()
+            .map(|def| {
+                let shadows_builtin = defaults
+                    .iter()
+                    .any(|d| unicode_eq_ignore_case(&d.name, &def.name));
+                (def, TemplateSource::Pack { shadows_builtin })
+            })
+            .chain(server.iter().map(|def| (def, TemplateSource::Server)))
+            .chain(defaults.iter().map(|def| (def, TemplateSource::Builtin)))
+            .filter(|(def, _)| seen.insert(case_key(&def.name)))
+            .map(|(def, source)| (def.clone(), source))
+            .collect()
     }
-    if let Some(snap) = snap
-        && let Some(proj) = project
-        && let Some(entry) = snap.find_schema(proj)
-    {
-        push_unique(&entry.schema.server_templates);
+
+    pub(crate) fn definitions(
+        self,
+        snap: Option<&CacheSnapshot>,
+        project: Option<&str>,
+    ) -> Vec<WorkflowQueryDef> {
+        self.entries(snap, project)
+            .into_iter()
+            .map(|(def, _)| def)
+            .collect()
     }
-    push_unique(&builtin_templates_for(backend));
-    merged
 }
 
 /// Stateless search and workflow-template service.
@@ -184,21 +192,20 @@ impl<'a> SearchService<'a> {
     /// 2. Cached `ProjectSchema.server_templates` for `project`
     /// 3. Backend defaults and portable `FilterSpec` built-ins
     pub fn list_templates(&self, project: Option<&str>) -> Vec<WorkflowQueryDef> {
-        let target_project = project.or(self.ctx.default_project.as_deref());
-        let snap = if self.ctx.use_cache {
-            match self.ctx.cache.load_snapshot() {
-                Ok(SnapshotLoad::Usable(s)) => Some(s),
-                _ => None,
-            }
+        TemplateSources::from_context(self.ctx).definitions(
+            self.template_snapshot().as_ref(),
+            project.or(self.ctx.default_project.as_deref()),
+        )
+    }
+
+    fn template_snapshot(&self) -> Option<CacheSnapshot> {
+        if self.ctx.use_cache
+            && let Ok(SnapshotLoad::Usable(snapshot)) = self.ctx.cache.load_snapshot()
+        {
+            Some(snapshot)
         } else {
             None
-        };
-        merge_templates(
-            &self.ctx.backend.capabilities().backend_kind,
-            self.ctx.workflow_pack.as_deref(),
-            snap.as_ref(),
-            target_project,
-        )
+        }
     }
 
     /// Resolve a CLI/service search specification into a [`QueryInput`].
@@ -216,17 +223,25 @@ impl<'a> SearchService<'a> {
         let raw_text = raw.map(str::trim).filter(|s| !s.is_empty());
 
         if let Some(tpl_name) = template {
-            let templates = self.list_templates(effective_project.as_deref());
-            let found = templates
+            let snapshot = self.template_snapshot();
+            let (found, source) = TemplateSources::from_context(self.ctx)
+                .entries(snapshot.as_ref(), effective_project.as_deref())
                 .into_iter()
-                .find(|t| unicode_eq_ignore_case(&t.name, tpl_name))
+                .find(|(t, _)| unicode_eq_ignore_case(&t.name, tpl_name))
                 .ok_or_else(|| {
                     DomainError::NotFound(format!("Unknown query template '{tpl_name}'"))
                 })?;
 
+            // A server template discovered via the cache default belongs to
+            // that project. Do not infer this scope for pack or portable queries.
+            let project = match source {
+                TemplateSource::Server => effective_project.or_else(|| snapshot?.default_project),
+                _ => effective_project,
+            };
             let adapted = attach_project_and_adapt(
                 found.query,
-                effective_project,
+                project,
+                source == TemplateSource::Builtin && found.name == "bugs",
                 &self.ctx.backend.capabilities().filter,
             )?;
 
@@ -237,9 +252,16 @@ impl<'a> SearchService<'a> {
             if spec.project.is_none() {
                 spec.project = effective_project;
             }
-            if let Some(text) = raw_text
-                && spec.text.is_none()
-            {
+            if let Some(text) = raw_text {
+                if spec
+                    .text
+                    .as_deref()
+                    .is_some_and(|existing| existing != text)
+                {
+                    return Err(DomainError::InvalidInput(
+                        "Cannot combine query text with a conflicting --text filter".into(),
+                    ));
+                }
                 spec.text = Some(text.to_string());
             }
             return Ok(QueryInput::Filter(Box::new(spec)));
@@ -390,6 +412,11 @@ pub fn validate_filter_against_caps(spec: &FilterSpec, caps: &FilterCaps) -> Dom
             "this backend does not support priority filtering".into(),
         ));
     }
+    if spec.sort == Some(SortOrder::PriorityDesc) && !caps.priority_sort {
+        return Err(DomainError::UnsupportedFilter(
+            "this backend does not support priority sorting".into(),
+        ));
+    }
     if !spec.kinds_in.is_empty() && !caps.kinds {
         return Err(DomainError::UnsupportedFilter(
             "this backend does not support kind/type filtering".into(),
@@ -430,10 +457,11 @@ pub fn validate_filter_against_caps(spec: &FilterSpec, caps: &FilterCaps) -> Dom
 
 /// Attach a default project to a template query and adapt built-in `bugs` from
 /// `kinds_in: ["Bug"]` to `labels_all: ["bug"]` on backends without `kinds` support
-/// (such as GitHub or Linear).
+/// that support filtering by labels.
 fn attach_project_and_adapt(
     query: QueryInput,
     project: Option<String>,
+    builtin_bugs: bool,
     caps: &FilterCaps,
 ) -> DomainResult<QueryInput> {
     match query {
@@ -441,7 +469,7 @@ fn attach_project_and_adapt(
             if spec.project.is_none() {
                 spec.project = project;
             }
-            if !caps.kinds && caps.labels && spec.kinds_in == ["Bug"] {
+            if builtin_bugs && !caps.kinds && caps.labels && spec.kinds_in == ["Bug"] {
                 spec.kinds_in.clear();
                 spec.labels_all.push("bug".into());
             }
@@ -750,6 +778,7 @@ mod unit_tests {
                 ..Default::default()
             })),
             Some("owner/repo".into()),
+            true,
             &caps,
         )
         .unwrap();
@@ -779,7 +808,11 @@ mod unit_tests {
                 },
             },
         ];
-        let merged = merge_templates("github", Some(&pack), None, None);
+        let merged = TemplateSources {
+            pack: Some(&pack),
+            ..Default::default()
+        }
+        .definitions(None, None);
         let hits: Vec<_> = merged
             .iter()
             .filter(|t| unicode_eq_ignore_case(&t.name, "mytpl"))

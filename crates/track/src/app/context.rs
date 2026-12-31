@@ -4,7 +4,7 @@
 //! `runtime.json` without ever constructing an HTTP client or touching TLS,
 //! preserving sub-2ms hook latency and 4-state `SnapshotLoad` diagnostics.
 
-use super::search::merge_templates;
+use super::search::TemplateSources;
 use super::{AppContext, DEFAULT_CACHE_STALE_HOURS, fetch_live_snapshot, refresh_cache_snapshot};
 use crate::domain::*;
 use crate::ports::*;
@@ -144,14 +144,14 @@ impl<'a> ContextPackService<'a> {
         Self { ctx }
     }
 
-    /// Build a `track prime` briefing strictly from local disk/memory cache
-    /// (zero network or TLS initialization).
+    /// Build a `track prime` briefing without networking or TLS. Pass `None`
+    /// for the cache when no account scope is configured.
     pub fn build_prime_offline(
-        cache: &dyn MetadataCachePort,
+        cache: Option<&dyn MetadataCachePort>,
         backend_name: &str,
         base_url: &str,
         default_project: Option<&str>,
-        workflow_pack: Option<&[WorkflowQueryDef]>,
+        sources: TemplateSources<'_>,
         opts: &PrimeOpts,
     ) -> PrimeContext {
         Self::build_prime_offline_with_ttl(
@@ -159,30 +159,30 @@ impl<'a> ContextPackService<'a> {
             backend_name,
             base_url,
             default_project,
-            workflow_pack,
+            sources,
             opts,
             Duration::hours(DEFAULT_CACHE_STALE_HOURS),
         )
     }
 
     fn build_prime_offline_with_ttl(
-        cache: &dyn MetadataCachePort,
+        cache: Option<&dyn MetadataCachePort>,
         backend_name: &str,
         base_url: &str,
         default_project: Option<&str>,
-        workflow_pack: Option<&[WorkflowQueryDef]>,
+        sources: TemplateSources<'_>,
         opts: &PrimeOpts,
         stale_after: Duration,
     ) -> PrimeContext {
         let now = Utc::now();
         let focus_project = opts.project.as_deref().or(default_project);
 
-        let load = cache.load_snapshot().unwrap_or(SnapshotLoad::Missing);
+        let load = cache
+            .and_then(|c| c.load_snapshot().ok())
+            .unwrap_or(SnapshotLoad::Missing);
         let load_recent = |project_filter: Option<&str>| -> Vec<RecentItemEntry> {
             cache
-                .load_runtime()
-                .ok()
-                .flatten()
+                .and_then(|c| c.load_runtime().ok().flatten())
                 .map(|rt| {
                     let mut items = rt.recent_items;
                     if let Some(proj) = project_filter {
@@ -209,12 +209,7 @@ impl<'a> ContextPackService<'a> {
                         .map(|p| p.key.clone())
                         .unwrap_or_else(|| fp.to_string())
                 });
-                let templates = merge_templates(
-                    backend_name,
-                    workflow_pack,
-                    Some(&snap),
-                    resolved_focus.as_deref(),
-                );
+                let templates = sources.definitions(Some(&snap), resolved_focus.as_deref());
                 let recent_items = load_recent(resolved_focus.as_deref());
 
                 let mut projects = Vec::with_capacity(snap.projects.len());
@@ -254,7 +249,7 @@ impl<'a> ContextPackService<'a> {
                 projects: Vec::new(),
                 labels: Vec::new(),
                 link_types: Vec::new(),
-                templates: merge_templates(backend_name, workflow_pack, None, None),
+                templates: sources.definitions(None, None),
                 recent_items: Vec::new(),
                 warnings: Vec::new(),
             },
@@ -268,7 +263,7 @@ impl<'a> ContextPackService<'a> {
                 projects: Vec::new(),
                 labels: Vec::new(),
                 link_types: Vec::new(),
-                templates: merge_templates(backend_name, workflow_pack, None, None),
+                templates: sources.definitions(None, None),
                 recent_items: Vec::new(),
                 warnings: Vec::new(),
             },
@@ -282,7 +277,7 @@ impl<'a> ContextPackService<'a> {
                 projects: Vec::new(),
                 labels: Vec::new(),
                 link_types: Vec::new(),
-                templates: merge_templates(backend_name, workflow_pack, None, None),
+                templates: sources.definitions(None, None),
                 recent_items: load_recent(focus_project),
                 warnings: Vec::new(),
             },
@@ -292,11 +287,11 @@ impl<'a> ContextPackService<'a> {
     /// Build a `track prime` briefing using the active [`AppContext`].
     pub fn build_prime(&self, opts: &PrimeOpts) -> PrimeContext {
         Self::build_prime_offline_with_ttl(
-            self.ctx.cache,
+            Some(self.ctx.cache),
             &self.ctx.backend_name,
             &self.ctx.base_url,
             self.ctx.default_project.as_deref(),
-            self.ctx.workflow_pack.as_deref(),
+            TemplateSources::from_context(self.ctx),
             opts,
             self.ctx.schema_ttl,
         )
@@ -362,12 +357,8 @@ impl<'a> ContextPackService<'a> {
             })
         });
 
-        let query_templates = merge_templates(
-            &self.ctx.backend.capabilities().backend_kind,
-            self.ctx.workflow_pack.as_deref(),
-            Some(&snapshot),
-            resolved_focus.as_deref(),
-        );
+        let query_templates = TemplateSources::from_context(self.ctx)
+            .definitions(Some(&snapshot), resolved_focus.as_deref());
 
         let mut projects = snapshot.projects;
         let mut schemas: BTreeMap<String, ProjectSchema> = snapshot
@@ -531,11 +522,11 @@ mod tests {
     fn prime_offline_distinguishes_missing_and_scope_mismatch_without_duplicate_warnings() {
         let missing_cache = InMemoryMetadataCache::new("jira", "https://a.atlassian.net");
         let prime_missing = ContextPackService::build_prime_offline(
-            &missing_cache,
+            Some(&missing_cache),
             "jira",
             "https://a.atlassian.net",
             Some("PROJ"),
-            None,
+            TemplateSources::default(),
             &PrimeOpts::default(),
         );
         assert_eq!(prime_missing.cache_status, PrimeCacheStatus::Missing);
@@ -573,11 +564,11 @@ mod tests {
             "https://a.atlassian.net",
         );
         let prime_mismatch = ContextPackService::build_prime_offline(
-            &jira_cache,
+            Some(&jira_cache),
             "jira",
             "https://a.atlassian.net",
             Some("PROJ"),
-            None,
+            TemplateSources::default(),
             &PrimeOpts::default(),
         );
         assert_eq!(

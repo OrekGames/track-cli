@@ -759,3 +759,208 @@ fn workflow_list_keeps_universal_builtins_and_pack_queries() {
         "pack queries must list, got {json}"
     );
 }
+
+#[test]
+fn gitlab_workflow_and_prime_share_defaults_without_credentials() {
+    let dir = temp_dir();
+    let run = |args: &[&str]| {
+        track_in(&dir)
+            .args(["-b", "gitlab", "-o", "jsonl"])
+            .args(args)
+            .assert()
+            .success()
+    };
+    let listed = parse_jsonl_stdout(run(&["workflow", "list"]).get_output());
+    let prime = parse_json_stdout(run(&["prime"]).get_output());
+    for (name, field, expected) in [
+        ("recent", "sort", serde_json::json!("updated_desc")),
+        (
+            "high_priority",
+            "labels_all",
+            serde_json::json!(["priority::high"]),
+        ),
+        ("no_assignee", "assignee", serde_json::json!("unassigned")),
+    ] {
+        let entry = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap();
+        assert_eq!(entry["source"], "builtin");
+        assert_eq!(entry["query"][field], expected);
+        assert!(entry["query"].get("updated_since").is_none());
+        let primed = prime["templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap();
+        assert_eq!(primed["query"], entry["query"]);
+    }
+
+    write_config(
+        &dir.join(".track.toml"),
+        r#"[workflow_pack]
+name = "Team"
+[[workflow_pack.queries]]
+name = "no_assignee"
+description = "Override the adapter's additional template"
+query = "state=closed"
+"#,
+    );
+    let listed = parse_jsonl_stdout(run(&["workflow", "list"]).get_output());
+    assert_eq!(listed[0]["name"], "no_assignee");
+    assert_eq!(listed[0]["source"], "repo");
+    assert_eq!(listed[0]["shadows_builtin"], true);
+    let report = parse_json_stdout(run(&["workflow", "validate"]).get_output());
+    assert_eq!(report["warnings"][0]["query"], "no_assignee");
+    // Automatic hooks remain silent without a configured account.
+    run(&["prime", "--hook"]).stdout("{}\n");
+}
+
+#[test]
+fn unconfigured_prime_reads_pack_and_defaults_without_opening_account_cache() {
+    let dir = temp_dir();
+    write_config(&dir.join(".track.toml"), collision_pack_toml());
+    seed_youtrack_builtin_cache(&dir);
+    let output = track_in(&dir)
+        .args(["-o", "jsonl", "prime"])
+        .assert()
+        .success();
+    let prime = parse_json_stdout(output.get_output());
+    assert_eq!(prime["cache_status"]["status"], "missing");
+    assert!(prime["projects"].as_array().unwrap().is_empty());
+    assert!(!json_mentions_name(&prime, "yt_server_only"));
+    assert_eq!(
+        prime["templates"][0]["description"],
+        "Repo-local unresolved view."
+    );
+    assert!(json_mentions_name(&prime, "high_priority"));
+}
+
+#[test]
+fn discovery_and_search_share_case_insensitive_pack_server_default_precedence() {
+    let dir = temp_dir();
+    let scenario = copy_scenario(&dir, "basic-workflow");
+    write_config(&dir.join(".track.toml"), collision_pack_toml());
+    seed_youtrack_builtin_cache(&dir);
+    let path = dir.join(".tracker-cache/youtrack/snapshot.json");
+    let mut snapshot: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    snapshot["scope"] = format!("mock:{}", scenario.canonicalize().unwrap().display()).into();
+    snapshot["schemas"]["DEMO"]["schema"]["server_templates"] = serde_json::json!(
+        ["UNRESOLVED", "RECENT", "recent", "Équipe", "éQUIPE"].map(|name| serde_json::json!({
+            "name": name, "description": name,
+            "query": { "mode": "native", "query": format!("server:{name}:{{PROJECT}}") }
+        }))
+    );
+    fs::write(&path, snapshot.to_string()).unwrap();
+    let run = |args: &[&str]| {
+        track_mock(&dir, &scenario)
+            .args(["-o", "jsonl"])
+            .args(args)
+            .assert()
+            .success()
+    };
+    let list = parse_jsonl_stdout(run(&["workflow", "list"]).get_output());
+    let prime = parse_json_stdout(run(&["prime"]).get_output());
+    let context = parse_json_stdout(run(&["context"]).get_output());
+    for rows in [&list, &prime["templates"], &context["query_templates"]] {
+        let names: Vec<_> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "unresolved",
+                "RECENT",
+                "Équipe",
+                "in_progress",
+                "my_issues",
+                "high_priority",
+                "bugs"
+            ]
+        );
+    }
+    assert_eq!(list[0]["source"], "repo");
+    assert_eq!(list[0]["shadows_builtin"], true);
+    assert_eq!(list[1]["source"], "server");
+    assert_eq!(list[3]["source"], "builtin");
+
+    run(&["issue", "search", "-T", "équipe"]);
+    run(&["issue", "search", "-T", "recent", "-p", "0-1"]);
+    assert_eq!(
+        search_queries(&scenario),
+        ["server:Équipe:DEMO", "server:RECENT:0-1"]
+    );
+}
+
+#[test]
+fn apply_preflight_and_execution_respect_priority_sort_capability() {
+    let plan = serde_json::json!({
+        "version": 3,
+        "defaults": {"project": "DEMO"},
+        "operations": [{
+            "op": "create_item",
+            "title": "Example",
+            "dedupe": {
+                "query": {"text":"example","sort":"priority_desc"},
+                "on_match":"reuse"
+            }
+        }]
+    });
+    for supported in [false, true] {
+        let dir = temp_dir();
+        let scenario = copy_scenario(&dir, "basic-workflow");
+        if !supported {
+            let path = scenario.join("manifest.toml");
+            let manifest = fs::read_to_string(&path).unwrap();
+            fs::write(
+                &path,
+                format!("{manifest}\n[capabilities.filter]\npriority_sort = false\n"),
+            )
+            .unwrap();
+        }
+        // One matching item exercises the real dedupe path without creating a record.
+        let responses = scenario.join("responses");
+        let item = fs::read_to_string(responses.join("get_issue_DEMO-1.json")).unwrap();
+        fs::write(
+            responses.join("search_issues_DEMO.json"),
+            format!("[{item}]"),
+        )
+        .unwrap();
+        for dry_run in [true, false] {
+            let mut cmd = track_mock(&dir, &scenario);
+            cmd.args(["-o", "jsonl", "apply", "-"]);
+            if dry_run {
+                cmd.arg("--dry-run");
+            }
+            let output = cmd.write_stdin(plan.to_string()).output().unwrap();
+            let report = parse_json_stdout(&output);
+            assert_eq!(report["dry_run"], dry_run);
+            assert_eq!(report["success"], supported, "{report}");
+            assert_eq!(output.status.success(), supported, "{report}");
+            if !supported {
+                assert!(
+                    report["results"][0]["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("priority sorting"),
+                    "{report}"
+                );
+            }
+            let queries = search_queries(&scenario);
+            if supported && !dry_run {
+                assert_eq!(queries.len(), 1);
+                let filter: Value = serde_json::from_str(&queries[0]).unwrap();
+                assert_eq!(filter["sort"], "priority_desc");
+                assert_eq!(filter["text"], "example");
+            } else {
+                assert!(queries.is_empty());
+            }
+        }
+    }
+}

@@ -493,18 +493,19 @@ fn run(
             #[cfg(not(feature = "mock"))]
             let mock = false;
 
-            if !mock {
-                let configured_here = cli.config.is_some() || config::is_project_context();
-                let valid = config.validate(effective_backend);
-                if args.hook.is_some() && !(configured_here && valid.is_ok()) {
-                    commands::prime::print_empty_hook_output();
-                    return Ok(());
-                }
-                valid.map_err(|err| errors::coded(CliCode::NotConfigured, err))?;
+            // Without a configured account, explicit discovery still has the
+            // pack and portable defaults. Keep account caches and hooks private.
+            let configured = mock || config.validate(effective_backend).is_ok();
+            if !mock
+                && args.hook.is_some()
+                && (!configured || (cli.config.is_none() && !config::is_project_context()))
+            {
+                commands::prime::print_empty_hook_output();
+                return Ok(());
             }
             return commands::prime::handle_prime(
                 args,
-                &cache,
+                configured.then_some(&cache),
                 effective_backend,
                 &config,
                 cli.config.as_deref(),

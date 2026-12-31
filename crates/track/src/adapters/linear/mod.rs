@@ -110,6 +110,7 @@ fn linear_capabilities() -> &'static Capabilities {
             parent_key: true,
             text: true,
             updated_since: true,
+            priority_sort: false,
             ready_dag: false,
         },
         deletable_items: true,
@@ -956,6 +957,16 @@ impl LinearAdapter {
             ));
         }
 
+        let order_by = match spec.sort {
+            Some(SortOrder::CreatedDesc) => Some("createdAt"),
+            Some(SortOrder::UpdatedDesc) | None => Some("updatedAt"),
+            Some(SortOrder::PriorityDesc) => {
+                return Err(DomainError::UnsupportedFilter(
+                    "Linear does not support priority sorting".into(),
+                ));
+            }
+        };
+
         let mut conditions: Vec<Value> = Vec::new();
         if let Some(project) = spec.project.as_deref().or(self.default_team.as_deref()) {
             let team_id = self.resolve_team_id(project)?;
@@ -1047,11 +1058,6 @@ impl LinearAdapter {
             conditions.push(json!({ "updatedAt": { "gte": updated_since.to_rfc3339() } }));
         }
 
-        let order_by = match spec.sort {
-            Some(SortOrder::CreatedDesc) => Some("createdAt"),
-            Some(SortOrder::UpdatedDesc) | None => Some("updatedAt"),
-            Some(SortOrder::PriorityDesc) => None,
-        };
         let filter = match conditions.len() {
             0 => None,
             1 => conditions.pop(),
@@ -2607,6 +2613,23 @@ mod tests {
                 .contains("orderBy: createdAt")
         );
         assert!(body["variables"]["filter"]["and"].is_array());
+    }
+
+    #[test]
+    fn priority_sort_rejected_before_team_resolution() {
+        let server = MockHttp::start(1, |_| MockResponse::not_found());
+        let adapter = LinearAdapter::with_base_url(&server.url(), "lin_key", false);
+        assert!(adapter.capabilities().filter.priorities);
+        assert!(!adapter.capabilities().filter.priority_sort);
+        assert!(matches!(
+            adapter.compile_filter_spec(&FilterSpec {
+                project: Some("ENG".into()),
+                sort: Some(SortOrder::PriorityDesc),
+                ..Default::default()
+            }),
+            Err(DomainError::UnsupportedFilter(_))
+        ));
+        assert!(server.requests().is_empty());
     }
 
     #[test]

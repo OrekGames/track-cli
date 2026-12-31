@@ -119,6 +119,8 @@ pub struct MockFilterCapsConfig {
     #[serde(default = "default_true")]
     pub priorities: bool,
     #[serde(default = "default_true")]
+    pub priority_sort: bool,
+    #[serde(default = "default_true")]
     pub kinds: bool,
     #[serde(default = "default_true")]
     pub assignee: bool,
@@ -142,6 +144,7 @@ impl Default for MockFilterCapsConfig {
             stages: true,
             statuses: true,
             priorities: true,
+            priority_sort: true,
             kinds: true,
             assignee: true,
             labels: true,
@@ -160,6 +163,7 @@ impl From<MockFilterCapsConfig> for FilterCaps {
             stages: cfg.stages,
             statuses: cfg.statuses,
             priorities: cfg.priorities,
+            priority_sort: cfg.priority_sort,
             kinds: cfg.kinds,
             assignee: cfg.assignee,
             labels: cfg.labels,

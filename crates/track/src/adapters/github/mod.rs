@@ -92,6 +92,7 @@ fn github_capabilities() -> Capabilities {
             parent_key: false,
             text: true,
             updated_since: true,
+            priority_sort: false,
             ready_dag: false,
         },
         deletable_items: false,

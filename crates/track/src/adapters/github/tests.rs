@@ -432,6 +432,10 @@ fn compile_query_handles_filter_spec_and_native_verbatim() {
     // Unsupported filters fail fast.
     for bad in [
         FilterSpec {
+            sort: Some(SortOrder::PriorityDesc),
+            ..Default::default()
+        },
+        FilterSpec {
             is_ready: Some(true),
             ..Default::default()
         },

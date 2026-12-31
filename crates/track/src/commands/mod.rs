@@ -32,6 +32,14 @@ use crate::cli::Backend;
 use crate::config::Config;
 use crate::ports::Backend as BackendPort;
 
+/// Register the same templates as the online adapter without creating a client.
+pub(crate) fn template_overrides(backend: Backend) -> Vec<crate::domain::WorkflowQueryDef> {
+    match backend {
+        Backend::GitLab => crate::adapters::gitlab::template_overrides(),
+        _ => Vec::new(),
+    }
+}
+
 /// Construct a concrete `v3.0` [`BackendPort`] from a backend-collapsed [`Config`].
 ///
 /// Missing settings return an error instead of panicking so multi-backend tools

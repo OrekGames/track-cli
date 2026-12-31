@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde::Deserialize;
 
+use crate::app::search::TemplateSources;
 use crate::app::{ContextPackService, PrimeCacheStatus, PrimeContext, PrimeOpts};
 use crate::cli::{AgentScope, AgentTool, Backend, HookAgent, PrimeArgs};
 use crate::config::{Config, WorkflowPackState, load_workflow_pack};
@@ -130,7 +131,7 @@ pub fn hook_payload(agent: HookAgent, text: &str) -> String {
 
 pub fn handle_prime(
     args: &PrimeArgs,
-    cache: &dyn MetadataCachePort,
+    cache: Option<&dyn MetadataCachePort>,
     backend: Backend,
     config: &Config,
     explicit_config: Option<&Path>,
@@ -147,9 +148,9 @@ pub fn handle_prime(
         return Ok(());
     }
 
-    let workflow_pack = if config.workflow_pack.is_some() || explicit_config.is_some() {
+    let pack = if config.workflow_pack.is_some() || explicit_config.is_some() {
         match load_workflow_pack(explicit_config) {
-            Ok(WorkflowPackState::Valid(loaded)) => Some(loaded.pack.to_query_defs()),
+            Ok(WorkflowPackState::Valid(loaded)) => Some(loaded.pack),
             _ => None,
         }
     } else {
@@ -166,8 +167,14 @@ pub fn handle_prime(
         cache,
         &backend_name,
         base_url,
-        config.default_project.as_deref(),
-        workflow_pack.as_deref(),
+        config
+            .default_project
+            .as_deref()
+            .or_else(|| pack.as_ref()?.default_project.as_deref()),
+        TemplateSources {
+            pack: pack.as_ref().map(|p| p.to_query_defs()).as_deref(),
+            overrides: super::template_overrides(backend),
+        },
         &opts,
     );
 

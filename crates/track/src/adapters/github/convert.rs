@@ -929,6 +929,17 @@ fn compile_filter_spec(
         ));
     }
 
+    let (sort, order) = match filter.sort {
+        Some(SortOrder::UpdatedDesc) => (Some("updated"), Some("desc")),
+        Some(SortOrder::CreatedDesc) => (Some("created"), Some("desc")),
+        Some(SortOrder::PriorityDesc) => {
+            return Err(DomainError::UnsupportedFilter(
+                "GitHub does not support priority sorting".into(),
+            ));
+        }
+        None => (None, None),
+    };
+
     let repo_scope = resolve_repo_scope(filter.project.as_deref(), default_owner, default_repo);
     let mut parts = vec![format!("repo:{repo_scope}"), "is:issue".to_string()];
 
@@ -1043,12 +1054,6 @@ fn compile_filter_spec(
             parts.push(neutralize_github_text(trimmed));
         }
     }
-
-    let (sort, order) = match filter.sort {
-        Some(SortOrder::UpdatedDesc) => (Some("updated"), Some("desc")),
-        Some(SortOrder::CreatedDesc) => (Some("created"), Some("desc")),
-        Some(SortOrder::PriorityDesc) | None => (None, None),
-    };
 
     Ok(CompiledGitHubSearch {
         q: Some(parts.join(" ")),

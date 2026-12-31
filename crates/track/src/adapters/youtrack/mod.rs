@@ -934,6 +934,7 @@ fn build_capabilities() -> Capabilities {
             parent_key: true,
             text: true,
             updated_since: true,
+            priority_sort: true,
             ready_dag: false,
         },
         deletable_items: true,
@@ -3328,6 +3329,18 @@ mod tests {
             Some(&AttributeValue::int(8))
         );
         assert!(!item.body_lossy);
+    }
+
+    #[test]
+    fn priority_sort_is_advertised_and_compiled() {
+        assert!(build_capabilities().filter.priority_sort);
+        let query = compile_filter_to_youtrack(&FilterSpec {
+            project: Some("PROJ".into()),
+            sort: Some(SortOrder::PriorityDesc),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(query.ends_with("sort by: Priority desc"), "{query}");
     }
 
     #[test]

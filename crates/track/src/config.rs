@@ -1471,12 +1471,6 @@ pub fn validate_workflow_pack(pack: &WorkflowPack) -> Result<(), Vec<String>> {
     }
 }
 
-pub fn pack_query_named<'a>(pack: &'a WorkflowPack, name: &str) -> Option<&'a WorkflowPackQuery> {
-    pack.queries
-        .iter()
-        .find(|query| unicode_eq_ignore_case(&query.name, name))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

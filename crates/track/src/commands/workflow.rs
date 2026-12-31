@@ -6,13 +6,12 @@ use std::path::Path;
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::app::search::builtin_templates_for;
+use crate::app::search::{TemplateSource, TemplateSources};
 use crate::cli::{Backend, WorkflowCommands};
 use crate::config::{
-    LoadedWorkflowPack, WorkflowPackState, load_workflow_pack, pack_query_named,
-    require_valid_workflow_pack,
+    LoadedWorkflowPack, WorkflowPackState, load_workflow_pack, require_valid_workflow_pack,
 };
-use crate::domain::{QueryInput, WorkflowQueryDef, unicode_eq_ignore_case};
+use crate::domain::{QueryInput, WorkflowQueryDef};
 use crate::output::Presenter;
 use crate::ports::{MetadataCachePort, SnapshotLoad};
 
@@ -21,7 +20,7 @@ struct WorkflowListItem {
     name: String,
     description: String,
     query: QueryInput,
-    source: String,
+    source: &'static str,
     shadows_builtin: bool,
 }
 
@@ -76,57 +75,34 @@ fn handle_list(
     presenter: &Presenter<'_>,
 ) -> Result<()> {
     let loaded = require_valid_workflow_pack(explicit_config)?;
-    let builtins = builtin_templates_for(&backend.to_string());
-    let server_templates = load_server_templates(cache, default_project);
-
-    let mut items = Vec::new();
-    if let Some(loaded) = &loaded {
-        let source = loaded.source.as_str().to_string();
-        for q in loaded.pack.to_query_defs() {
-            let shadows = builtins
-                .iter()
-                .any(|b| unicode_eq_ignore_case(&b.name, &q.name));
-            items.push(WorkflowListItem {
-                name: q.name,
-                description: q.description,
-                query: q.query,
-                source: source.clone(),
-                shadows_builtin: shadows,
-            });
-        }
+    let pack = loaded.as_ref().map(|l| l.pack.to_query_defs());
+    let pack_source = loaded.as_ref().map_or("pack", |l| l.source.as_str());
+    let project = default_project.or_else(|| loaded.as_ref()?.pack.default_project.as_deref());
+    let snapshot = match cache.load_snapshot() {
+        Ok(SnapshotLoad::Usable(snap)) => Some(snap),
+        _ => None,
+    };
+    let items: Vec<_> = TemplateSources {
+        pack: pack.as_deref(),
+        overrides: super::template_overrides(backend),
     }
-
-    for st in server_templates {
-        if loaded
-            .as_ref()
-            .is_some_and(|l| pack_query_named(&l.pack, &st.name).is_some())
-        {
-            continue;
+    .entries(snapshot.as_ref(), project)
+    .into_iter()
+    .map(|(def, source)| {
+        let (source, shadows_builtin) = match source {
+            TemplateSource::Pack { shadows_builtin } => (pack_source, shadows_builtin),
+            TemplateSource::Server => ("server", false),
+            TemplateSource::Builtin => ("builtin", false),
+        };
+        WorkflowListItem {
+            name: def.name,
+            description: def.description,
+            query: def.query,
+            source,
+            shadows_builtin,
         }
-        items.push(WorkflowListItem {
-            name: st.name,
-            description: st.description,
-            query: st.query,
-            source: "server".to_string(),
-            shadows_builtin: false,
-        });
-    }
-
-    for bt in &builtins {
-        if items
-            .iter()
-            .any(|existing| unicode_eq_ignore_case(&existing.name, &bt.name))
-        {
-            continue;
-        }
-        items.push(WorkflowListItem {
-            name: bt.name.clone(),
-            description: bt.description.clone(),
-            query: bt.query.clone(),
-            source: "builtin".to_string(),
-            shadows_builtin: false,
-        });
-    }
+    })
+    .collect();
 
     if presenter.is_json() {
         presenter.render_json(&items)
@@ -189,25 +165,29 @@ fn handle_validate(
     presenter: &Presenter<'_>,
 ) -> Result<()> {
     let state = load_workflow_pack(explicit_config)?;
-    let builtins = builtin_templates_for(&backend.to_string());
     let (valid, source, errors, warnings) = match state {
         WorkflowPackState::None => (true, None, Vec::new(), Vec::new()),
         WorkflowPackState::Valid(loaded) => {
-            let warnings = loaded
-                .pack
-                .queries
-                .iter()
-                .filter(|q| {
-                    builtins
-                        .iter()
-                        .any(|b| unicode_eq_ignore_case(&b.name, &q.name))
-                })
-                .map(|q| WorkflowValidateWarning {
-                    code: "shadows_builtin".to_string(),
-                    query: q.name.clone(),
-                    message: format!("Query '{}' shadows the built-in template.", q.name),
-                })
-                .collect();
+            let warnings = TemplateSources {
+                pack: Some(&loaded.pack.to_query_defs()),
+                overrides: super::template_overrides(backend),
+            }
+            .entries(None, None)
+            .into_iter()
+            .filter(|(_, source)| {
+                matches!(
+                    source,
+                    TemplateSource::Pack {
+                        shadows_builtin: true
+                    }
+                )
+            })
+            .map(|(q, _)| WorkflowValidateWarning {
+                code: "shadows_builtin".to_string(),
+                query: q.name.clone(),
+                message: format!("Query '{}' shadows the built-in template.", q.name),
+            })
+            .collect();
             (true, Some(loaded.source), Vec::new(), warnings)
         }
         WorkflowPackState::Invalid { source, errors } => (false, Some(source), errors, Vec::new()),
@@ -253,22 +233,6 @@ fn handle_validate(
         )
         .into())
     }
-}
-
-fn load_server_templates(
-    cache: &dyn MetadataCachePort,
-    default_project: Option<&str>,
-) -> Vec<WorkflowQueryDef> {
-    let Ok(SnapshotLoad::Usable(snap)) = cache.load_snapshot() else {
-        return Vec::new();
-    };
-    let project = default_project.or(snap.default_project.as_deref());
-    let Some(key) = project else {
-        return Vec::new();
-    };
-    snap.find_schema(key)
-        .map(|entry| entry.schema.server_templates.clone())
-        .unwrap_or_default()
 }
 
 fn show_pack(loaded: &LoadedWorkflowPack) -> WorkflowShowPack {

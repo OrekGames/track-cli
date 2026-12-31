@@ -609,6 +609,7 @@ fn build_capabilities(has_confluence: bool) -> Capabilities {
             parent_key: true,
             text: true,
             updated_since: true,
+            priority_sort: true,
             ready_dag: false,
         },
         deletable_items: true,
@@ -3030,6 +3031,18 @@ mod tests {
             adapter.web_url(Some("PROJ-42")).unwrap(),
             format!("{}/browse/PROJ-42", server.url())
         );
+    }
+
+    #[test]
+    fn priority_sort_is_advertised_and_compiled() {
+        assert!(build_capabilities(false).filter.priority_sort);
+        let query = compile_filter_to_jql(&FilterSpec {
+            project: Some("PROJ".into()),
+            sort: Some(SortOrder::PriorityDesc),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(query.ends_with("ORDER BY priority DESC"), "{query}");
     }
 
     #[test]
