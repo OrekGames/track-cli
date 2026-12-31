@@ -327,14 +327,30 @@ impl<'a> DiagnosticService<'a> {
                 checks.push(CheckResult::skipped("write_validation", auth_skip_msg));
             } else {
                 match fetched_schema {
-                    Some(ref schema) if !schema.states.is_empty() => checks.push(
-                        CheckResult::ok("write_validation").with_message(format!(
-                            "schema for '{}' has {} states and {} custom fields ready for local pre-write validation",
-                            schema.project_key,
-                            schema.states.len(),
-                            schema.fields.len()
-                        )),
-                    ),
+                    Some(ref schema) if !schema.states.is_empty() => {
+                        let draft = CreateWorkItem {
+                            project_key: schema.project_key.clone(),
+                            title: "Local validation probe".into(),
+                            ..Default::default()
+                        };
+                        let report = super::SchemaLookup::validate_required_on_create(
+                            schema,
+                            &draft,
+                            &Default::default(),
+                            super::ValidationMode::Strict,
+                        );
+                        if report.errors.is_empty() {
+                            checks.push(CheckResult::ok("write_validation").with_message(format!(
+                                "Minimal create passed local pre-write validation for '{}'. Server permissions and workflow rules remain untested.",
+                                schema.project_key
+                            )));
+                        } else {
+                            checks.push(CheckResult::skipped("write_validation", format!(
+                                "Minimal create needs additional input for local pre-write validation: {}",
+                                report.errors.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+                            )));
+                        }
+                    }
                     Some(_) => checks.push(CheckResult::skipped(
                         "write_validation",
                         "project schema returned no workflow states",

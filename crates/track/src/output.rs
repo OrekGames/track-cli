@@ -1056,6 +1056,9 @@ impl Displayable for FieldSchemaDef {
 impl Displayable for LabelRef {
     fn display(&self) -> String {
         let mut parts = vec![clean_inline(&self.name)];
+        if let Some(n) = self.issues_count {
+            parts.push(format!("issues: {n}"));
+        }
         if let Some(c) = self
             .color
             .as_deref()
@@ -1088,6 +1091,11 @@ impl Displayable for LabelRef {
             .map(|d| clean(d, 120))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "-".to_string());
+        let desc = match self.issues_count {
+            Some(n) if desc == "-" => format!("{n} issues"),
+            Some(n) => format!("{desc} ({n} issues)"),
+            None => desc,
+        };
         format!("{}\t{color}\t{desc}", clean_inline(&self.name))
     }
 
@@ -1391,6 +1399,7 @@ mod tests {
                 },
             ],
             labels: vec![LabelRef {
+                issues_count: None,
                 id: Some("l-1".into()),
                 name: "networking".into(),
                 color: Some("#d73a4a".into()),

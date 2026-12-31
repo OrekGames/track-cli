@@ -293,7 +293,8 @@ impl<'a> PlanApplyService<'a> {
                 &item_svc,
                 idx,
                 op,
-                &mut journal.refs,
+                &mut journal,
+                opts.resume_path.as_deref(),
                 &mut ref_projects,
                 mode,
             );
@@ -308,6 +309,7 @@ impl<'a> PlanApplyService<'a> {
 
             if !opts.dry_run {
                 journal.completed.insert(idx);
+                journal.pending_create = None;
                 journal.results.retain(|r| r.index != idx);
                 journal.results.push(outcome);
                 if let Some(ref resume_path) = opts.resume_path {
@@ -386,10 +388,12 @@ impl<'a> PlanApplyService<'a> {
         item_svc: &WorkItemService<'_>,
         index: usize,
         op: &PlanOp,
-        refs: &mut BTreeMap<String, String>,
+        journal: &mut ResumeJournal,
+        resume_path: Option<&Path>,
         ref_projects: &mut BTreeMap<String, String>,
         mode: ExecMode,
     ) -> PlanOpOutcome {
+        let refs = &mut journal.refs;
         let op_name = op.op_name().to_string();
         let defined_ref = op.defined_ref().map(str::to_string);
 
@@ -473,8 +477,15 @@ impl<'a> PlanApplyService<'a> {
                     };
                 }
 
-                // Live dedupe check before creating
-                if let Some(d) = dedupe {
+                // A pending key belongs to this create, even if its dedupe query now matches.
+                let pending = journal
+                    .pending_create
+                    .as_ref()
+                    .filter(|(idx, _)| *idx == index)
+                    .map(|(_, key)| key.clone());
+                if pending.is_none()
+                    && let Some(d) = dedupe
+                {
                     let query = match &d.query {
                         DedupeQuery::Native(raw) => QueryInput::Native {
                             query: raw.clone(),
@@ -524,12 +535,25 @@ impl<'a> PlanApplyService<'a> {
                     }
                 }
 
-                match item_svc.execute_prepared_create(&cmd, schema.as_deref(), warnings) {
+                let mut checkpoint = |key: &str| {
+                    if let Some(path) = resume_path {
+                        journal.pending_create = Some((index, key.to_string()));
+                        save_resume_journal(path, journal)?;
+                    }
+                    Ok(())
+                };
+                match item_svc.execute_prepared_create(
+                    &cmd,
+                    schema.as_deref(),
+                    warnings,
+                    pending.as_deref(),
+                    &mut checkpoint,
+                ) {
                     Ok(receipt) => {
                         let key = receipt.item.as_ref().map(|i| i.key.clone());
                         if let Some(r) = ref_name {
                             if let Some(ref k) = key {
-                                refs.insert(r.clone(), k.clone());
+                                journal.refs.insert(r.clone(), k.clone());
                             }
                             let proj = receipt
                                 .item
@@ -548,7 +572,17 @@ impl<'a> PlanApplyService<'a> {
                             warnings: receipt.warnings,
                         }
                     }
-                    Err(err) => failed_outcome(index, &op_name, defined_ref, err.to_string()),
+                    Err(err) => {
+                        let mut outcome =
+                            failed_outcome(index, &op_name, defined_ref, err.to_string());
+                        if let DomainError::PartialCreate { key, .. } = err {
+                            if let Some(r) = ref_name {
+                                journal.refs.insert(r.clone(), key.clone());
+                            }
+                            outcome.key = Some(key);
+                        }
+                        outcome
+                    }
                 }
             }
             PlanOp::PatchItem {
@@ -1036,6 +1070,7 @@ fn load_resume_journal(
         version: PLAN_VERSION,
         plan_checksum: expected_checksum.to_string(),
         completed: BTreeSet::new(),
+        pending_create: None,
         refs: BTreeMap::new(),
         results: Vec::new(),
     };

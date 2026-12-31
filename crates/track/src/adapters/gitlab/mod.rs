@@ -1934,6 +1934,7 @@ fn gitlab_project_to_domain(p: GitLabProject) -> Project {
 
 fn gitlab_label_to_ref(l: GitLabLabel) -> LabelRef {
     LabelRef {
+        issues_count: None,
         id: Some(l.id.to_string()),
         name: l.name,
         color: Some(l.color),
@@ -2026,6 +2027,7 @@ fn gitlab_issue_to_item(issue: GitLabIssue, project_id: &str) -> WorkItem {
         .labels
         .into_iter()
         .map(|name| LabelRef {
+            issues_count: None,
             id: None,
             name,
             color: None,

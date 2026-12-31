@@ -398,3 +398,19 @@ fn doctor_help_documents_flags() {
         .stdout(predicate::str::contains("--write-check"))
         .stdout(predicate::str::contains("--strict"));
 }
+
+#[test]
+fn doctor_write_check_reports_required_inputs_to_a_minimal_create() {
+    let dir = temp_dir();
+    let scenario = copy_scenario(&dir, "basic-workflow");
+    let path = scenario.join("responses/project_custom_fields.json");
+    let mut schema: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    schema["fields"] = serde_json::json!([{
+        "id":"42", "name":"Cost center", "value_type":"text", "required_on_create":true
+    }]);
+    fs::write(path, schema.to_string()).unwrap();
+    let report = doctor_json(&dir, &scenario, &["--write-check"]);
+    let result = check(&report, 0, "write_validation");
+    assert_eq!(result["status"], "skipped");
+    assert!(result["message"].as_str().unwrap().contains("Cost center"));
+}

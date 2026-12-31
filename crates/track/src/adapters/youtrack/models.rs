@@ -8,6 +8,11 @@ use serde_json::Value;
 // Issues, Custom Fields, Tags, Links, Comments, Attachments
 // ============================================================================
 
+// Count nested references without retaining an entire list of issue IDs.
+fn collection_len<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    Ok(Option::<Vec<serde::de::IgnoredAny>>::deserialize(d)?.map(|items| items.len()))
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct YtIssue {
@@ -629,6 +634,8 @@ pub(super) struct YtUser {
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct YtIssueTag {
+    #[serde(default, rename = "issues", deserialize_with = "collection_len")]
+    pub issues_count: Option<usize>,
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -671,6 +678,8 @@ pub(super) struct YtCreateProject {
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct YtProjectCustomFieldExt {
+    #[serde(default, rename = "defaultValues", deserialize_with = "collection_len")]
+    pub default_count: Option<usize>,
     pub id: String,
     pub field: YtCustomFieldInfo,
     #[serde(default)]

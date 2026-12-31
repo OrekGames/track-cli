@@ -395,6 +395,7 @@ impl JiraAdapter {
             .labels
             .into_iter()
             .map(|name| LabelRef {
+                issues_count: None,
                 id: Some(name.clone()),
                 name,
                 color: None,
@@ -835,6 +836,7 @@ impl CorePort for JiraAdapter {
         Ok(names
             .into_iter()
             .map(|name| LabelRef {
+                issues_count: None,
                 id: Some(name.clone()),
                 name,
                 color: None,

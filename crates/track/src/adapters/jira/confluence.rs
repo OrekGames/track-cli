@@ -606,6 +606,7 @@ fn names_to_label_refs(names: &[String]) -> Vec<LabelRef> {
     names
         .iter()
         .map(|name| LabelRef {
+            issues_count: None,
             id: Some(name.clone()),
             name: name.clone(),
             color: None,

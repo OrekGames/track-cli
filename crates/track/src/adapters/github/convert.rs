@@ -354,6 +354,7 @@ pub(super) fn github_label_to_ref(label: GitHubLabel) -> LabelRef {
         Some(format!("#{}", label.color.trim_start_matches('#')))
     };
     LabelRef {
+        issues_count: None,
         id: Some(label.id.to_string()),
         name: label.name,
         color,

@@ -110,6 +110,22 @@ pub trait CorePort: Send + Sync {
     fn search_items(&self, query: &QueryInput, page: PageReq) -> DomainResult<Page<WorkItem>>;
     fn count_items(&self, query: &QueryInput) -> DomainResult<Option<u64>>;
     fn create_item(&self, cmd: &CreateWorkItem) -> DomainResult<WorkItem>;
+
+    /// Multi-step adapters checkpoint the new key before follow-up writes.
+    /// Never start a fresh create when resuming a pending operation.
+    fn create_item_with_checkpoint(
+        &self,
+        cmd: &CreateWorkItem,
+        existing: Option<&str>,
+        _checkpoint: &mut dyn FnMut(&str) -> DomainResult<()>,
+    ) -> DomainResult<WorkItem> {
+        if let Some(key) = existing {
+            return Err(DomainError::Conflict(format!(
+                "Cannot resume creation of {key} on this backend"
+            )));
+        }
+        self.create_item(cmd)
+    }
     fn patch_item(&self, key: &str, patch: &WorkItemPatch) -> DomainResult<WorkItem>;
     fn transition_item(&self, key: &str, req: &TransitionRequest) -> DomainResult<WorkItem>;
 

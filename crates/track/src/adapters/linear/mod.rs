@@ -1649,6 +1649,7 @@ fn linear_team_to_project(team: LinearTeam) -> Project {
 
 fn linear_label_to_ref(label: LinearIssueLabel) -> LabelRef {
     LabelRef {
+        issues_count: None,
         id: Some(label.id),
         name: label.name,
         color: label.color,

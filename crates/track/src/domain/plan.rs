@@ -542,6 +542,9 @@ pub struct ResumeJournal {
     pub plan_checksum: String,
     #[serde(default)]
     pub completed: BTreeSet<usize>,
+    /// A sequential plan can have at most one unfinished create.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_create: Option<(usize, String)>,
     #[serde(default)]
     pub refs: BTreeMap<String, String>,
     #[serde(default)]

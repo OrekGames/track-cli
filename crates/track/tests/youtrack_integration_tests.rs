@@ -2109,12 +2109,25 @@ fn test_youtrack_comment_structure() {
 // Unlink Tests
 // ============================================================================
 
+fn unlink_server() -> MockHttp {
+    use common::http::Response;
+    MockHttp::start(2, |req| match (req.method.as_str(), req.path()) {
+        ("GET", "/api/issues/PROJ-123/links") => Response::ok(
+            serde_json::json!([{
+                "id":"142-3t", "linkType":{"id":"142-3","name":"Relates"},
+                "issues":[{"id":"2-456","idReadable":"PROJ-456"}]
+            }])
+            .to_string(),
+        ),
+        ("DELETE", "/api/issues/PROJ-123/links/142-3t/issues/2-456") => Response::ok(""),
+        _ => Response::not_found(),
+    })
+}
+
 #[test]
 fn test_unlink_text_output() {
     let dir = temp_dir();
-    // The DELETE endpoint returns 200 with empty body
-    let mock_response = String::new();
-    let server = MockHttp::json(mock_response);
+    let server = unlink_server();
     let port = server.port();
 
     track_in(&dir)
@@ -2132,8 +2145,7 @@ fn test_unlink_text_output() {
 #[test]
 fn test_unlink_json_output() {
     let dir = temp_dir();
-    let mock_response = String::new();
-    let server = MockHttp::json(mock_response);
+    let server = unlink_server();
     let port = server.port();
 
     let output = track_in(&dir)
@@ -2179,8 +2191,7 @@ fn test_unlink_invalid_link_id_format() {
 #[test]
 fn test_unlink_alias_ul() {
     let dir = temp_dir();
-    let mock_response = String::new();
-    let server = MockHttp::json(mock_response);
+    let server = unlink_server();
     let port = server.port();
 
     track_in(&dir)

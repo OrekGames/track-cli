@@ -278,9 +278,9 @@ Status meanings:
 | `skipped` | Capability not supported by the backend, or prerequisite unavailable |
 
 Notes:
-- `doctor` never mutates remote trackers. `--write-check` only validates that
-  create/update payloads can be checked against the locally fetched project
-  field schema; no writes are sent.
+- `doctor --write-check` checks a minimal create against the project's required fields.
+  It lists missing inputs and skips that check if additional fields are required.
+  No write is sent. Only a real write can verify permissions and workflow rules.
 - Exit code is 0 even with failures unless `--strict` is passed; under
   `--strict` any `failed` check or `failed` backend exits non-zero
   (`degraded` still exits 0).
@@ -512,6 +512,12 @@ track apply delete-plan.json --allow-delete
 ```
 
 Local refs from `create_item` are written as `$name` and resolve to the created or dedupe-reused work item `key` in later operations. `--resume` writes a `0600` JSON journal only to the explicit path you pass; it does not write hidden project state. Real `delete_item` operations require `--allow-delete`; dry-runs can inspect delete plans without it.
+
+For YouTrack, pass `--resume` on the **first** run. The journal saves the new issue key
+before the CLI links a parent or requests an initial status. If either step fails, inspect
+the failed operation's `key` and `error`. After resolving the blocker, rerun the same plan
+with the same journal to finish the outstanding steps. If saving the journal itself failed,
+use the returned key to finish manually. A fresh create can duplicate the issue.
 
 ```json
 {
@@ -1120,12 +1126,17 @@ track i u PROJ-123 --field "State=Done" --validate                   # Strict
 track i u PROJ-123 --field "Custom=x" --no-validate                  # Sent as given
 ```
 
-`issue start` and `issue complete` check the state before they write. When the project's state
-field has no state with the backend's default name, the command fails without touching the
-issue and lists the states the project does have (`Invalid value 'Develop' for field 'State'.
-Valid values: Open, In Progress, Done. Pass --state <NAME> to choose one.`). `issue complete`
-without `--state` uses the project's only resolved state when there is exactly one. An explicit
-`--field` skips the check and every lookup.
+On YouTrack, `issue start` and `issue complete` use the project's primary state field.
+Use `--state <NAME>` to choose a specific status. The shortcuts also accept `--field Stage`.
+For a secondary state field, supply both its name and a value with `--field TestBugStatus --state Open`.
+On create and update, `--field Priority=Major` and `--field Stage=Review` use the same
+validation and workflow operations as `--priority Major` and `--status Review`.
+
+A required YouTrack field with a server default can be omitted on create. Project workflows
+can change that value or reject the next transition. If the issue was created and a follow-up
+step failed, the CLI exits with code `6`. Check the returned key before taking any further action.
+With `-o jsonl`, a direct create reports `error.key`, `error.step` and `retryable: false`
+on stderr. Update the existing issue to finish the work.
 
 ### Post-Action Verification & Diffing
 
@@ -1342,13 +1353,13 @@ The exit code says what kind of failure it was:
 
 | Exit | Meaning | Codes |
 |------|---------|-------|
-| 0 | Success (a write the tracker only partly applied still exits 0, with a warning on stderr) | |
+| 0 | Success (check stderr for post-write verification warnings) | |
 | 1 | Any other failure | `api`, `parse`, `io`, `pagination_stalled`, `error` |
 | 2 | The command line did not parse | (clap's own message) |
 | 3 | Not found | `item_not_found`, `project_not_found`, `not_found`, `template_not_found`, `unknown_topic` |
 | 4 | Not allowed or not set up | `auth`, `permission`, `not_configured`, `token_refused` |
 | 5 | Refused as given: fix the command | `unknown_field`, `invalid_value`, `read_only_field`, `invalid_state`, `invalid_input`, `select_no_match`, `unsupported`, `conflict` |
-| 6 | Some items of a batch failed | `partial_failure` |
+| 6 | A batch partly failed or a YouTrack issue was created with an unfinished step | `partial_failure` |
 | 7 | Retryable: run it again later | `network`, `rate_limited`, `server` |
 
 

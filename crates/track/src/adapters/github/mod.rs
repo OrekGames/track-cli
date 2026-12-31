@@ -540,6 +540,7 @@ impl GitHubAdapter {
                 .tags
                 .into_iter()
                 .map(|t| LabelRef {
+                    issues_count: None,
                     id: Some(t.clone()),
                     name: t,
                     color: None,

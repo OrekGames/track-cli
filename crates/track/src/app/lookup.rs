@@ -990,6 +990,7 @@ mod tests {
         let lookup = ctx.lookup();
 
         lookup.record_labels(&[LabelRef {
+            issues_count: None,
             id: None,
             name: "bug".into(),
             color: None,

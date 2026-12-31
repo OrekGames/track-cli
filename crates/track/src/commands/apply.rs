@@ -43,10 +43,9 @@ pub fn handle_apply(
             .iter()
             .find_map(|r| r.error.clone())
             .unwrap_or_else(|| "apply failed".to_string());
-        let has_success = output
-            .results
-            .iter()
-            .any(|r| !matches!(r.status, PlanOpStatus::Failed | PlanOpStatus::Skipped));
+        let has_success = output.results.iter().any(|r| {
+            r.key.is_some() || !matches!(r.status, PlanOpStatus::Failed | PlanOpStatus::Skipped)
+        });
         let code = if has_success {
             CliCode::PartialFailure
         } else {

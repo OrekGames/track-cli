@@ -54,18 +54,20 @@ pub fn handle_issue(
             link_type,
         } => handle_link(ctx, source, target, link_type, presenter),
         IssueCommands::Unlink { source, link_id } => handle_unlink(ctx, source, link_id, presenter),
-        IssueCommands::Start { ids, status } => handle_transition_shortcut(
+        IssueCommands::Start { ids, status, field } => handle_transition_shortcut(
             ctx,
             ids,
             status.as_deref(),
+            field.as_deref(),
             StageCategory::InProgress,
             "started",
             presenter,
         ),
-        IssueCommands::Complete { ids, status } => handle_transition_shortcut(
+        IssueCommands::Complete { ids, status, field } => handle_transition_shortcut(
             ctx,
             ids,
             status.as_deref(),
+            field.as_deref(),
             StageCategory::Done,
             "completed",
             presenter,
@@ -145,6 +147,63 @@ fn parse_field_pairs(fields: &[String]) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
+// YouTrack exposes core fields alongside custom fields in its UI and v2 CLI.
+// Route them before attribute coercion so they get normal validation and writes.
+struct IssueFields {
+    priority: Option<String>,
+    status: Option<String>,
+    kind: Option<String>,
+    custom: Vec<(String, String)>,
+}
+
+fn issue_fields(
+    ctx: &AppContext<'_>,
+    fields: &[String],
+    priority: &Option<String>,
+    status: &Option<String>,
+    stage: Option<StageCategory>,
+    kind: &Option<String>,
+) -> Result<IssueFields> {
+    let mut parsed = IssueFields {
+        priority: priority.clone(),
+        status: status.clone(),
+        kind: kind.clone(),
+        custom: Vec::new(),
+    };
+    for (name, value) in parse_field_pairs(fields)? {
+        let slot = if ctx.backend.capabilities().backend_kind != "youtrack" {
+            None
+        } else if name.eq_ignore_ascii_case("Priority") {
+            Some(&mut parsed.priority)
+        } else if name.eq_ignore_ascii_case("Type") {
+            Some(&mut parsed.kind)
+        } else if crate::domain::is_state_field_name(&name) {
+            if stage.is_some() || value.trim().is_empty() {
+                return Err(CliError::new(
+                    CliCode::InvalidInput,
+                    "Provide one non-empty workflow status or --stage",
+                )
+                .into());
+            }
+            Some(&mut parsed.status)
+        } else {
+            None
+        };
+        if let Some(slot) = slot {
+            if slot.replace(value).is_some() {
+                return Err(CliError::new(
+                    CliCode::InvalidInput,
+                    format!("Duplicate value for '{name}'"),
+                )
+                .into());
+            }
+        } else {
+            parsed.custom.push((name, value));
+        }
+    }
+    Ok(parsed)
+}
+
 fn handle_create(
     ctx: &AppContext<'_>,
     args: &IssueCreateArgs,
@@ -176,27 +235,36 @@ fn handle_create(
             .ok_or_else(|| CliError::new(CliCode::InvalidInput, "--title is required"))?;
         let body = resolve_body(args.body.as_deref(), args.body_file.as_deref())?;
 
+        let fields = issue_fields(
+            ctx,
+            &args.fields,
+            &args.priority,
+            &args.status,
+            args.stage,
+            &args.kind,
+        )?;
         let initial_status = if let Some(stage) = args.stage {
             Some(TransitionTarget::Stage { stage })
         } else {
-            args.status
+            fields
+                .status
                 .as_ref()
                 .map(|s| TransitionTarget::StatusName(s.clone()))
         };
 
         let mut attributes = BTreeMap::new();
-        for (k, v) in parse_field_pairs(&args.fields)? {
+        for (k, v) in fields.custom {
             attributes.insert(k, AttributeInput::Text(v));
         }
 
         WorkItemDraft {
             project_key,
-            kind: args.kind.clone(),
+            kind: fields.kind,
             milestone: args.milestone.clone(),
             title,
             body,
             initial_status,
-            priority: args.priority.clone(),
+            priority: fields.priority,
             assignees: args.assignees.clone(),
             labels: args.labels.clone(),
             parent_key: args.parent.clone(),
@@ -434,7 +502,15 @@ fn handle_update(
         };
 
         let mut attributes = BTreeMap::new();
-        for (k, v) in parse_field_pairs(&args.fields)? {
+        let fields = issue_fields(
+            ctx,
+            &args.fields,
+            &args.priority,
+            &args.status,
+            args.stage,
+            &args.kind,
+        )?;
+        for (k, v) in fields.custom {
             if v.is_empty() {
                 attributes.insert(k, None);
             } else {
@@ -445,9 +521,9 @@ fn handle_update(
         let patch_draft = WorkItemPatchDraft {
             title: args.title.clone(),
             body,
-            kind: patch_string(&args.kind),
+            kind: patch_string(&fields.kind),
             milestone: patch_string(&args.milestone),
-            priority: patch_string(&args.priority),
+            priority: patch_string(&fields.priority),
             assignees,
             labels,
             parent_key: patch_string(&args.parent),
@@ -463,7 +539,7 @@ fn handle_update(
                 expected_version: args.expected_version.clone(),
             })
         } else {
-            args.status.as_ref().map(|name| TransitionDraft {
+            fields.status.as_ref().map(|name| TransitionDraft {
                 target: TransitionTarget::StatusName(name.clone()),
                 transition_attributes: BTreeMap::new(),
                 comment: None,
@@ -830,11 +906,55 @@ fn handle_transition_shortcut(
     ctx: &AppContext<'_>,
     raw_ids: &[String],
     explicit_status: Option<&str>,
+    field: Option<&str>,
     default_stage: StageCategory,
     action_verb: &'static str,
     presenter: &Presenter<'_>,
 ) -> Result<()> {
     let ids = clean_batch_ids(raw_ids)?;
+    let mut patch = None;
+    if let Some(field) = field {
+        if ctx.backend.capabilities().backend_kind != "youtrack" {
+            return Err(DomainError::Unsupported(
+                "--field on start/complete requires YouTrack".into(),
+            )
+            .into());
+        }
+        if !crate::domain::is_state_field_name(field) {
+            let lookup = ctx.lookup();
+            let mut primary = None;
+            for id in &ids {
+                let project = lookup
+                    .resolve_target_schema_key(id, None, ctx.default_project.as_deref())
+                    .ok_or_else(|| {
+                        DomainError::InvalidInput(format!("Cannot resolve project for {id}"))
+                    })?;
+                let schema = lookup.schema(&project)?;
+                let matches =
+                    crate::domain::unicode_eq_ignore_case(field, &schema.status_field_name);
+                if primary.replace(matches).is_some_and(|prev| prev != matches) {
+                    return Err(DomainError::InvalidInput(
+                        "Field has different roles across projects".into(),
+                    )
+                    .into());
+                }
+            }
+            if primary == Some(false) {
+                let value = explicit_status.ok_or_else(|| {
+                    DomainError::InvalidInput(
+                        "Specify --state for a secondary YouTrack state field".into(),
+                    )
+                })?;
+                patch = Some(WorkItemPatchDraft {
+                    attributes: BTreeMap::from([(
+                        field.to_string(),
+                        Some(AttributeInput::Text(value.into())),
+                    )]),
+                    ..Default::default()
+                });
+            }
+        }
+    }
     let target = match explicit_status {
         Some(name) => TransitionTarget::StatusName(name.to_string()),
         None => TransitionTarget::Stage {
@@ -848,10 +968,11 @@ fn handle_transition_shortcut(
         expected_version: None,
     };
 
+    let transition = patch.is_none().then_some(&draft);
     if ids.len() == 1 {
-        let receipt = ctx
-            .items()
-            .update_one(&ids[0], None, Some(&draft), ExecMode::Execute)?;
+        let receipt =
+            ctx.items()
+                .update_one(&ids[0], patch.as_ref(), transition, ExecMode::Execute)?;
         presenter.warn(&receipt.warnings);
         let item = receipt
             .item
@@ -870,9 +991,9 @@ fn handle_transition_shortcut(
         return presenter.render_text(&item_ack(action_verb, item));
     }
 
-    let summary = ctx
-        .items()
-        .update_and_transition(&ids, None, Some(&draft), ExecMode::Execute)?;
+    let summary =
+        ctx.items()
+            .update_and_transition(&ids, patch.as_ref(), transition, ExecMode::Execute)?;
 
     render_batch_mutation(action_verb, false, &summary, presenter)
 }

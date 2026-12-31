@@ -34,6 +34,7 @@ pub enum ErrorCode {
     ReadOnlyField,
     InvalidState,
     Conflict,
+    PartialFailure,
     RateLimited,
     Server,
     Api,
@@ -59,6 +60,7 @@ impl ErrorCode {
             Self::ReadOnlyField => "read_only_field",
             Self::InvalidState => "invalid_state",
             Self::Conflict => "conflict",
+            Self::PartialFailure => "partial_failure",
             Self::RateLimited => "rate_limited",
             Self::Server => "server",
             Self::Api => "api",
@@ -286,6 +288,13 @@ impl fmt::Display for ValidationReport {
 /// Transport-free domain error shared across all ports and application services.
 #[derive(Error, Debug)]
 pub enum DomainError {
+    #[error("Created {key}, but {step} failed: {message}. Do not create it again.")]
+    PartialCreate {
+        key: String,
+        step: &'static str,
+        message: String,
+    },
+
     #[error("Authentication failed")]
     Unauthorized,
 
@@ -344,6 +353,7 @@ impl DomainError {
             Self::Unsupported(_) => ErrorCode::Unsupported,
             Self::UnsupportedFilter(_) => ErrorCode::UnsupportedFilter,
             Self::Conflict(_) => ErrorCode::Conflict,
+            Self::PartialCreate { .. } => ErrorCode::PartialFailure,
             Self::Validation(report) => report.first_error_code(),
             Self::Api { status, .. } => match status {
                 401 => ErrorCode::Auth,

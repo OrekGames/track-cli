@@ -1026,6 +1026,9 @@ pub enum IssueCommands {
     Start {
         #[arg(value_delimiter = ',', required = true)]
         ids: Vec<String>,
+        /// YouTrack state field (defaults to the primary workflow field)
+        #[arg(long)]
+        field: Option<String>,
         /// Explicit workflow status name (defaults to project schema's default InProgress status)
         #[arg(long, visible_alias = "state")]
         status: Option<String>,
@@ -1035,6 +1038,9 @@ pub enum IssueCommands {
     Complete {
         #[arg(value_delimiter = ',', required = true)]
         ids: Vec<String>,
+        /// YouTrack state field (defaults to the primary workflow field)
+        #[arg(long)]
+        field: Option<String>,
         /// Explicit workflow status name (defaults to project schema's default Done status)
         #[arg(long, visible_alias = "state")]
         status: Option<String>,

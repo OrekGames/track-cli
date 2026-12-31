@@ -234,6 +234,11 @@ pub fn redact_domain_error(err: DomainError, secret: Option<&str>) -> DomainErro
     let scrub = |s: String| crate::adapters::http::without_secret(&s, secret);
     match err {
         DomainError::Unauthorized => DomainError::Unauthorized,
+        DomainError::PartialCreate { key, step, message } => DomainError::PartialCreate {
+            key: scrub(key),
+            step,
+            message: scrub(message),
+        },
         DomainError::ItemNotFound(s) => DomainError::ItemNotFound(scrub(s)),
         DomainError::ProjectNotFound(s) => DomainError::ProjectNotFound(scrub(s)),
         DomainError::NotFound(s) => DomainError::NotFound(scrub(s)),
@@ -286,6 +291,10 @@ pub const GENERIC_CODE: &str = "error";
 /// Structured error report rendered to stderr (and JSON error envelope).
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct ErrorReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<&'static str>,
     pub code: &'static str,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -393,7 +402,15 @@ pub fn describe_with_context(
     let cause = classify(err);
     let hint = crate::output::untrusted_certificate_tip(&message, use_system_certs)
         .or_else(|| cause.as_ref().and_then(|c| c.hint(known_project_keys)));
+    let (key, step) = match &cause {
+        Some(Cause::Domain(DomainError::PartialCreate { key, step, .. })) => {
+            (Some(key.clone()), Some(*step))
+        }
+        _ => (None, None),
+    };
     ErrorReport {
+        key,
+        step,
         code: cause.as_ref().map_or(GENERIC_CODE, Cause::code),
         message,
         hint,
@@ -417,6 +434,7 @@ fn domain_exit_code(err: &DomainError) -> u8 {
             EXIT_NOT_FOUND
         }
         ErrorCode::Auth | ErrorCode::Permission => EXIT_NOT_ALLOWED,
+        ErrorCode::PartialFailure => EXIT_PARTIAL,
         ErrorCode::InvalidInput
         | ErrorCode::Unsupported
         | ErrorCode::UnsupportedFilter
@@ -600,6 +618,8 @@ mod tests {
         assert_eq!(ErrorFormat::from_str("json", false), Ok(ErrorFormat::Json));
         assert_eq!(ErrorFormat::from_str("jsonl", false), Ok(ErrorFormat::Json));
         let report = ErrorReport {
+            key: None,
+            step: None,
             code: "unknown_field",
             message: "Unknown field 'Prio'.".to_string(),
             hint: Some("See `track prime`.".to_string()),

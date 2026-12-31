@@ -272,7 +272,26 @@ impl<'a> WorkItemService<'a> {
     ) -> DomainResult<Vec<HistoryEvent>> {
         let mut events = self.ctx.require_history()?.list_history(key)?;
         if let Some(field_filter) = field.map(str::trim).filter(|s| !s.is_empty()) {
-            events.retain(|e| unicode_eq_ignore_case(&e.field, field_filter));
+            // Preserve native field names in output and support the portable status alias.
+            let native_status = if is_state_field_name(field_filter)
+                && self.ctx.backend.capabilities().backend_kind == "youtrack"
+            {
+                let lookup = self.ctx.lookup();
+                lookup
+                    .resolve_target_schema_key(key, None, self.ctx.default_project.as_deref())
+                    .and_then(|project| lookup.schema(&project).ok())
+                    .map(|schema| canonical_field_name(&schema.status_field_name))
+            } else {
+                None
+            };
+            let filter = canonical_field_name(field_filter);
+            events.retain(|e| {
+                unicode_eq_ignore_case(&e.field, &filter)
+                    || (filter == FIELD_STATUS
+                        && native_status
+                            .as_deref()
+                            .is_some_and(|name| unicode_eq_ignore_case(&e.field, name)))
+            });
         }
         if let Some(window) = since {
             let cutoff = Utc::now() - window;
@@ -586,8 +605,13 @@ impl<'a> WorkItemService<'a> {
         cmd: &CreateWorkItem,
         schema: Option<&ProjectSchema>,
         mut warnings: Vec<String>,
+        existing: Option<&str>,
+        checkpoint: &mut dyn FnMut(&str) -> DomainResult<()>,
     ) -> DomainResult<MutationReceipt<WorkItem>> {
-        let created = self.ctx.backend.create_item(cmd)?;
+        let created = self
+            .ctx
+            .backend
+            .create_item_with_checkpoint(cmd, existing, checkpoint)?;
         if self.ctx.use_cache {
             let _ = self.ctx.cache.record_recent_item(&created);
         }
@@ -616,7 +640,7 @@ impl<'a> WorkItemService<'a> {
                 warnings,
             });
         }
-        self.execute_prepared_create(&cmd, schema.as_deref(), warnings)
+        self.execute_prepared_create(&cmd, schema.as_deref(), warnings, None, &mut |_| Ok(()))
     }
 
     /// Validate and coerce patch and/or transition drafts once against the
@@ -1138,6 +1162,8 @@ fn verify_attributes(
                     "Requested attribute '{name}' was not present on '{key}'"
                 ));
             }
+            (None, Some(AttributeValue::Json(serde_json::Value::Null))) => {}
+            (None, Some(AttributeValue::MultiEnum(values))) if values.is_empty() => {}
             (None, Some(_)) => {
                 warnings.push(format!(
                     "Requested clearing attribute '{name}' on '{key}', but a value is still present"
