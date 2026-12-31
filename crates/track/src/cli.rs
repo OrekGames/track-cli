@@ -1020,8 +1020,10 @@ pub enum IssueCommands {
         /// Other kinds include relates_to, duplicates, duplicated_by, parent_of,
         /// child_of and custom names where supported.
         ///
-        /// Legacy aliases vary by backend. On Linear, depends means blocked_by
-        /// and required means blocks.
+        /// On YouTrack and Linear, depends means blocked_by and required means blocks.
+        /// On Jira and GitLab, depends means blocks and required means blocked_by.
+        /// The alias required-for follows required. Use subtask-of for child_of or
+        /// parent-of for parent_of. GitHub supports only these hierarchy links.
         #[arg(long = "type", short = 't', default_value = "relates_to")]
         link_type: String,
     },

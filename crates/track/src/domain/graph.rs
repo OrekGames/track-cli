@@ -77,9 +77,9 @@ impl FromStr for RelationKind {
         }
         Ok(match trimmed.to_ascii_lowercase().as_str() {
             "blocks" | "depends" | "depend" | "dep" => Self::Blocks,
-            "blocked_by" | "blocked-by" | "required" => Self::BlockedBy,
+            "blocked_by" | "blocked-by" | "required" | "required-for" => Self::BlockedBy,
             "parent" | "parent_of" | "parent-of" => Self::ParentOf,
-            "subtask" | "child" | "child_of" | "child-of" => Self::ChildOf,
+            "subtask" | "subtask-of" | "child" | "child_of" | "child-of" => Self::ChildOf,
             "relates" | "relates_to" | "relates-to" | "related" => Self::RelatesTo,
             "duplicates" | "duplicate" | "dup" => Self::Duplicates,
             "duplicated_by" | "duplicated-by" => Self::DuplicatedBy,
@@ -149,6 +149,51 @@ impl LinkTypeMap {
             defaults,
             overrides,
         }
+    }
+
+    /// Translate v2 configuration keys using the same policy as user input.
+    /// Explicit canonical mappings win, followed by the original v2 mapping
+    /// keys, then their alternate command spellings. Custom keys stay intact.
+    pub fn normalize_overrides(
+        mut mappings: HashMap<String, String>,
+        aliases: &[(&str, RelationKind)],
+    ) -> HashMap<String, String> {
+        for name in [
+            "depends",
+            "required",
+            "relates",
+            "duplicated-by",
+            "required-for",
+            "depend",
+            "dep",
+            "duplicate",
+        ] {
+            if let Some(native) = mappings.remove(name)
+                && let Ok(kind) = RelationKind::resolve(name, aliases)
+            {
+                mappings.entry(kind.as_str().to_owned()).or_insert(native);
+            }
+        }
+        mappings
+    }
+
+    /// Identify a configured type independently of its direction. Adapters
+    /// read the direction from the returned edge, never from the first key
+    /// encountered in the configuration map. Ignore ambiguous reverse maps.
+    pub fn configured_family(&self, native_name: &str) -> Option<RelationKind> {
+        let mut kinds = self
+            .overrides
+            .iter()
+            .filter(|(_, native)| super::strings::unicode_eq_ignore_case(native, native_name))
+            .filter_map(|(name, _)| name.parse::<RelationKind>().ok())
+            .map(|kind| match kind {
+                RelationKind::BlockedBy => RelationKind::Blocks,
+                RelationKind::DuplicatedBy => RelationKind::Duplicates,
+                RelationKind::ChildOf => RelationKind::ParentOf,
+                kind => kind,
+            });
+        let first = kinds.next()?;
+        kinds.all(|kind| kind == first).then_some(first)
     }
 
     /// Resolve `canonical` to its native backend link type name.

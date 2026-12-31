@@ -47,25 +47,27 @@ track bundle create "Bug Status" -t state --values "Open,Fixed,Closed" --resolve
 
 ## Relation / Link Types
 
-Canonical relation kinds: `relates_to` (alias `relates`/`related`), `blocks` (alias `depends`), `blocked_by` (alias `required`), `duplicates` (alias `duplicate`), `duplicated_by`, `parent_of` (alias `parent`), `child_of` (alias `subtask`/`child`). Custom backend names pass through verbatim.
+Use `blocks` when the source blocks the target and `blocked_by` for the
+reverse direction. On YouTrack and Linear, `depends` means `blocked_by`
+and `required` or `required-for` means `blocks`. Jira and GitLab reverse
+these legacy meanings. Use `relates_to` (`relates`, `related`), `duplicates`
+(`duplicate`) or `duplicated_by` (`duplicated-by`) for other links.
 
-Override default canonical-to-native mappings in `.track.toml` (config-file-only; not settable via `config set`):
+Use `parent_of` (`parent`, `parent-of`) or `child_of` (`child`, `subtask`,
+`subtask-of`) for hierarchy. GitHub supports only these sub-issue links.
+
+Set native type names under `link_mappings` in `.track.toml`. Canonical keys
+take precedence over legacy keys. If your Jira administrator renamed the
+Blocks type to Requires, map both directions to that native name.
 
 ```toml
 [jira.link_mappings]
-depends = "Requires"        # Default: "Blocks"
-
-[youtrack.link_mappings]
-depends = "Is required for" # Default: "Depend"
-
-[gitlab.link_mappings]
-depends = "is_blocked_by"   # Default: "blocks"
-
-[linear.link_mappings]
-depends = "blocks"          # Default: "blocks"
+blocks = "Requires"
+blocked_by = "Requires"
 ```
 
-**Finding a `relation_id` for `unlink`**: `track -o jsonl PROJ-1 --full` → `relations[].id`. GitHub supports `parent_of` sub-issues only and does not support `unlink`.
+To find a `relation_id` for `unlink`, check `relations[].id` in
+`track -o jsonl PROJ-1 --full`.
 
 ## Command Aliases
 

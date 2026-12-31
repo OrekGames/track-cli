@@ -137,8 +137,12 @@ The equivalent version 3 plan uses a canonical direction.
 {"version":3,"operations":[{"op":"link","from":"LAB-1","kind":"blocked_by","to":"LAB-2"}]}
 ```
 
-For the reverse direction use `blocks` (Linear's legacy `required`). Convert
-`create_issue` to `create_item` and `summary` to `title`. For `update_issue`,
+On Linear and YouTrack, convert `depends` to `blocked_by` and `required`
+or `required-for` to `blocks`. On Jira and GitLab, convert `depends` to
+`blocks` and `required` or `required-for` to `blocked_by`. On all five
+services, `subtask-of` means `child_of` and `parent-of` means `parent_of`.
+
+Convert `create_issue` to `create_item` and `summary` to `title`. For `update_issue`,
 use `patch_item` for field changes and `transition_item` for status changes.
 Convert `issue` references to `item`. Result entries now identify items with
 `key`, and dry-run operations report status `planned` instead of `dry_run`.

@@ -215,6 +215,8 @@ matter before you automate a workflow.
       YouTrack has the most complete support in <code>track</code>. Issues,
       comments, links, tags, custom fields, field administration, projects, and
       Knowledge Base articles all work through YouTrack's own APIs.
+      For links, <code>depends</code> means <code>blocked_by</code>.
+      Both <code>required</code> and <code>required-for</code> mean <code>blocks</code>.
     </p>
     <div class="backend-fact-grid">
       <div>
@@ -292,7 +294,7 @@ track -b j wiki update 123456 --body-file ./runbook.md</code></pre>
   <p><strong>Confluence path:</strong> for Jira, the <code>track wiki</code> commands use Confluence on the same Atlassian domain, under the <code>/wiki</code> path. Moving Confluence pages with <code>track wiki move</code> is not supported.</p>
   <p><strong>Components:</strong> surfaced as a <code>Components</code> multi-value custom field. Filter by area with JQL such as <code>component = "Rendering"</code>.</p>
   <p><strong>Project creation:</strong> <code>track p c</code> does not work for Jira, because creating a Jira project needs administrator workflows; set up projects in the Jira web interface.</p>
-  <p><strong>Subtasks:</strong> create new subtasks with <code>--parent</code>, or link existing issues with <code>issue link -t subtask</code>.</p>
+  <p>Create subtasks with <code>--parent</code> or use <code>issue link CHILD PARENT -t child_of</code> for existing issues. Jira maps <code>depends</code> to <code>blocks</code> and both <code>required</code> and <code>required-for</code> to <code>blocked_by</code>.</p>
 </div>
 
 ## GitHub
@@ -363,7 +365,7 @@ track -b gh i link 42 43 -t subtask</code></pre>
       </div>
       <div>
         <h3>Links</h3>
-        <p>Supports <code>relates_to</code>, <code>blocks</code>, and <code>is_blocked_by</code>, plus parent-child hierarchy through GraphQL.</p>
+        <p>Use <code>relates_to</code>, <code>blocks</code> or <code>blocked_by</code>. Track sends <code>is_blocked_by</code> to GitLab for <code>blocked_by</code>. The legacy names <code>required</code> and <code>required-for</code> select this direction, while <code>depends</code> means <code>blocks</code>. Use <code>parent_of</code> or <code>child_of</code> for hierarchy.</p>
       </div>
     </div>
   </div>
@@ -406,7 +408,7 @@ track -b gl i link 42 43 -t blocks</code></pre>
       </div>
       <div>
         <h3>Links</h3>
-        <p>Use <code>parent_of</code> or <code>child_of</code> for the hierarchy. For dependencies, Linear's legacy <code>depends</code> means <code>blocked_by</code>, and <code>required</code> means <code>blocks</code>. Use the canonical directions in scripts and plans.</p>
+        <p>Use <code>parent_of</code> or <code>child_of</code> for the hierarchy. For dependencies, Linear's legacy <code>depends</code> means <code>blocked_by</code>, and both <code>required</code> and <code>required-for</code> mean <code>blocks</code>. Use the canonical directions in scripts and plans.</p>
       </div>
     </div>
   </div>

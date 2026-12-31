@@ -205,8 +205,16 @@ the second blocks the first. Other canonical kinds are `relates_to` (default),
 `duplicates`, `duplicated_by`, `parent_of` and `child_of`. GitHub supports
 only `parent_of` and `child_of` through sub-issues.
 
-Use canonical kinds in shared scripts. Legacy aliases vary by service.
-On Linear, `depends` means `blocked_by` and `required` means `blocks`.
+Use canonical kinds in scripts and `track apply` plans. To migrate legacy
+links, keep the same source and target and choose the kind for your service.
+
+| Track 2 input | YouTrack and Linear | Jira and GitLab |
+| --- | --- | --- |
+| `depends` | `blocked_by` | `blocks` |
+| `required`, `required-for` | `blocks` | `blocked_by` |
+
+On all five services, `subtask` and `subtask-of` mean `child_of`.
+The aliases `parent` and `parent-of` mean `parent_of`.
 See [link type mappings](/track-cli/configuration/#link-type-mappings)
 to configure custom names.
 
@@ -225,6 +233,8 @@ For a fresh Linear run, this version 1 plan makes `LAB-2` block `LAB-1`.
 ```
 
 The equivalent Track 3 plan uses the canonical `blocked_by` direction.
+YouTrack uses the same conversion. For a Jira or GitLab plan with `depends`,
+use `blocks` instead.
 
 ```json
 {"version":3,"operations":[{"op":"link","from":"LAB-1","kind":"blocked_by","to":"LAB-2"}]}

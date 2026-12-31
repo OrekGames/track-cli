@@ -87,9 +87,9 @@ track config backend linear
 Use the same canonical kind with `issue link -t` and the `kind` field of
 a version 3 `link` operation. The first item is the source (`from`), the
 second the target (`to`). With `blocks`, the source blocks the target.
-With `blocked_by`, the target blocks the source. Prefer these names over
-legacy aliases such as `depends` and `required`, whose meanings vary by
-service. On Linear they mean `blocked_by` and `blocks` respectively.
+With `blocked_by`, the target blocks the source. On YouTrack and Linear,
+`depends` means `blocked_by`, while `required` and `required-for` mean
+`blocks`. Jira and GitLab reverse those legacy meanings.
 
 `parent_of` and `child_of` use each service's hierarchy features. GitHub
 supports these two kinds through sub-issues and has no general link types.
@@ -111,8 +111,9 @@ order for the two items. For example, Linear stores `blocked_by` as a
 #### Override mappings
 
 To map a canonical or custom name, add `link_mappings` under the service's
-name in `.track.toml`. Use the CLI name as the key and a native type
-supported by your service as the value. For example, a team can refer
+name in `.track.toml`. Canonical keys take precedence over legacy keys such
+as `depends`, `required`, `relates` and `duplicated-by`. Use the CLI name
+as the key and a native type supported by your service as the value. For example, a team can refer
 to Linear's `similar` type as `design-related`.
 
 ```toml

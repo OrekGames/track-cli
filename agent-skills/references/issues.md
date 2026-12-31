@@ -37,17 +37,17 @@ Passing `""` clears `--kind`, `--milestone`, `--priority`, `--parent`, or `--ass
 
 Read `track issue link SOURCE TARGET -t KIND` as “SOURCE KIND TARGET”. The
 same order applies to `from`, `kind`, `to` in a version 3 `link` operation.
-Use canonical kinds for new scripts. The following alternatives show Linear's
-default directions for `LAB-1` as source and `LAB-2` as target.
+Use canonical kinds for new scripts. Keep the same source and target when
+converting an older link.
 
-| Canonical kind | Legacy Linear alias | Result |
+| Canonical kind | YouTrack and Linear aliases | Jira and GitLab aliases |
 | --- | --- | --- |
-| `blocks` | `required` | LAB-1 blocks LAB-2 |
-| `blocked_by` | `depends`, `depend`, `dep` | LAB-2 blocks LAB-1 |
+| `blocks` | `required`, `required-for` | `depends`, `depend`, `dep` |
+| `blocked_by` | `depends`, `depend`, `dep` | `required`, `required-for` |
 
-Other services can interpret the legacy aliases differently. Use `parent_of`
-if the source is the parent or `child_of` if the target is the parent. GitHub
-supports both through sub-issues. See `track guide apply` for plan migration.
+Use `parent_of` (`parent`, `parent-of`) if the source is the parent or
+`child_of` (`subtask`, `subtask-of`) if the target is the parent. GitHub
+supports only these two kinds through sub-issues. See `track guide apply` for plan migration.
 
 ## Transition-Before-Patch Ordering
 

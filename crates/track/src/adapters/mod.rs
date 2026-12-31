@@ -2,6 +2,17 @@
 //!
 //! Shared infrastructure lives in [`tls`], [`http`], and [`cache_fs`].
 
+use crate::domain::RelationKind;
+
+// Legacy adapters where "depends" means the source needs the target.
+const SOURCE_DEPENDENCY_ALIASES: &[(&str, RelationKind)] = &[
+    ("depends", RelationKind::BlockedBy),
+    ("depend", RelationKind::BlockedBy),
+    ("dep", RelationKind::BlockedBy),
+    ("required", RelationKind::Blocks),
+    ("required-for", RelationKind::Blocks),
+];
+
 pub(crate) mod cache_fs;
 pub(crate) mod http;
 pub mod tls;

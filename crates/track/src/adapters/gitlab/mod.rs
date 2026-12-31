@@ -152,18 +152,8 @@ impl GitLabAdapter {
         }
     }
 
-    pub fn with_link_mappings(mut self, mut mappings: HashMap<String, String>) -> Self {
-        // The CLI canonicalizes v2 aliases before calling the graph port.
-        for (alias, canonical) in [
-            ("depends", "blocks"),
-            ("required", "blocked_by"),
-            ("duplicated-by", "duplicated_by"),
-            ("relates", "relates_to"),
-        ] {
-            if let Some(value) = mappings.get(alias).cloned() {
-                mappings.entry(canonical.to_owned()).or_insert(value);
-            }
-        }
+    pub fn with_link_mappings(mut self, mappings: HashMap<String, String>) -> Self {
+        let mappings = LinkTypeMap::normalize_overrides(mappings, self.relation_aliases());
         self.link_types = LinkTypeMap::new(LINK_TYPE_DEFAULTS, mappings);
         self
     }

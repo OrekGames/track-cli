@@ -126,6 +126,7 @@ impl YouTrackAdapter {
 
     /// Override canonical -> native YouTrack link type mappings.
     pub fn with_link_mappings(mut self, mappings: HashMap<String, String>) -> Self {
+        let mappings = LinkTypeMap::normalize_overrides(mappings, self.relation_aliases());
         self.link_types = LinkTypeMap::new(LINK_TYPE_DEFAULTS, mappings);
         self
     }
@@ -1658,6 +1659,10 @@ impl DeletablePort for YouTrackAdapter {
 }
 
 impl GraphPort for YouTrackAdapter {
+    fn relation_aliases(&self) -> &[(&str, RelationKind)] {
+        super::SOURCE_DEPENDENCY_ALIASES
+    }
+
     fn list_link_types(&self) -> DomainResult<Vec<LinkTypeDef>> {
         let types: Vec<YtIssueLinkType> = self.get_all_pages(
             "YouTrack issue link types",
@@ -1684,7 +1689,14 @@ impl GraphPort for YouTrackAdapter {
         for bucket in buckets {
             let dir = bucket.direction.as_deref().unwrap_or("BOTH");
             let native_name = bucket.link_type.name.clone();
-            let kind = infer_youtrack_relation_kind(&native_name, dir);
+            let inward = dir.eq_ignore_ascii_case("INWARD");
+            let kind = match self.link_types.configured_family(&native_name) {
+                Some(RelationKind::Blocks) if !inward => RelationKind::BlockedBy,
+                Some(RelationKind::Duplicates) if inward => RelationKind::DuplicatedBy,
+                Some(RelationKind::ParentOf) if inward => RelationKind::ChildOf,
+                Some(kind) => kind,
+                None => infer_youtrack_relation_kind(&native_name, dir),
+            };
             for target in bucket.issues {
                 let target_key = target.id_readable.unwrap_or_else(|| target.id.clone());
                 relations.push(Relation {
@@ -1713,7 +1725,7 @@ impl GraphPort for YouTrackAdapter {
                     RelationKind::Duplicates => &["OUTWARD"],
                     RelationKind::DuplicatedBy => &["INWARD"],
                     RelationKind::RelatesTo => &["BOTH"],
-                    RelationKind::Custom(_) => &["OUTWARD", "BOTH"],
+                    RelationKind::Custom(_) => &["BOTH", "OUTWARD"],
                     RelationKind::ParentOf | RelationKind::ChildOf => unreachable!(),
                 };
                 let bucket_id = self.find_link_bucket(from, &resolved_type, directions)?;
@@ -3606,6 +3618,21 @@ mod tests {
         assert_eq!(history[0].field, "State");
         assert_eq!(history[0].from.as_deref(), Some("Open"));
         assert_eq!(history[0].to.as_deref(), Some("Done"));
+    }
+
+    #[test]
+    fn configured_link_name_keeps_the_returned_bucket_direction() {
+        let links = json!([
+          {"id":"x","direction":"OUTWARD","linkType":{"id":"x","name":"Needs"},"issues":[{"id":"1"}]},
+          {"id":"y","direction":"INWARD","linkType":{"id":"x","name":"Needs"},"issues":[{"id":"2"}]}
+        ]);
+        let server = MockHttp::json(links.to_string());
+        let adapter = YouTrackAdapter::new(&server.url(), "fixture").with_link_mappings(
+            HashMap::from([("depends".to_string(), "Needs".to_string())]),
+        );
+        let rels = adapter.list_relations("PROJ-1").unwrap();
+        assert_eq!(rels[0].kind, RelationKind::BlockedBy);
+        assert_eq!(rels[1].kind, RelationKind::Blocks);
     }
 
     #[test]

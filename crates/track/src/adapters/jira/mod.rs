@@ -73,7 +73,6 @@ pub struct JiraAdapter {
     auth_header: String,
     use_system_certs: bool,
     link_types: LinkTypeMap,
-    link_overrides: HashMap<String, String>,
     confluence: Option<confluence::ConfluenceClient>,
     capabilities: Capabilities,
     field_cache: Mutex<Option<Vec<JiraField>>>,
@@ -107,7 +106,6 @@ impl JiraAdapter {
             auth_header,
             use_system_certs,
             link_types: LinkTypeMap::new(LINK_TYPE_DEFAULTS, HashMap::new()),
-            link_overrides: HashMap::new(),
             confluence,
             capabilities,
             field_cache: Mutex::new(None),
@@ -132,13 +130,8 @@ impl JiraAdapter {
     }
 
     /// Override canonical -> native Jira link type mappings.
-    pub fn with_link_mappings(mut self, mut mappings: HashMap<String, String>) -> Self {
-        for (alias, canonical) in [("depends", "blocks"), ("required", "blocked_by")] {
-            if let Some(value) = mappings.remove(alias) {
-                mappings.entry(canonical.to_string()).or_insert(value);
-            }
-        }
-        self.link_overrides = mappings.clone();
+    pub fn with_link_mappings(mut self, mappings: HashMap<String, String>) -> Self {
+        let mappings = LinkTypeMap::normalize_overrides(mappings, self.relation_aliases());
         self.link_types = LinkTypeMap::new(LINK_TYPE_DEFAULTS, mappings);
         self
     }
@@ -433,10 +426,13 @@ impl JiraAdapter {
     }
 
     fn infer_relation_kind(&self, native_name: &str, outward: bool) -> RelationKind {
-        if let Some(kind) = invert_link_override(&self.link_overrides, native_name, outward) {
-            return kind;
+        match self.link_types.configured_family(native_name) {
+            Some(RelationKind::Blocks) if !outward => RelationKind::BlockedBy,
+            Some(RelationKind::Duplicates) if !outward => RelationKind::DuplicatedBy,
+            Some(RelationKind::ParentOf) if !outward => RelationKind::ChildOf,
+            Some(kind) => kind,
+            None => infer_relation_kind_default(native_name, outward),
         }
-        infer_relation_kind_default(native_name, outward)
     }
 
     fn issue_to_work_item(&self, j: JiraIssue, jira_fields: &[JiraField]) -> WorkItem {
@@ -1458,24 +1454,18 @@ impl GraphPort for JiraAdapter {
             }
             _ => {
                 let jira_link_type = self.link_types.resolve(kind.as_str());
-                // From the source issue Jira shows outwardIssue as the *other*
-                // issue for a forward link, e.g. A blocks B has outwardIssue B.
-                let (outward, inward) = match kind {
-                    RelationKind::BlockedBy | RelationKind::DuplicatedBy => (from, to),
-                    RelationKind::Custom(s)
-                        if matches!(
-                            s.trim().to_ascii_lowercase().as_str(),
-                            "required"
-                                | "blocked-by"
-                                | "blocked_by"
-                                | "duplicated-by"
-                                | "duplicated_by"
-                        ) =>
-                    {
-                        (from, to)
-                    }
-                    _ => (to, from),
+                // Jira presents outwardIssue as the other item on a forward
+                // edge. Preserve v2's source-first order for symmetric and
+                // custom links, which can map to directed native types.
+                let forward = match kind {
+                    RelationKind::Blocks | RelationKind::Duplicates => true,
+                    RelationKind::Custom(name) => matches!(
+                        name.parse::<RelationKind>(),
+                        Ok(RelationKind::Blocks | RelationKind::Duplicates)
+                    ),
+                    _ => false,
                 };
+                let (outward, inward) = if forward { (to, from) } else { (from, to) };
                 self.send_json(
                     self.http.agent().post(&self.api_url("/issueLink")),
                     &json!({
@@ -2195,62 +2185,6 @@ fn status_category_to_stage(category_key: Option<&str>, status_name: &str) -> St
 
 fn infer_priority_level(name: &str) -> PriorityLevel {
     PriorityLevel::infer_from_name(name).unwrap_or(PriorityLevel::Normal)
-}
-
-fn invert_link_override(
-    overrides: &HashMap<String, String>,
-    native_name: &str,
-    outward: bool,
-) -> Option<RelationKind> {
-    let (canonical, _) = overrides
-        .iter()
-        .find(|(_, native)| unicode_eq_ignore_case(native, native_name))?;
-    let parsed = canonical.parse::<RelationKind>().ok()?;
-    Some(match parsed {
-        RelationKind::Blocks => {
-            if outward {
-                RelationKind::Blocks
-            } else {
-                RelationKind::BlockedBy
-            }
-        }
-        RelationKind::BlockedBy => {
-            if outward {
-                RelationKind::BlockedBy
-            } else {
-                RelationKind::Blocks
-            }
-        }
-        RelationKind::Duplicates => {
-            if outward {
-                RelationKind::Duplicates
-            } else {
-                RelationKind::DuplicatedBy
-            }
-        }
-        RelationKind::DuplicatedBy => {
-            if outward {
-                RelationKind::DuplicatedBy
-            } else {
-                RelationKind::Duplicates
-            }
-        }
-        RelationKind::ParentOf => {
-            if outward {
-                RelationKind::ParentOf
-            } else {
-                RelationKind::ChildOf
-            }
-        }
-        RelationKind::ChildOf => {
-            if outward {
-                RelationKind::ChildOf
-            } else {
-                RelationKind::ParentOf
-            }
-        }
-        other => other,
-    })
 }
 
 fn infer_relation_kind_default(native_name: &str, outward: bool) -> RelationKind {
@@ -3602,6 +3536,27 @@ mod tests {
             })))
             .unwrap();
         assert_eq!(count, Some(42));
+    }
+
+    #[test]
+    fn mapped_link_readback_uses_the_returned_endpoint_for_direction() {
+        for keys in [vec!["required"], vec!["blocks", "blocked_by"]] {
+            let adapter =
+                JiraAdapter::new("https://example.invalid", "user@example.invalid", "fixture")
+                    .with_link_mappings(
+                        keys.into_iter()
+                            .map(|key| (key.into(), "Needs".into()))
+                            .collect(),
+                    );
+            assert_eq!(
+                adapter.infer_relation_kind("Needs", true),
+                RelationKind::Blocks
+            );
+            assert_eq!(
+                adapter.infer_relation_kind("Needs", false),
+                RelationKind::BlockedBy
+            );
+        }
     }
 
     #[test]

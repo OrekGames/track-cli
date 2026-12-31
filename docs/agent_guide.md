@@ -101,16 +101,11 @@ url = "https://linear.app/your-workspace" # used by `track open`
 **Link type mappings** (optional — override default canonical-to-native name mappings):
 ```toml
 [jira.link_mappings]
-depends = "Requires"
-
-[youtrack.link_mappings]
-depends = "Is required for"
-
-[gitlab.link_mappings]
-depends = "is_blocked_by"
+blocks = "Requires"
+blocked_by = "Requires"
 
 [linear.link_mappings]
-relates = "similar"
+design-related = "similar"
 ```
 
 **Workflow pack** (optional — repo-local query templates that overlay cached built-ins):
@@ -886,12 +881,12 @@ history is a documented follow-up.)
 ```bash
 # YouTrack
 track i link PROJ-1 PROJ-2               # Relates (default)
-track i link PROJ-1 PROJ-2 -t depends    # Depends on
+track i link PROJ-1 PROJ-2 -t blocked_by # PROJ-2 blocks PROJ-1
 track i link PROJ-1 PROJ-2 -t subtask    # Subtask link
 
 # Jira
 track -b j i link PROJ-1 PROJ-2
-track -b j i link PROJ-1 PROJ-2 -t Blocks
+track -b j i link PROJ-1 PROJ-2 -t blocks
 track -b j i link PROJ-1 PROJ-2 -t subtask   # Set parent-child
 
 # GitHub (subtask/parent only)
@@ -901,43 +896,49 @@ track -b gh i link 10 42 -t parent       # Make #10 parent of #42
 # GitLab
 track -b gl i link 42 10 -t subtask     # Make #42 a child of #10
 track -b gl i link 10 42 -t parent      # Make #10 parent of #42
-track -b gl i link PROJ-1 PROJ-2        # relates_to (default)
+track -b gl i link 42 10                # relates_to (default)
 ```
 
-**Built-in link types**: `relates`, `depends`, `required`, `duplicates`, `duplicated-by`, `subtask`, `parent`
+Read links from the source to the target. `A blocks B` and `B blocked_by A`
+describe the same edge. Prefer canonical names in commands and plans.
+To migrate Track 2 scripts, preserve the source and target and translate
+the old type according to the backend.
 
-Unrecognized type names are passed through to the backend as-is, so admin-defined types (e.g., `clones`, `causes`) work without CLI changes.
+| Legacy name | YouTrack and Linear | Jira and GitLab |
+| --- | --- | --- |
+| `depends` | `blocked_by` | `blocks` |
+| `required`, `required-for` | `blocks` | `blocked_by` |
+| `relates` | `relates_to` | `relates_to` |
+| `duplicate` | `duplicates` | `duplicates` |
+| `duplicated-by` | `duplicated_by` | `duplicated_by` |
 
-**Note**: `subtask` and `parent` types use native parent-child APIs on all backends. GitHub only supports subtask/parent link types (no `relates`, `depends`, etc.).
+On all five trackers, `subtask` and `subtask-of` mean `child_of`, while `parent`
+and `parent-of` mean `parent_of`. GitHub supports only these hierarchy kinds.
 
 #### Custom Link Type Mappings
 
-Each backend maps canonical names to native link type names. Override these in config if your instance uses custom or renamed link types:
+Map a canonical or custom name to a native type. A canonical key takes
+precedence over its legacy alias. When both directions use the same native
+type, configure both keys.
 
 ```toml
 [jira.link_mappings]
-depends = "Requires"       # Override default "Blocks"
-duplicates = "Clones"     # Override default "Duplicate"
-
-[youtrack.link_mappings]
-depends = "Is required for"
-
-[gitlab.link_mappings]
-depends = "is_blocked_by"
+blocks = "Requires"
+blocked_by = "Requires"
 
 [linear.link_mappings]
-relates = "similar"
+design-related = "similar"
 ```
 
 Default mappings per backend:
 
 | Canonical | YouTrack | Jira | GitLab | Linear |
 |-----------|----------|------|--------|--------|
-| `relates` | `Relates` | `Relates` | `relates_to` | `related` |
-| `depends` | `Depend` | `Blocks` | `blocks` | target blocks source |
-| `required` | `Depend` | `Blocks` | `is_blocked_by` | source blocks target |
+| `relates_to` | `Relates` | `Relates` | `relates_to` | `related` |
+| `blocks` | `Depend` | `Blocks` | `blocks` | `blocks` |
+| `blocked_by` | `Depend` | `Blocks` | `is_blocked_by` | `blocks` |
 | `duplicates` | `Duplicate` | `Duplicate` | `relates_to` | `duplicate` |
-| `duplicated-by` | `Duplicate` | `Duplicate` | `relates_to` | `duplicate` |
+| `duplicated_by` | `Duplicate` | `Duplicate` | `relates_to` | `duplicate` |
 
 ### Unlink Issues
 
@@ -955,7 +956,7 @@ track -b j i ul PROJ-123 12345
 track -b gl i ul 42 789
 ```
 
-**Note**: GitHub does not support unlinking (it has no formal link system). The link ID comes from the output of `track issue get --full`.
+For a GitHub sub-issue, run `track -b gh issue get PARENT --full` and pass the child relation ID to `track -b gh issue unlink PARENT RELATION_ID`.
 
 ---
 
@@ -1423,7 +1424,7 @@ track i s "project: PROJ #Unresolved" --limit 20  # or --all
 track i new -p PROJ -s "Summary" --priority "Normal"
 track i u PROJ-123 --field "Stage=Done"
 track i cmt PROJ-123 -m "Comment"
-track i link PROJ-1 PROJ-2 -t depends
+track i link PROJ-1 PROJ-2 -t blocked_by
 track i ul PROJ-1 "142-3t/PROJ-2" # Remove a link (use ID from --full)
 track p ls                         # List projects
 
@@ -1471,7 +1472,7 @@ track -b lin i s "project: ORE #Unresolved" --limit 20
 track -b lin i new -p ORE -s "Summary" --field "Project=Track CLI"
 track -b lin i u ORE-123 --state Done
 track -b lin i cmt ORE-123 -m "Comment"
-track -b lin i link ORE-1 ORE-2 -t depends
+track -b lin i link ORE-1 ORE-2 -t blocked_by
 track -b lin p ls                  # List Linear teams
 ```
 

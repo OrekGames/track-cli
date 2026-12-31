@@ -92,7 +92,7 @@ fn fixture(req: &Request) -> Response {
     Response::ok(json!({"data":data}).to_string())
 }
 
-fn mutations(server: &MockHttp) -> Vec<Value> {
+fn mutation_variables(server: &MockHttp) -> Vec<Value> {
     server
         .requests()
         .iter()
@@ -104,7 +104,14 @@ fn mutations(server: &MockHttp) -> Vec<Value> {
                 .trim_start()
                 .starts_with("mutation")
         })
-        .map(|r| r["variables"]["input"].clone())
+        .map(|r| r["variables"].clone())
+        .collect()
+}
+
+fn mutations(server: &MockHttp) -> Vec<Value> {
+    mutation_variables(server)
+        .into_iter()
+        .map(|v| v["input"].clone())
         .collect()
 }
 
@@ -355,6 +362,17 @@ fn check_link(
     to: &str,
     config: Option<&str>,
 ) {
+    check_link_write(
+        name,
+        canonical,
+        config,
+        json!({"input":{
+          "issueId":format!("id-{from}"), "relatedIssueId":format!("id-{to}"), "type":native
+        }}),
+    );
+}
+
+fn check_link_write(name: Option<&str>, canonical: &str, config: Option<&str>, expected: Value) {
     for path in ["direct", "apply", "dry-run"] {
         let dir = temp_dir();
         let server = MockHttp::start(6, fixture);
@@ -393,10 +411,8 @@ fn check_link(
             assert_eq!(result["results"][0]["status"], "linked");
         }
         assert_eq!(
-            mutations(&server),
-            [
-                json!({"issueId":format!("id-{from}"), "relatedIssueId":format!("id-{to}"), "type":native})
-            ],
+            mutation_variables(&server),
+            std::slice::from_ref(&expected),
             "{path} with {name:?}"
         );
     }
@@ -411,7 +427,7 @@ fn dependency_aliases_preserve_v2_direction() {
 
 #[test]
 fn required_alias_preserves_v2_direction() {
-    for name in ["required", " ReQuIrEd "] {
+    for name in ["required", " ReQuIrEd ", "required-for"] {
         check_link(Some(name), "blocks", "blocks", "LAB-1", "LAB-2", None);
     }
 }
@@ -436,6 +452,41 @@ fn canonical_custom_and_omitted_kinds_agree_across_entry_points() {
         None,
     );
     check_link(None, "relates_to", "related", "LAB-1", "LAB-2", None);
+}
+
+#[test]
+fn legacy_duplicate_aliases_preserve_endpoint_order() {
+    check_link(
+        Some("duplicate"),
+        "duplicates",
+        "duplicate",
+        "LAB-1",
+        "LAB-2",
+        None,
+    );
+    check_link(
+        Some("duplicated-by"),
+        "duplicated_by",
+        "duplicate",
+        "LAB-2",
+        "LAB-1",
+        None,
+    );
+}
+
+#[test]
+fn hierarchy_aliases_update_the_correct_child() {
+    for (name, canonical, child, parent) in [
+        ("subtask-of", "child_of", "id-LAB-1", "id-LAB-2"),
+        ("parent-of", "parent_of", "id-LAB-2", "id-LAB-1"),
+    ] {
+        check_link_write(
+            Some(name),
+            canonical,
+            None,
+            json!({"id": child, "input":{"parentId":parent}}),
+        );
+    }
 }
 
 #[test]
