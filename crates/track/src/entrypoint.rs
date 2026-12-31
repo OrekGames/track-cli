@@ -355,12 +355,7 @@ pub fn cli_main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run(
-    cli: Cli,
-    hook_input: Option<&commands::prime::HookInput>,
-    error_cache: &mut Option<crate::adapters::FsMetadataCache>,
-    use_system_certs: &mut bool,
-) -> Result<()> {
+fn output_options(cli: &Cli) -> Result<OutputOpts> {
     if cli.format == CliFormat::Jsonl && matches!(cli.command, Commands::Completions { .. }) {
         return Err(CliError::new(
             CliCode::InvalidInput,
@@ -394,7 +389,16 @@ fn run(
         None
     };
 
-    let output_opts = OutputOpts::new(mode, selection).with_verbose(cli.verbose);
+    Ok(OutputOpts::new(mode, selection).with_verbose(cli.verbose))
+}
+
+fn run(
+    cli: Cli,
+    hook_input: Option<&commands::prime::HookInput>,
+    error_cache: &mut Option<crate::adapters::FsMetadataCache>,
+    use_system_certs: &mut bool,
+) -> Result<()> {
+    let output_opts = output_options(&cli)?;
     let presenter = Presenter::new(&output_opts);
 
     // ------------------------------------------------------------------------
@@ -669,6 +673,11 @@ fn dispatch_online(
         }
     }
 }
+
+// Exercise the private dispatcher without adding a backend selector or API.
+#[cfg(test)]
+#[path = "../tests/contracts/mod.rs"]
+mod contracts;
 
 #[cfg(test)]
 mod tests {

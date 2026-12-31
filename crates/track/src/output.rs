@@ -68,11 +68,38 @@ impl OutputOpts {
 #[derive(Debug, Clone, Copy)]
 pub struct Presenter<'a> {
     opts: &'a OutputOpts,
+    #[cfg(test)]
+    capture: Option<&'a std::fs::File>,
 }
 
 impl<'a> Presenter<'a> {
     pub const fn new(opts: &'a OutputOpts) -> Self {
-        Self { opts }
+        Self {
+            opts,
+            #[cfg(test)]
+            capture: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recording(opts: &'a OutputOpts, file: &'a std::fs::File) -> Self {
+        Self {
+            opts,
+            capture: Some(file),
+        }
+    }
+
+    /// Each stream holds a single lock. Tests can record a command's own
+    /// output without redirecting stdout for concurrent commands.
+    pub(crate) fn writer(&self) -> BufWriter<impl Write + '_> {
+        #[cfg(not(test))]
+        let sink = std::io::stdout().lock();
+        #[cfg(test)]
+        let sink: Box<dyn Write + '_> = match self.capture {
+            Some(file) => Box::new(file),
+            None => Box::new(std::io::stdout().lock()),
+        };
+        BufWriter::new(sink)
     }
 
     pub const fn opts(&self) -> &'a OutputOpts {
@@ -89,8 +116,7 @@ impl<'a> Presenter<'a> {
 
     /// Write `value` as compact JSONL, applying `--select` when set.
     pub fn render_json<T: Serialize + ?Sized>(&self, value: &T) -> anyhow::Result<()> {
-        let stdout = std::io::stdout();
-        let mut writer = BufWriter::new(stdout.lock());
+        let mut writer = self.writer();
         self.write_json_value(&mut writer, value)?;
         writer.flush()?;
         Ok(())
@@ -165,8 +191,7 @@ impl<'a> Presenter<'a> {
         match self.opts.mode {
             RenderMode::Jsonl => self.render_json(items),
             RenderMode::Text => {
-                let stdout = std::io::stdout();
-                let mut writer = BufWriter::new(stdout.lock());
+                let mut writer = self.writer();
                 if let Some(header) = T::list_header().filter(|_| !items.is_empty()) {
                     writeln!(writer, "{header}")?;
                 }
@@ -184,8 +209,7 @@ impl<'a> Presenter<'a> {
         match self.opts.mode {
             RenderMode::Jsonl => self.render_json(items),
             RenderMode::Text => {
-                let stdout = std::io::stdout();
-                let mut writer = BufWriter::new(stdout.lock());
+                let mut writer = self.writer();
                 if let Some(header) = T::list_header().filter(|_| !items.is_empty()) {
                     writeln!(writer, "{header}")?;
                 }
@@ -201,8 +225,7 @@ impl<'a> Presenter<'a> {
 
     /// Write plain text + trailing newline via a buffered `StdoutLock`.
     pub fn render_text(&self, text: &str) -> anyhow::Result<()> {
-        let stdout = std::io::stdout();
-        let mut writer = BufWriter::new(stdout.lock());
+        let mut writer = self.writer();
         writeln!(writer, "{}", text.trim_end_matches('\n'))?;
         writer.flush()?;
         Ok(())

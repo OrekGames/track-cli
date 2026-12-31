@@ -1,7 +1,7 @@
 //! `track issue inspect` — thin CLI adapter over [`crate::app::WorkItemService::inspect_stream`].
 
 use std::collections::HashSet;
-use std::io::{BufWriter, Read, Write};
+use std::io::{Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
@@ -90,8 +90,7 @@ pub fn handle_inspect(
     };
 
     if presenter.is_json() {
-        let stdout = std::io::stdout();
-        let mut writer = BufWriter::new(stdout.lock());
+        let mut writer = presenter.writer();
         let mut write_err: Option<anyhow::Error> = None;
         let mut first_error: Option<InspectError> = None;
         let mut saw_any = false;
