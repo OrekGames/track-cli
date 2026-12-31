@@ -14,7 +14,7 @@ path = "src/lib.rs"
 
 [features]
 default = ["mock"]
-mock = []
+mock = ["dep:thiserror"]
 
 [dependencies]
 track-core = { path = "../track-core" }
@@ -23,7 +23,7 @@ clap_complete = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 indexmap = { workspace = true }
-thiserror = { workspace = true }
+thiserror = { workspace = true, optional = true }
 anyhow = { workspace = true }
 directories = { workspace = true }
 chrono = { workspace = true }
@@ -39,8 +39,7 @@ urlencoding = "2.1"
 track-core = { path = "../track-core", features = ["test-support"] }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
-serial_test = "4"
 rcgen = { workspace = true }
 rustls = { workspace = true }
 webpki-roots = { workspace = true }
-tempfile = "3.27.0"
+tempfile = { workspace = true }

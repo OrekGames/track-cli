@@ -21,7 +21,7 @@ colored = "3.1.1"
 
 # Configuration
 directories = "6.0.0"
-toml = "0.8"
+toml = "1.2"
 open = "5.3"
 
 # Error handling
@@ -37,6 +37,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "1"
 assert_cmd = "2.0"
 predicates = "3.1"
+tempfile = "3.27"
 
 [profile.release]
 lto = "thin"
