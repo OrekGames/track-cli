@@ -2,6 +2,7 @@
 //! unit tests, so it can exercise private dispatch without a production switch.
 
 mod driver;
+mod kiln;
 mod recording;
 mod suite;
 
@@ -132,5 +133,5 @@ trait Probe: Backend {
 // Register future test adapters here. Neither the driver nor suite needs to
 // know how a fixture represents its native data.
 fn fixtures() -> impl Iterator<Item = Contract> {
-    [recording::CONTRACT].into_iter()
+    [recording::CONTRACT, kiln::CONTRACT].into_iter()
 }
