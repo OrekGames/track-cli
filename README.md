@@ -1054,7 +1054,14 @@ Additional notes:
 
 ## Architecture
 
-`track-cli` v3.0 uses a 2-crate hexagonal workspace:
+Track defines what an issue, transition, or relationship means. Each adapter translates
+between that model and a tracker's API. The CLI parses input and presents the result.
+
+The [architecture guide](docs/architecture.md) explains these boundaries and the proposed
+extraction of `track-core`. The [implementation plan](docs/design/531-architecture-implementation.md)
+separates fixes for PR #531 from the follow-up crate changes.
+
+The current workspace has two crates.
 
 ```
 crates/
@@ -1063,7 +1070,7 @@ crates/
 ```
 
 - **`crates/track/src/domain/`**: Canonical `WorkItem`, `ProjectSchema`, `FilterSpec`, `DeclarativePlan` (`v3`), and errors
-- **`crates/track/src/ports/`**: Narrow capability-driven ports (`CorePort`, `DeletablePort`, `GraphPort`, `KnowledgePort`, `HistoryPort`, `AttachmentPort`, `BatchPort`, `LabelWritePort`, `SchemaAdminPort`, `MetadataCachePort`)
+- **`crates/track/src/ports/`** defines `Backend`, `CorePort`, optional capabilities such as `GraphPort` and `KnowledgePort`, and `MetadataCachePort`.
 - **`crates/track/src/app/`**: Transport-free application services (`WorkItemService`, `SearchService`, `PlanApplyService`, `ContextPackService`, `DiagnosticService`, `SchemaLookup`)
 - **`crates/track/src/adapters/`**: `youtrack`, `jira`, `github` (`git` CLI wiki), `gitlab`, `linear`, `cache_fs` (2-file flat JSON `v4`), `tls`, `http`, and feature-gated `mock` (`TRACK_MOCK_DIR`)
 - **`crates/agent-harness/`**: `track-agent` binary (`run`, `run-all`, `list`, `show`, `evaluate`, `evaluate-all`, `status`, `clear`, `clear-all`)
@@ -1097,12 +1104,12 @@ cargo run -- PROJ-123
 
 ## Adding a Backend
 
-1. Create `crates/track/src/adapters/<backend>/`
-2. Implement `CorePort` (and only the optional capability ports the backend genuinely supports) from `crate::ports`
-3. Convert backend payloads into canonical `crate::domain` types (`WorkItem`, `ProjectSchema`, etc.)
-4. Register in `crates/track/src/cli.rs`, `config.rs`, and `commands/mod.rs`
-5. Add unit tests using the synchronous `MockHttp` test helper
-6. Update `agent-skills/references/` and documentation
+1. Create `crates/track/src/adapters/<backend>/`.
+2. Implement `CorePort` and `Backend` from `crate::ports`. Expose only supported optional ports.
+3. Map native payloads to canonical types and describe workflow defaults and field support through schemas and capabilities.
+4. Register the adapter in `crates/track/src/` through `adapters/mod.rs`, `cli.rs`, `config.rs`, `commands/init.rs` and `commands/mod.rs`.
+5. Test the [backend contract](docs/architecture.md#adding-a-backend) with fixtures or `MockHttp`. Compare direct commands and equivalent plans.
+6. Update `agent-skills/references/` and documentation.
 
 ## For AI Agents
 
