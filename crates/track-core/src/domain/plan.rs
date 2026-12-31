@@ -29,7 +29,7 @@ impl DeclarativePlan {
     /// For graphs with their own aliases, project just the original spellings
     /// from the same bytes *after* strict typed parsing has checked every field.
     /// Never round-trip a JSON object map, which would hide duplicate keys.
-    pub fn resolve_link_inputs(
+    pub(crate) fn resolve_link_inputs(
         &mut self,
         raw_bytes: &[u8],
         aliases: &[(&str, RelationKind)],

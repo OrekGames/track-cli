@@ -127,13 +127,13 @@ impl<'a> AppContext<'a> {
     }
 
     /// Derive a context copy overriding `validation_mode` while sharing the
-    /// in-run [`LookupMemo`], `max_results`, and `schema_ttl`.
+    /// in-run lookup cache, `max_results`, and `schema_ttl`.
     pub fn clone_with_validation_mode(&self, mode: ValidationMode) -> Self {
         self.clone_with_defaults(self.default_project.clone(), mode)
     }
 
     /// Derive a context copy overriding `default_project` and `validation_mode`
-    /// while sharing the in-run [`LookupMemo`], `max_results`, and `schema_ttl`.
+    /// while sharing the in-run lookup cache, `max_results`, and `schema_ttl`.
     pub fn clone_with_defaults(
         &self,
         default_project: Option<String>,

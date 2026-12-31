@@ -516,69 +516,6 @@ fn consume_project_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapters::cache_fs::InMemoryMetadataCache;
-
-    #[test]
-    fn prime_offline_distinguishes_missing_and_scope_mismatch_without_duplicate_warnings() {
-        let missing_cache = InMemoryMetadataCache::new("jira", "https://a.atlassian.net");
-        let prime_missing = ContextPackService::build_prime_offline(
-            Some(&missing_cache),
-            "jira",
-            "https://a.atlassian.net",
-            Some("PROJ"),
-            TemplateSources::default(),
-            &PrimeOpts::default(),
-        );
-        assert_eq!(prime_missing.cache_status, PrimeCacheStatus::Missing);
-        assert!(prime_missing.warnings.is_empty());
-
-        // Pre-existing snapshot on disk for another backend/scope -> triggers ScopeMismatch diagnostic
-        let dir = tempfile::tempdir().unwrap();
-        let foreign_cache = crate::adapters::cache_fs::FsMetadataCache::from_dir(
-            dir.path(),
-            "youtrack",
-            "https://other.yt.com",
-        );
-        foreign_cache
-            .save_snapshot(
-                &CacheSnapshot {
-                    version: CACHE_VERSION,
-                    updated_at: Utc::now(),
-                    backend: "youtrack".into(),
-                    base_url: "https://other.yt.com".into(),
-                    scope: "https://other.yt.com".into(),
-                    default_project: None,
-                    current_user: None,
-                    projects: vec![],
-                    schemas: BTreeMap::new(),
-                    labels: vec![],
-                    link_types: vec![],
-                    docs: vec![],
-                },
-                false,
-            )
-            .unwrap();
-        let jira_cache = crate::adapters::cache_fs::FsMetadataCache::from_dir(
-            dir.path(),
-            "jira",
-            "https://a.atlassian.net",
-        );
-        let prime_mismatch = ContextPackService::build_prime_offline(
-            Some(&jira_cache),
-            "jira",
-            "https://a.atlassian.net",
-            Some("PROJ"),
-            TemplateSources::default(),
-            &PrimeOpts::default(),
-        );
-        assert_eq!(
-            prime_mismatch.cache_status,
-            PrimeCacheStatus::ScopeMismatch {
-                found_backend: "youtrack".into()
-            }
-        );
-        assert!(prime_mismatch.warnings.is_empty());
-    }
 
     #[test]
     fn prime_truncates_max_values_zero_and_marks_non_exhaustive() {

@@ -36,6 +36,7 @@ pulldown-cmark = { workspace = true }
 urlencoding = "2.1"
 
 [dev-dependencies]
+track-core = { path = "../track-core", features = ["test-support"] }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
 serial_test = "4"

@@ -112,6 +112,17 @@ pub struct CacheRuntime {
     pub recent_items: Vec<RecentItemEntry>,
 }
 
+impl CacheRuntime {
+    /// Update the bounded most-recently-used list, replacing any prior entry.
+    pub fn record_recent(&mut self, item: &WorkItem, accessed_at: DateTime<Utc>) {
+        let entry = RecentItemEntry::from_item(item, accessed_at);
+        self.recent_items
+            .retain(|prior| !unicode_eq_ignore_case(&prior.key, &entry.key));
+        self.recent_items.insert(0, entry);
+        self.recent_items.truncate(MAX_RECENT_ITEMS);
+    }
+}
+
 /// Outcome of loading `snapshot.json`, preserving diagnostic distinctions for `track prime`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]

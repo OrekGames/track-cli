@@ -76,7 +76,7 @@ impl IssuePolicy {
         )
     }
 
-    pub fn check_create_fields<A>(
+    pub(crate) fn check_create_fields<A>(
         &self,
         kind: Option<&str>,
         priority: Option<&str>,
@@ -93,7 +93,7 @@ impl IssuePolicy {
         )
     }
 
-    pub fn check_patch_fields<A>(
+    pub(crate) fn check_patch_fields<A>(
         &self,
         kind: &Patch<String>,
         priority: &Patch<String>,

@@ -1156,7 +1156,7 @@ fn load_resume_journal(
 #[cfg(test)]
 mod unit_tests {
     use super::*;
-    use crate::adapters::cache_fs::InMemoryMetadataCache;
+    use crate::test_support::InMemoryMetadataCache;
     use chrono::Utc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1834,88 +1834,5 @@ mod unit_tests {
                 .unwrap()
                 .contains("Unknown field 'UnknownField'")
         );
-    }
-}
-
-#[cfg(all(test, feature = "mock"))]
-mod tests {
-    use super::*;
-    use crate::adapters::cache_fs::InMemoryMetadataCache;
-    use crate::adapters::mock::MockBackend;
-    use tempfile::TempDir;
-
-    #[test]
-    fn preflight_blocks_delete_without_allow_delete_and_unsupported_capabilities() {
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("responses")).unwrap();
-        std::fs::write(
-            dir.path().join("manifest.toml"),
-            r#"
-[capabilities]
-deletable_items = false
-"#,
-        )
-        .unwrap();
-
-        let backend = MockBackend::new_without_logging(dir.path()).unwrap();
-        let cache = InMemoryMetadataCache::new("mock", "mock:test");
-        let ctx = AppContext::new(&backend, &cache, "mock", "https://mock.local", "mock:test");
-        let svc = ctx.plan();
-
-        let raw = br#"{
-            "version": 3,
-            "operations": [{ "op": "delete_item", "item": "PROJ-1" }]
-        }"#;
-
-        let out = svc
-            .execute(
-                raw,
-                &PlanExecOpts {
-                    allow_delete: false,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert!(!out.success);
-        assert!(
-            out.results[0]
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("--allow-delete")
-        );
-
-        let out2 = svc
-            .execute(
-                raw,
-                &PlanExecOpts {
-                    allow_delete: true,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert!(!out2.success);
-        assert!(
-            out2.results[0]
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("does not support deleting")
-        );
-    }
-
-    #[test]
-    fn ref_order_validation_rejects_forward_reference() {
-        let raw = br#"{
-            "version": 3,
-            "operations": [
-                { "op": "comment", "item": "$epic", "body": "early" },
-                { "ref": "epic", "op": "create_item", "project": "PROJ", "title": "Epic" }
-            ]
-        }"#;
-        let plan = PlanApplyService::parse_plan(raw).unwrap();
-        let err = PlanApplyService::validate_ref_order(&plan).unwrap_err();
-        assert_eq!(err.0, 0);
-        assert!(err.2.contains("$epic"));
     }
 }

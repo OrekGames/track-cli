@@ -27,6 +27,22 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+  core:
+    name: Portable core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test the core independently
+        run: cargo test --locked -p track-core
+      - name: Check for host dependencies in the core
+        run: |
+          cargo tree --locked -p track-core --edges normal --prefix none > "$RUNNER_TEMP/core-tree"
+          cat "$RUNNER_TEMP/core-tree"
+          if grep -Eq '^(track|agent-harness|clap|clap_builder|ureq|rustls|native-tls|reqwest|git2) v' "$RUNNER_TEMP/core-tree"; then
+            echo "::error::Keep CLI, transport and host dependencies in track."
+            exit 1
+          fi
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest

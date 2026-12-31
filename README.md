@@ -1119,23 +1119,29 @@ cache version 4 in `.tracker-cache/<backend>/snapshot.json` and `runtime.json`.
 Track defines what an issue, transition, or relationship means. Each adapter translates
 between that model and a tracker's API. The CLI parses input and presents the result.
 
-The [architecture guide](docs/architecture.md) explains these boundaries and the proposed
-extraction of `track-core`. The [implementation plan](docs/design/531-architecture-implementation.md)
-separates fixes for PR #531 from the follow-up crate changes.
+The [architecture guide](docs/architecture.md) describes where each decision belongs.
+The [implementation plan](docs/design/531-architecture-implementation.md) tracks
+the migration and its validation.
 
-The current workspace has two crates.
-
-```
+```text
 crates/
-├── track/          # Hexagonal CLI binary + library (domain, ports, app, adapters, commands)
-└── agent-harness/  # AI agent runner & offline scenario evaluation (track-agent)
+├── track-core/     # Domain, ports and application services
+├── track/          # CLI, configuration, presentation and adapters
+└── agent-harness/  # Offline scenario evaluation and the track-agent binary
 ```
 
-- **`crates/track/src/domain/`**: Canonical `WorkItem`, `ProjectSchema`, `FilterSpec`, `DeclarativePlan` (`v3`), and errors
-- **`crates/track/src/ports/`** defines `Backend`, `CorePort`, optional capabilities such as `GraphPort` and `KnowledgePort`, and `MetadataCachePort`.
-- **`crates/track/src/app/`**: Transport-free application services (`WorkItemService`, `SearchService`, `PlanApplyService`, `ContextPackService`, `DiagnosticService`, `SchemaLookup`)
-- **`crates/track/src/adapters/`**: `youtrack`, `jira`, `github` (`git` CLI wiki), `gitlab`, `linear`, `cache_fs` (2-file flat JSON `v4`), `tls`, `http`, and feature-gated `mock` (`TRACK_MOCK_DIR`)
-- **`crates/agent-harness/`**: `track-agent` binary (`run`, `run-all`, `list`, `show`, `evaluate`, `evaluate-all`, `status`, `clear`, `clear-all`)
+- [Domain](crates/track-core/src/domain/) defines `WorkItem`, `ProjectSchema`,
+  `FilterSpec`, version 3 plans and errors.
+- [Ports](crates/track-core/src/ports/) define backend capabilities, issue policies
+  and the metadata and journal storage interfaces.
+- [Application services](crates/track-core/src/app/) prepare writes, validate queries,
+  resolve transitions and execute plans. Both direct commands and plans use them.
+- [Adapters](crates/track/src/adapters/) provide the five tracker integrations,
+  filesystem storage, HTTP and TLS, and the feature-gated mock backend.
+
+The `track` library re-exports `track_core::{app, domain, ports}` under the
+original `track::app`, `track::domain` and `track::ports` paths. The release
+binary builds without the mock backend.
 
 ## Development
 
@@ -1143,8 +1149,9 @@ crates/
 # Build (release without mock backend)
 cargo build --release --no-default-features --package track
 
-# Test (unit + mock integration tests)
-cargo test --workspace
+# Test the core independently, then the complete workspace
+cargo test --locked -p track-core
+cargo test --locked --workspace --all-features
 
 # Test track library with / without default mock feature
 cargo test --package track --lib
@@ -1153,12 +1160,13 @@ cargo test --package track --lib --no-default-features
 # Test agent-harness evaluator and CLI
 cargo test --package agent-harness
 
-# Run live integration tests (requires .track.toml with valid credentials)
-cargo test --package track --test youtrack_integration_tests -- --ignored
-cargo test --package track --test jira_integration_tests -- --ignored
-cargo test --package track --test github_integration_tests -- --ignored
-cargo test --package track --test gitlab_integration_tests -- --ignored
-cargo test --package track --test linear_integration_tests -- --ignored
+# List live tests. Review the target and cleanup behavior before running a case.
+# Run one reviewed test with -- --ignored --exact TEST_NAME and an isolated config.
+cargo test --package track --test youtrack_integration_tests -- --ignored --list
+cargo test --package track --test jira_integration_tests -- --ignored --list
+cargo test --package track --test github_integration_tests -- --ignored --list
+cargo test --package track --test gitlab_integration_tests -- --ignored --list
+cargo test --package track --test linear_integration_tests -- --ignored --list
 
 # Run without installing
 cargo run -- PROJ-123

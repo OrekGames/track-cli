@@ -1421,7 +1421,7 @@ fn verify_post_write_update(
 #[cfg(test)]
 mod unit_tests {
     use super::*;
-    use crate::adapters::cache_fs::InMemoryMetadataCache;
+    use crate::test_support::InMemoryMetadataCache;
     use std::sync::Mutex;
 
     struct PatchCaptureBackend {
@@ -1649,92 +1649,5 @@ mod unit_tests {
         assert!(warnings.iter().any(|w| w.contains("in_progress")));
         assert!(warnings.iter().any(|w| w.contains("clearing priority")));
         assert!(warnings.iter().any(|w| w.contains("Severity")));
-    }
-}
-
-#[cfg(all(test, feature = "mock"))]
-mod tests {
-    use super::*;
-    use crate::adapters::cache_fs::InMemoryMetadataCache;
-    use crate::adapters::mock::MockBackend;
-    use tempfile::TempDir;
-
-    #[test]
-    fn update_and_transition_runs_transition_before_patch() {
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("responses")).unwrap();
-        let item_json = serde_json::json!({
-            "id": "1",
-            "key": "PROJ-1",
-            "project": { "id": "p1", "key": "PROJ", "name": "Core" },
-            "kind": "Task",
-            "milestone": null,
-            "title": "Updated",
-            "body": null,
-            "body_lossy": false,
-            "status": { "name": "Done", "stage": "done" },
-            "priority": null,
-            "assignees": [],
-            "labels": [],
-            "parent_key": null,
-            "attributes": {},
-            "url": null,
-            "version": "v2",
-            "created_at": "2026-05-01T10:00:00Z",
-            "updated_at": "2026-05-01T10:00:00Z",
-            "resolved_at": null
-        });
-        std::fs::write(
-            dir.path().join("responses/item.json"),
-            item_json.to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("manifest.toml"),
-            r#"
-[[responses]]
-method = "transition_item"
-file = "item.json"
-
-[[responses]]
-method = "patch_item"
-file = "item.json"
-"#,
-        )
-        .unwrap();
-
-        let backend = MockBackend::new(dir.path()).unwrap();
-        let cache = InMemoryMetadataCache::new("mock", "mock:test");
-        let ctx = AppContext::new(&backend, &cache, "mock", "https://mock.local", "mock:test")
-            .with_validation_mode(ValidationMode::Off);
-
-        let patch = WorkItemPatchDraft {
-            title: Some("Updated".into()),
-            ..Default::default()
-        };
-        let transition = TransitionDraft {
-            target: TransitionTarget::Stage {
-                stage: StageCategory::Done,
-            },
-            transition_attributes: BTreeMap::new(),
-            comment: None,
-            expected_version: None,
-        };
-
-        let summary = ctx
-            .items()
-            .update_and_transition(
-                &["PROJ-1".into()],
-                Some(&patch),
-                Some(&transition),
-                ExecMode::Execute,
-            )
-            .unwrap();
-        assert_eq!(summary.succeeded, 1);
-        assert_eq!(summary.failed, 0);
-
-        let calls = backend.read_call_log().unwrap();
-        let methods: Vec<&str> = calls.iter().map(|c| c.method.as_str()).collect();
-        assert_eq!(methods, vec!["transition_item", "patch_item"]);
     }
 }

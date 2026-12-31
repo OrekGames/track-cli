@@ -1,6 +1,6 @@
 //! Outbound adapters for `track-cli` v3.0.
 //!
-//! Shared infrastructure lives in [`tls`], [`http`], and [`cache_fs`].
+//! Shared infrastructure lives in [`tls`], `http`, and `cache_fs`.
 
 use crate::domain::RelationKind;
 

@@ -834,7 +834,7 @@ fn coerce_one_attribute(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapters::cache_fs::InMemoryMetadataCache;
+    use crate::test_support::InMemoryMetadataCache;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct StubBackend {

@@ -40,7 +40,7 @@ pub struct TemplateSources<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TemplateSource {
+pub enum TemplateSource {
     Pack { shadows_builtin: bool },
     Server,
     Builtin,
@@ -76,7 +76,7 @@ impl<'a> TemplateSources<'a> {
 
     /// First definition wins within and across pack, cached server and default
     /// tiers. Retain the source for discovery and for built-in-only adaptation.
-    pub(crate) fn entries(
+    pub fn entries(
         self,
         snap: Option<&CacheSnapshot>,
         project: Option<&str>,
@@ -107,7 +107,7 @@ impl<'a> TemplateSources<'a> {
             .collect()
     }
 
-    pub(crate) fn definitions(
+    pub fn definitions(
         self,
         snap: Option<&CacheSnapshot>,
         project: Option<&str>,
@@ -593,7 +593,7 @@ fn expand_project_placeholder(raw: &str, project: Option<&str>) -> DomainResult<
 #[cfg(test)]
 mod unit_tests {
     use super::*;
-    use crate::adapters::cache_fs::InMemoryMetadataCache;
+    use crate::test_support::InMemoryMetadataCache;
     use std::sync::Mutex;
 
     struct PagingStubBackend {
@@ -819,70 +819,5 @@ mod unit_tests {
             .collect();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].description, "first");
-    }
-}
-
-#[cfg(all(test, feature = "mock"))]
-mod tests {
-    use super::*;
-    use crate::adapters::cache_fs::InMemoryMetadataCache;
-    use crate::adapters::mock::MockBackend;
-    use tempfile::TempDir;
-
-    fn mock_dir_with_empty_search() -> TempDir {
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("responses")).unwrap();
-        std::fs::write(dir.path().join("responses/items.json"), "[]").unwrap();
-        std::fs::write(
-            dir.path().join("manifest.toml"),
-            r#"
-[[responses]]
-method = "search_items"
-file = "items.json"
-"#,
-        )
-        .unwrap();
-        dir
-    }
-
-    #[test]
-    fn workflow_pack_overrides_builtin_template_and_caps_reject_ready_dag() {
-        let dir = mock_dir_with_empty_search();
-        let backend = MockBackend::new_without_logging(dir.path()).unwrap();
-        let cache = InMemoryMetadataCache::new("mock", "mock:test");
-
-        let custom = vec![WorkflowQueryDef {
-            name: "unresolved".into(),
-            description: "Custom team unresolved".into(),
-            query: QueryInput::Native {
-                query: "custom:unresolved".into(),
-                project: None,
-            },
-        }];
-
-        let ctx = AppContext::new(&backend, &cache, "mock", "https://mock.local", "mock:test")
-            .with_default_project(Some("PROJ".into()))
-            .with_workflow_pack(Some(custom));
-
-        let svc = ctx.search();
-        let resolved = svc
-            .resolve_query(None, Some("unresolved"), None, None)
-            .unwrap();
-        assert_eq!(
-            resolved,
-            QueryInput::Native {
-                query: "custom:unresolved".into(),
-                project: Some("PROJ".into()),
-            }
-        );
-
-        let unsupported = QueryInput::Filter(Box::new(FilterSpec {
-            is_ready: Some(true),
-            ..Default::default()
-        }));
-        assert!(matches!(
-            svc.search(&unsupported, PagingMode::Single(PageReq::new(10))),
-            Err(DomainError::UnsupportedFilter(_))
-        ));
     }
 }

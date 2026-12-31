@@ -4,26 +4,23 @@ Track owns the meaning of an issue. A caller can ask to start work, clear a fiel
 link two issues without knowing how a particular tracker represents those operations.
 Equivalent commands and plans must produce the same change on the same project.
 
-**Status.** This is the target design for v3. Today [the workspace](../Cargo.toml)
-contains `track` and `agent-harness`. The domain, ports and application services are
-[modules in `track`](../crates/track/src/lib.rs). Some provider rules still live in shared
-code. The [implementation plan](design/531-architecture-implementation.md) covers
-those gaps, the release checks and the extraction of `track-core`.
+The [workspace](../Cargo.toml) enforces the boundary between the portable core
+and the host. The [implementation plan](design/531-architecture-implementation.md)
+records how to check the boundary and verify compatibility.
 
 ## Dependency direction
 
-Each arrow below means “has a Cargo dependency on”. The bottom row is the target.
+Each arrow represents a Cargo dependency.
 
 ```text
-Today    agent-harness ──► track [CLI, adapters, app, ports, domain]
-Target   agent-harness ──► track [CLI, adapters] ──► track-core [app, ports, domain]
+agent-harness ──► track [CLI, adapters] ──► track-core [app, ports, domain]
 ```
 
 At runtime the CLI selects an adapter, builds an `AppContext` and calls a service.
 The service calls the injected implementation through a port. The core defines the
 port, so it can be compiled and tested without a concrete tracker.
 
-| Responsibility | Owner in the target design | Examples |
+| Responsibility | Owner | Examples |
 | --- | --- | --- |
 | Define portable data and invariants | `track_core::domain` | `WorkItem`, `ProjectSchema`, `Patch<T>`, `RelationKind`, `DomainError` |
 | Define what integrations can do | `track_core::ports` | `Backend`, `CorePort`, optional ports, capabilities, storage interfaces |
@@ -35,8 +32,8 @@ port, so it can be compiled and tested without a concrete tracker.
 
 Keep the provider adapters in `track` while they share HTTP, TLS and test infrastructure.
 A separate crate per adapter becomes useful if providers need independent dependencies,
-builds or distribution. Preserve the `track::domain`, `track::ports` and `track::app`
-import paths through re-exports as modules move.
+builds or distribution. [Host re-exports](../crates/track/src/lib.rs)
+preserve the `track::domain`, `track::ports` and `track::app` import paths.
 
 ## Canonical model
 
@@ -78,6 +75,17 @@ original name and the same normalized stage in either project.
   edits, selecting a default status and merging workflow packs, cached server
   templates and defaults in that order. Keep the same rules across entry points.
 
+## How provider policies enter the core
+
+| Decision | Contract |
+| --- | --- |
+| Named assignments | `Backend::issue_policy` supplies aliases, write restrictions and assignment cardinality. The service resolves actual field names with `ProjectSchema` and rejects duplicate destinations, including a set and a clear of the same field. |
+| Workflow | Native fields take precedence over workflow aliases when the adapter supports named states. The same primary field is used for transitions and history. Secondary state edits are attribute patches. |
+| Write preparation | `Backend::canonical_priority` normalizes values before validation. `check_assignee_count` and `validate_patch_target` can consult native metadata before a transition. Services retain the prepared patch for execution and verification. |
+| Relationship direction | `GraphPort::relation_aliases` supplies historical spellings. The resolved kind must be advertised in `Capabilities::relation_kinds` or be custom on a graph that accepts custom names. |
+| Search | `FilterCaps` separates filtering from sorting. `Backend::native_query_warnings` provides diagnostics for the presenter. `TemplateSources` combines a workflow pack, cached templates and adapter defaults, in that order. Both offline registration and the online adapter use the same overrides. |
+| Persistence | The host binds a specific path to `FsResumeJournal`. The plan service accepts an optional `ResumeJournalPort` and owns checkpoint order and validation. |
+
 ## One operation through two entry points
 
 These requests have the same intent on any tracker that supports blocking links.
@@ -117,7 +125,7 @@ in new [plans](../agent-skills/references/apply.md).
 ## Persistence and recovery
 
 Services decide **what** to checkpoint. Host adapters handle paths, permissions and
-atomic writes. Follow the existing `MetadataCachePort` pattern for the resume journal.
+atomic writes. Use `ResumeJournalPort` for the journal and `MetadataCachePort` for cache data.
 Keep disposable metadata separate from execution records.
 
 Bind a resume journal to the plan version and original bytes. Save the new key

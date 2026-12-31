@@ -1,5 +1,4 @@
-//! 2-file flat JSON metadata cache (`snapshot.json` + `runtime.json`) and
-//! an in-memory test implementation of [`MetadataCachePort`].
+//! 2-file flat JSON metadata cache (`snapshot.json` + `runtime.json`).
 //!
 //! Layout under `<cache_root>/<backend_name>/`:
 //! - `snapshot.json`: projects, schemas, labels, link types, docs, current user
@@ -7,16 +6,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::RwLock;
 
 use chrono::Utc;
 
 use crate::domain::error::{DomainError, DomainResult};
 use crate::domain::item::WorkItem;
 use crate::ports::cache::{
-    CACHE_VERSION, CacheRuntime, CacheSnapshot, MAX_RECENT_ITEMS, MetadataCachePort,
-    RecentItemEntry, SnapshotLoad,
+    CACHE_VERSION, CacheRuntime, CacheSnapshot, MetadataCachePort, SnapshotLoad,
 };
 
 pub const SNAPSHOT_FILE: &str = "snapshot.json";
@@ -207,105 +203,9 @@ impl MetadataCachePort for FsMetadataCache {
 
     fn record_recent_item(&self, item: &WorkItem) -> DomainResult<()> {
         let mut runtime = self.load_runtime_or_default();
-        push_recent_item(&mut runtime, item);
+        runtime.record_recent(item, Utc::now());
         self.save_runtime(&runtime)
     }
-}
-
-/// In-memory [`MetadataCachePort`] for fast unit tests.
-#[cfg(test)]
-#[derive(Debug)]
-pub struct InMemoryMetadataCache {
-    dir: PathBuf,
-    backend: String,
-    scope: String,
-    snapshot: RwLock<Option<CacheSnapshot>>,
-    runtime: RwLock<Option<CacheRuntime>>,
-}
-
-#[cfg(test)]
-impl InMemoryMetadataCache {
-    pub fn new(backend: impl Into<String>, scope: impl Into<String>) -> Self {
-        let backend = backend.into();
-        Self {
-            dir: PathBuf::from(format!("<memory>/{backend}")),
-            backend,
-            scope: scope.into(),
-            snapshot: RwLock::new(None),
-            runtime: RwLock::new(None),
-        }
-    }
-}
-
-#[cfg(test)]
-impl MetadataCachePort for InMemoryMetadataCache {
-    fn cache_dir(&self) -> &Path {
-        &self.dir
-    }
-
-    fn load_snapshot(&self) -> DomainResult<SnapshotLoad> {
-        let guard = self.snapshot.read().unwrap();
-        let Some(snapshot) = guard.as_ref() else {
-            return Ok(SnapshotLoad::Missing);
-        };
-        if snapshot.version != CACHE_VERSION {
-            return Ok(SnapshotLoad::IncompatibleVersion);
-        }
-        if !snapshot.backend.eq_ignore_ascii_case(&self.backend) || snapshot.scope != self.scope {
-            return Ok(SnapshotLoad::ScopeMismatch {
-                found_backend: snapshot.backend.clone(),
-            });
-        }
-        Ok(SnapshotLoad::Usable(snapshot.clone()))
-    }
-
-    fn save_snapshot(&self, snapshot: &CacheSnapshot, _sync_fs: bool) -> DomainResult<()> {
-        let mut to_store = snapshot.clone();
-        to_store.version = CACHE_VERSION;
-        to_store.backend = self.backend.clone();
-        to_store.scope = self.scope.clone();
-        *self.snapshot.write().unwrap() = Some(to_store);
-        Ok(())
-    }
-
-    fn load_runtime(&self) -> DomainResult<Option<CacheRuntime>> {
-        let guard = self.runtime.read().unwrap();
-        let Some(runtime) = guard.as_ref() else {
-            return Ok(None);
-        };
-        if runtime.version != CACHE_VERSION || runtime.scope != self.scope {
-            return Ok(None);
-        }
-        Ok(Some(runtime.clone()))
-    }
-
-    fn save_runtime(&self, runtime: &CacheRuntime) -> DomainResult<()> {
-        let mut to_store = runtime.clone();
-        to_store.version = CACHE_VERSION;
-        to_store.scope = self.scope.clone();
-        *self.runtime.write().unwrap() = Some(to_store);
-        Ok(())
-    }
-
-    fn record_recent_item(&self, item: &WorkItem) -> DomainResult<()> {
-        let mut guard = self.runtime.write().unwrap();
-        let runtime = guard.get_or_insert_with(|| CacheRuntime {
-            version: CACHE_VERSION,
-            scope: self.scope.clone(),
-            ..Default::default()
-        });
-        push_recent_item(runtime, item);
-        Ok(())
-    }
-}
-
-fn push_recent_item(runtime: &mut CacheRuntime, item: &WorkItem) {
-    let entry = RecentItemEntry::from_item(item, Utc::now());
-    runtime.recent_items.retain(|existing| {
-        !crate::domain::strings::unicode_eq_ignore_case(&existing.key, &entry.key)
-    });
-    runtime.recent_items.insert(0, entry);
-    runtime.recent_items.truncate(MAX_RECENT_ITEMS);
 }
 
 fn atomic_write(path: &Path, content: &[u8], durable: bool) -> DomainResult<()> {
@@ -317,7 +217,9 @@ fn atomic_write(path: &Path, content: &[u8], durable: bool) -> DomainResult<()> 
 mod tests {
     use super::*;
     use crate::domain::item::{ProjectRef, StageCategory, WorkflowStatus};
+    use crate::ports::MAX_RECENT_ITEMS;
     use std::collections::BTreeMap;
+    use track_core::test_support::InMemoryMetadataCache;
 
     fn sample_snapshot(backend: &str, scope: &str) -> CacheSnapshot {
         CacheSnapshot {
@@ -527,6 +429,64 @@ mod tests {
         // Only runtime.json should have been written.
         assert!(!cache.snapshot_path().exists());
         assert!(cache.runtime_path().exists());
+    }
+
+    #[test]
+    fn prime_offline_distinguishes_missing_and_scope_mismatch_without_duplicate_warnings() {
+        use crate::app::{
+            ContextPackService, PrimeCacheStatus, PrimeOpts, search::TemplateSources,
+        };
+        let missing_cache = InMemoryMetadataCache::new("jira", "https://a.atlassian.net");
+        let prime_missing = ContextPackService::build_prime_offline(
+            Some(&missing_cache),
+            "jira",
+            "https://a.atlassian.net",
+            Some("PROJ"),
+            TemplateSources::default(),
+            &PrimeOpts::default(),
+        );
+        assert_eq!(prime_missing.cache_status, PrimeCacheStatus::Missing);
+        assert!(prime_missing.warnings.is_empty());
+
+        // Pre-existing snapshot on disk for another backend/scope -> triggers ScopeMismatch diagnostic
+        let dir = tempfile::tempdir().unwrap();
+        let foreign_cache =
+            FsMetadataCache::from_dir(dir.path(), "youtrack", "https://other.yt.com");
+        foreign_cache
+            .save_snapshot(
+                &CacheSnapshot {
+                    version: CACHE_VERSION,
+                    updated_at: Utc::now(),
+                    backend: "youtrack".into(),
+                    base_url: "https://other.yt.com".into(),
+                    scope: "https://other.yt.com".into(),
+                    default_project: None,
+                    current_user: None,
+                    projects: vec![],
+                    schemas: BTreeMap::new(),
+                    labels: vec![],
+                    link_types: vec![],
+                    docs: vec![],
+                },
+                false,
+            )
+            .unwrap();
+        let jira_cache = FsMetadataCache::from_dir(dir.path(), "jira", "https://a.atlassian.net");
+        let prime_mismatch = ContextPackService::build_prime_offline(
+            Some(&jira_cache),
+            "jira",
+            "https://a.atlassian.net",
+            Some("PROJ"),
+            TemplateSources::default(),
+            &PrimeOpts::default(),
+        );
+        assert_eq!(
+            prime_mismatch.cache_status,
+            PrimeCacheStatus::ScopeMismatch {
+                found_backend: "youtrack".into()
+            }
+        );
+        assert!(prime_mismatch.warnings.is_empty());
     }
 
     #[test]
