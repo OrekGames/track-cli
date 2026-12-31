@@ -2326,16 +2326,23 @@ fn test_youtrack_link_depends_json_output() {
     assert_eq!(json["success"], true);
     assert_eq!(json["from"], "PROJ-1");
     assert_eq!(json["to"], "PROJ-2");
-    assert_eq!(json["kind"], "blocks");
+    assert_eq!(json["kind"], "blocked_by");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].path(), "/api/issues/PROJ-1/links/101-0o/issues");
+    assert_eq!(
+        requests[1].body_json(),
+        serde_json::json!({"idReadable":"PROJ-2"})
+    );
 }
 
 #[test]
 fn test_youtrack_link_required_uses_inward_direction() {
     let dir = temp_dir();
-    // "required" should look for the OUTWARD Depend bucket ("blocked_by")
     let responses = vec![
         mock_link_buckets_response(), // GET /api/issues/PROJ-1/links
-        String::new(),                // POST /api/issues/PROJ-1/links/101-0o/issues
+        String::new(),                // POST /api/issues/PROJ-1/links/101-0i/issues
     ];
     let server = MockHttp::sequence(responses);
     let port = server.port();
@@ -2355,7 +2362,15 @@ fn test_youtrack_link_required_uses_inward_direction() {
 
     let json: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
     assert_eq!(json["success"], true);
-    assert_eq!(json["kind"], "blocked_by");
+    assert_eq!(json["kind"], "blocks");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].path(), "/api/issues/PROJ-1/links/101-0i/issues");
+    assert_eq!(
+        requests[1].body_json(),
+        serde_json::json!({"idReadable":"PROJ-2"})
+    );
 }
 
 #[test]
