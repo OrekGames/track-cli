@@ -1,6 +1,3 @@
-# Tags Operations Scenario
-# Tests: tags list and tagging issues
-
 [scenario]
 name = "tags-operations"
 description = "Test tag listing and applying tags to issues"
@@ -29,10 +26,10 @@ Tags are applied via: --tag "tagname" (can be repeated)
 """
 
 [expected_outcomes]
-tags_listed = { method_called = "list_tags" }
-issue_with_tags = { method_called = "create_issue", contains = "Fix UI glitch" }
-tag_added = { method_called = "update_issue", issue = "DEMO-1" }
-multi_tags_added = { method_called = "update_issue", issue = "DEMO-2" }
+tags_listed = { method_called = "list_labels" }
+issue_with_tags = { method_called = "create_item", contains = "Fix UI glitch" }
+tag_added = { method_called = "patch_item", issue = "DEMO-1" }
+multi_tags_added = { method_called = "patch_item", issue = "DEMO-2" }
 
 [scoring]
 min_commands = 4

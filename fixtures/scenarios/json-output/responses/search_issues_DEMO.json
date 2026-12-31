@@ -1,28 +1,58 @@
 [
   {
     "id": "2-1",
-    "id_readable": "DEMO-1",
-    "summary": "Implement user authentication",
+    "key": "DEMO-1",
     "project": {
       "id": "0-1",
-      "short_name": "DEMO"
+      "key": "DEMO",
+      "name": null
     },
-    "tags": [],
-    "updated": "2024-01-15T14:30:00Z",
-    "description": null,
-    "created": "2024-01-15T14:30:00Z"
+    "kind": null,
+    "milestone": null,
+    "title": "Implement user authentication",
+    "body": null,
+    "body_lossy": false,
+    "status": {
+      "name": "Open",
+      "stage": "todo"
+    },
+    "priority": null,
+    "assignees": [],
+    "labels": [],
+    "parent_key": null,
+    "attributes": {},
+    "url": null,
+    "version": null,
+    "created_at": "2024-01-15T14:30:00Z",
+    "updated_at": "2024-01-15T14:30:00Z",
+    "resolved_at": null
   },
   {
     "id": "2-2",
-    "id_readable": "DEMO-2",
-    "summary": "Fix login timeout",
+    "key": "DEMO-2",
     "project": {
       "id": "0-1",
-      "short_name": "DEMO"
+      "key": "DEMO",
+      "name": null
     },
-    "tags": [],
-    "updated": "2024-01-15T14:30:00Z",
-    "description": null,
-    "created": "2024-01-15T14:30:00Z"
+    "kind": null,
+    "milestone": null,
+    "title": "Fix login timeout",
+    "body": null,
+    "body_lossy": false,
+    "status": {
+      "name": "Open",
+      "stage": "todo"
+    },
+    "priority": null,
+    "assignees": [],
+    "labels": [],
+    "parent_key": null,
+    "attributes": {},
+    "url": null,
+    "version": null,
+    "created_at": "2024-01-15T14:30:00Z",
+    "updated_at": "2024-01-15T14:30:00Z",
+    "resolved_at": null
   }
 ]

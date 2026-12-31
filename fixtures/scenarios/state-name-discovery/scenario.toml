@@ -1,6 +1,3 @@
-# State Name Discovery Scenario
-# Tests: using the project's real state field and state names instead of guessing
-
 [scenario]
 name = "state-name-discovery"
 description = "Move issues through a workflow whose state field and state names are not the defaults"
@@ -27,9 +24,9 @@ hints = """
 """
 
 [expected_outcomes]
-started = { method_called = "update_issue", issue = "DEMO-1", contains = "Building" }
-in_review = { method_called = "update_issue", issue = "DEMO-2", contains = "In Review" }
-finished = { method_called = "update_issue", issue = "DEMO-3", contains = "Shipped" }
+started = { method_called = "transition_item", issue = "DEMO-1", contains = "Building" }
+in_review = { method_called = "transition_item", issue = "DEMO-2", contains = "In Review" }
+finished = { method_called = "transition_item", issue = "DEMO-3", contains = "Shipped" }
 
 [scoring]
 min_commands = 3

@@ -1,6 +1,3 @@
-# Article Workflow Scenario
-# Tests: article CRUD operations (knowledge base)
-
 [scenario]
 name = "article-workflow"
 description = "Test knowledge base article operations"
@@ -33,15 +30,15 @@ Article operations: get, list, search, create, update, delete, tree, comment, co
 """
 
 [expected_outcomes]
-articles_listed = { method_called = "list_articles" }
-articles_searched = { method_called = "search_articles", contains = "setup" }
-article_retrieved = { method_called = "get_article", contains = "KB-A-1" }
-article_created = { method_called = "create_article", contains = "Getting Started" }
-article_updated = { method_called = "update_article", contains = "KB-A-1" }
-comment_added = { method_called = "add_article_comment", contains = "Reviewed" }
-comments_listed = { method_called = "get_article_comments" }
-tree_shown = { method_called = "get_child_articles" }
-article_deleted = { method_called = "delete_article", contains = "KB-A-2" }
+articles_listed = { method_called = "list_docs" }
+articles_searched = { method_called = "search_docs", contains = "setup" }
+article_retrieved = { method_called = "get_doc", contains = "KB-A-1" }
+article_created = { method_called = "create_doc", contains = "Getting Started" }
+article_updated = { method_called = "patch_doc", contains = "KB-A-1" }
+comment_added = { method_called = "add_doc_comment", contains = "Reviewed" }
+comments_listed = { method_called = "list_doc_comments" }
+tree_shown = { method_called = "list_child_docs" }
+article_deleted = { method_called = "delete_doc", contains = "KB-A-2" }
 
 [scoring]
 min_commands = 9

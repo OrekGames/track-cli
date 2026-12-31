@@ -2,13 +2,15 @@
   {
     "id": "relates_to",
     "name": "Relates To",
-    "source_to_target": "relates to",
-    "target_to_source": "relates to"
+    "directed": true,
+    "outward": "relates to",
+    "inward": "relates to"
   },
   {
     "id": "blocks",
     "name": "Blocks",
-    "source_to_target": "blocks",
-    "target_to_source": "is blocked by"
+    "directed": true,
+    "outward": "blocks",
+    "inward": "is blocked by"
   }
 ]

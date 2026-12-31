@@ -1,8 +1,4 @@
-# Request-to-Response Mapping for issue-batch-operations scenario
-
-# =============================================================================
-# Project Operations
-# =============================================================================
+# v3.0 MockBackend manifest
 
 [[responses]]
 method = "list_projects"
@@ -12,60 +8,46 @@ file = "list_projects.json"
 method = "get_project"
 file = "get_project_DEMO.json"
 [responses.args]
-id = "DEMO"
+key = "DEMO"
 
 [[responses]]
-method = "get_project_custom_fields"
+method = "project_schema"
 file = "project_custom_fields.json"
 [responses.args]
-project_id = "*"
-
-# =============================================================================
-# Issue Get Operations (for any DEMO-* issue)
-# =============================================================================
+project = "*"
 
 [[responses]]
-method = "get_issue"
+method = "get_item"
 file = "get_issue_generic.json"
 [responses.args]
-id = "*"
-
-# =============================================================================
-# Issue Update Operations
-# =============================================================================
+key = "*"
 
 [[responses]]
-method = "update_issue"
+method = "patch_item"
 file = "update_issue_generic.json"
 [responses.args]
-id = "*"
-
-# =============================================================================
-# Issue Delete Operations
-# =============================================================================
+key = "*"
 
 [[responses]]
-method = "delete_issue"
+method = "transition_item"
+file = "update_issue_generic.json"
+[responses.args]
+key = "*"
+
+[[responses]]
+method = "delete_item"
 file = "delete_issue_success.json"
 [responses.args]
-id = "*"
-
-# =============================================================================
-# Search Operations
-# =============================================================================
+key = "*"
 
 [[responses]]
-method = "search_issues"
+method = "search_items"
 file = "search_issues_DEMO.json"
 [responses.args]
 query = "*"
 
-# =============================================================================
-# Supporting Operations
-# =============================================================================
-
 [[responses]]
-method = "list_tags"
+method = "list_labels"
 file = "list_tags.json"
 
 [[responses]]

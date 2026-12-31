@@ -1,6 +1,3 @@
-# GitHub Basic Workflow Scenario
-# Tests: basic operations using GitHub backend
-
 [scenario]
 name = "github-basic-workflow"
 description = "Test basic issue operations with GitHub backend"
@@ -33,8 +30,8 @@ GitHub does not support deleting issues; close them instead.
 [expected_outcomes]
 issue_fetched = "1"
 comment_added = { method_called = "add_comment", issue = "1", contains = "Starting" }
-issues_searched = { method_called = "search_issues" }
-labels_listed = { method_called = "list_tags" }
+issues_searched = { method_called = "search_items" }
+labels_listed = { method_called = "list_labels" }
 
 [scoring]
 min_commands = 4

@@ -1,21 +1,44 @@
-[
-  {
-    "id": "field-b1",
-    "name": "Priority",
-    "field_type": "enum[1]",
-    "required": true,
-    "values": ["Low", "Normal", "High", "Critical"]
-  },
-  {
-    "id": "field-b2",
-    "name": "Stage",
-    "field_type": "state[1]",
-    "required": true,
-    "values": ["Open", "Develop", "Done"],
-    "state_values": [
-      { "name": "Open", "is_resolved": false, "ordinal": 0 },
-      { "name": "Develop", "is_resolved": false, "ordinal": 1 },
-      { "name": "Done", "is_resolved": true, "ordinal": 2 }
-    ]
-  }
-]
+{
+  "project_key": "BETA",
+  "is_project_independent": false,
+  "exhaustive_fields": true,
+  "status_field_name": "Stage",
+  "states": [
+    {
+      "name": "Open",
+      "stage": "todo",
+      "ordinal": 0,
+      "is_default_for_stage": true
+    },
+    {
+      "name": "Develop",
+      "stage": "in_progress",
+      "ordinal": 1,
+      "is_default_for_stage": true
+    },
+    {
+      "name": "Done",
+      "stage": "done",
+      "ordinal": 2,
+      "is_default_for_stage": true
+    }
+  ],
+  "priorities": [
+    {
+      "name": "Low",
+      "level": "low"
+    },
+    {
+      "name": "Normal",
+      "level": "normal"
+    },
+    {
+      "name": "High",
+      "level": "high"
+    },
+    {
+      "name": "Critical",
+      "level": "urgent"
+    }
+  ]
+}

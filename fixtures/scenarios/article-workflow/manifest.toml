@@ -1,8 +1,4 @@
-# Request-to-Response Mapping for article-workflow scenario
-
-# =============================================================================
-# Project Operations
-# =============================================================================
+# v3.0 MockBackend manifest
 
 [[responses]]
 method = "list_projects"
@@ -12,74 +8,66 @@ file = "list_projects.json"
 method = "get_project"
 file = "get_project_DEMO.json"
 [responses.args]
-id = "DEMO"
-
-# =============================================================================
-# Article Operations
-# =============================================================================
+key = "DEMO"
 
 [[responses]]
-method = "list_articles"
+method = "list_docs"
 file = "list_articles.json"
 [responses.args]
-project_id = "*"
+project = "*"
 
 [[responses]]
-method = "search_articles"
+method = "search_docs"
 file = "search_articles.json"
 [responses.args]
 query = "*"
 
 [[responses]]
-method = "get_article"
+method = "get_doc"
 file = "get_article_KB-A-1.json"
 [responses.args]
-id = "KB-A-1"
+key = "KB-A-1"
 
 [[responses]]
-method = "get_article"
+method = "get_doc"
 file = "get_article_KB-A-2.json"
 [responses.args]
-id = "KB-A-2"
+key = "KB-A-2"
 
 [[responses]]
-method = "create_article"
+method = "create_doc"
 file = "create_article_success.json"
 
 [[responses]]
-method = "update_article"
+method = "patch_doc"
 file = "update_article_success.json"
 [responses.args]
-id = "*"
+key = "*"
 
 [[responses]]
-method = "delete_article"
+method = "delete_doc"
 file = "delete_article_success.json"
 [responses.args]
-id = "*"
+key = "*"
 
 [[responses]]
-method = "get_child_articles"
+method = "list_child_docs"
 file = "get_article_tree.json"
 [responses.args]
-parent_id = "*"
+parent_key = "*"
 
 [[responses]]
-method = "add_article_comment"
+method = "add_doc_comment"
 file = "add_article_comment_success.json"
 [responses.args]
-article_id = "*"
+key = "*"
 
 [[responses]]
-method = "get_article_comments"
+method = "list_doc_comments"
 file = "get_article_comments.json"
 [responses.args]
-article_id = "*"
-
-# =============================================================================
-# Supporting Operations
-# =============================================================================
+key = "*"
 
 [[responses]]
-method = "list_tags"
+method = "list_labels"
 file = "list_tags.json"

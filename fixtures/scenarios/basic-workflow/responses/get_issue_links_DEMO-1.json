@@ -1,20 +1,11 @@
 [
   {
     "id": "link-1",
-    "direction": "OUTWARD",
-    "link_type": {
-      "id": "lt-1",
-      "name": "Subtask",
-      "source_to_target": "is parent for",
-      "target_to_source": "is subtask of",
-      "directed": true
-    },
-    "issues": [
-      {
-        "id": "2-3",
-        "id_readable": "DEMO-3",
-        "summary": "Create login form UI"
-      }
-    ]
+    "kind": "parent_of",
+    "direction": "outward",
+    "target_key": "DEMO-3",
+    "native_type": "Subtask",
+    "target_id": "2-3",
+    "target_title": "Create login form UI"
   }
 ]

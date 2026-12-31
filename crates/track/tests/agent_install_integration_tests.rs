@@ -77,7 +77,7 @@ fn hook_command(path: &Path, pointer: &str) -> Option<Value> {
 
 fn status(dir: &Path) -> Value {
     let out = track(dir)
-        .args(["-o", "json", "agent", "status"])
+        .args(["-o", "jsonl", "agent", "status"])
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -132,19 +132,27 @@ fn user_install_sets_up_every_tool_where_its_docs_say() {
     assert!(claude.get("env").is_none());
     assert_eq!(read_json(&home.join(".cursor/hooks.json"))["version"], 1);
 
-    // Codex gets the output format from its shell environment policy.
-    let config = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
-    assert!(config.contains("TRACK_OUTPUT = \"agent\""), "{config}");
+    // Compact text is now the default, so Codex's config.toml is never edited.
+    assert!(!home.join(".codex/config.toml").exists());
 
     // User instructions, conditional on a .track.toml.
     for file in [".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/GEMINI.md"] {
         let text = fs::read_to_string(home.join(file)).unwrap();
         assert!(text.contains("<!-- track:begin"), "{file}");
         assert!(text.contains("`.track.toml`"), "{file}");
+        assert!(text.contains("-o jsonl"), "{file}");
     }
 
     // The user scope never writes into the repository.
     assert!(fs::read_dir(dir.join("repo")).unwrap().next().is_none());
+
+    let status_text = common::stdout_of(track(&dir).args(["agent", "status"]));
+    assert!(status_text.contains("user scope:"), "{status_text}");
+    assert!(
+        !status_text.contains("environment"),
+        "status table no longer has an environment column: {status_text}"
+    );
+    assert!(!status_text.contains('\u{1b}'), "{status_text:?}");
 
     let status = status(&dir);
     let orek = tool_status(&status, 0, "Orek.ai");
@@ -153,7 +161,7 @@ fn user_install_sets_up_every_tool_where_its_docs_say() {
     let codex = tool_status(&status, 0, "Codex");
     assert_eq!(codex["session_hook"], "installed");
     assert_eq!(codex["instructions"], "installed");
-    assert_eq!(codex["environment"], "set");
+    assert!(codex.get("environment").is_none(), "{codex}");
 
     // Uninstall takes back everything, and only that.
     track(&dir).args(["agent", "uninstall"]).assert().success();
@@ -183,7 +191,7 @@ fn uninstalling_one_tool_keeps_what_the_others_still_read() {
 
     // Codex shares ~/.agents/skills with Cursor and Gemini CLI.
     let out = track(&dir)
-        .args(["-o", "json", "agent", "uninstall", "--tools", "codex"])
+        .args(["-o", "jsonl", "agent", "uninstall", "--tools", "codex"])
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -302,7 +310,7 @@ fn a_settings_file_with_comments_skips_that_file_and_sets_up_the_rest() {
     fs::write(&settings, commented).unwrap();
 
     let out = track(&dir)
-        .args(["-o", "json", "agent", "install"])
+        .args(["-o", "jsonl", "agent", "install"])
         .output()
         .unwrap();
 
@@ -310,6 +318,9 @@ fn a_settings_file_with_comments_skips_that_file_and_sets_up_the_rest() {
     assert_eq!(out.status.code(), Some(6));
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["success"], false);
+    for tool in report["tools"].as_array().unwrap() {
+        assert!(tool.get("environment").is_none(), "{tool}");
+    }
     let gemini = report["tools"]
         .as_array()
         .unwrap()
@@ -502,16 +513,18 @@ fn install_is_idempotent_and_preserves_existing_settings() {
         .assert()
         .success();
     let once = fs::read_to_string(&settings_path).unwrap();
-    let codex_once = fs::read_to_string(dir.join("home/.codex/config.toml")).unwrap();
+    let codex_hooks_once = fs::read_to_string(dir.join("home/.codex/hooks.json")).unwrap();
+    assert!(!dir.join("home/.codex/config.toml").exists());
     track(&dir)
         .args(["agent", "install", "--hooks-only"])
         .assert()
         .success();
     assert_eq!(fs::read_to_string(&settings_path).unwrap(), once);
     assert_eq!(
-        fs::read_to_string(dir.join("home/.codex/config.toml")).unwrap(),
-        codex_once
+        fs::read_to_string(dir.join("home/.codex/hooks.json")).unwrap(),
+        codex_hooks_once
     );
+    assert!(!dir.join("home/.codex/config.toml").exists());
 
     let settings = read_json(&settings_path);
     assert_eq!(settings["model"], "opus");
@@ -659,6 +672,13 @@ fn guide_lists_topics_and_prints_one() {
             "  jira: Read when the project uses Jira",
         ))
         .stdout(predicate::str::contains("  output: "));
+
+    let topics_jsonl = common::stdout_of(track(&dir).args(["-o", "jsonl", "guide"]));
+    let topics: Vec<Value> = topics_jsonl
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(topics.iter().any(|t| t["topic"] == "output"));
 
     track(&dir)
         .args(["guide", "GitHub"])

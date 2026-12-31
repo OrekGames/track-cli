@@ -1,6 +1,3 @@
-# Issue Get Full Scenario
-# Tests: getting issue with full details (comments, links, subtasks)
-
 [scenario]
 name = "issue-get-full"
 description = "Test getting issue with full context including comments, links, and subtasks"
@@ -30,14 +27,14 @@ Use: track DEMO-1 --full or track issue get DEMO-1 --full
 """
 
 [expected_outcomes]
-full_get_1 = { method_called = "get_issue", issue = "DEMO-1" }
-full_get_subtasks = { method_called = "get_issue", issue = "DEMO-5" }
-full_get_links = { method_called = "get_issue", issue = "DEMO-8" }
+full_get_1 = { method_called = "get_item", issue = "DEMO-1" }
+full_get_subtasks = { method_called = "get_item", issue = "DEMO-5" }
+full_get_links = { method_called = "get_item", issue = "DEMO-8" }
 
 [scoring]
-min_commands = 3
-max_commands = 8
-optimal_commands = 6
+min_commands = 9
+max_commands = 12
+optimal_commands = 9
 base_score = 100
 
 [scoring.penalties]

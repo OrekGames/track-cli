@@ -1,34 +1,28 @@
 {
   "id": "2-5",
-  "id_readable": "DEMO-5",
-  "summary": "Parent issue with subtasks",
-  "description": "This issue has child issues",
+  "key": "DEMO-5",
   "project": {
     "id": "0-1",
-    "short_name": "DEMO"
+    "key": "DEMO",
+    "name": null
   },
-  "custom_fields": [
-    {
-      "State": {
-        "name": "State",
-        "value": "In Progress",
-        "is_resolved": false
-      }
-    }
-  ],
-  "subtasks": [
-    {
-      "id": "2-5a",
-      "id_readable": "DEMO-5a",
-      "summary": "Subtask 1"
-    },
-    {
-      "id": "2-5b",
-      "id_readable": "DEMO-5b",
-      "summary": "Subtask 2"
-    }
-  ],
-  "created": "2024-01-10T09:00:00Z",
-  "tags": [],
-  "updated": "2024-01-10T09:00:00Z"
+  "kind": null,
+  "milestone": null,
+  "title": "Parent issue with subtasks",
+  "body": "This issue has child issues",
+  "body_lossy": false,
+  "status": {
+    "name": "In Progress",
+    "stage": "in_progress"
+  },
+  "priority": null,
+  "assignees": [],
+  "labels": [],
+  "parent_key": null,
+  "attributes": {},
+  "url": null,
+  "version": null,
+  "created_at": "2024-01-10T09:00:00Z",
+  "updated_at": "2024-01-10T09:00:00Z",
+  "resolved_at": null
 }

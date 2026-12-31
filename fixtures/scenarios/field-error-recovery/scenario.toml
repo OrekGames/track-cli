@@ -1,6 +1,3 @@
-# Field Error Recovery Scenario
-# Tests: recovering from a wrong field name or value using the error's own hint
-
 [scenario]
 name = "field-error-recovery"
 description = "Set fields whose names and values differ from what the task casually calls them"
@@ -24,8 +21,8 @@ hints = """
 """
 
 [expected_outcomes]
-severity_raised = { method_called = "update_issue", issue = "DEMO-1", contains = "Severity=Blocker" }
-area_set = { method_called = "update_issue", issue = "DEMO-2", contains = "Area=Docs" }
+severity_raised = { method_called = "patch_item", issue = "DEMO-1", contains = "Severity=Blocker" }
+area_set = { method_called = "patch_item", issue = "DEMO-2", contains = "Area=Docs" }
 
 [scoring]
 min_commands = 2

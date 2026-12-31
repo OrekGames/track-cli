@@ -1,6 +1,9 @@
 {
   "id": "comment-101",
-  "text": "Needs review",
-  "author": { "login": "john.doe", "name": "John Doe" },
-  "created": "2024-01-20T10:05:00Z"
+  "body": "Needs review",
+  "author": {
+    "handle": "john.doe",
+    "name": "John Doe"
+  },
+  "created_at": "2024-01-20T10:05:00Z"
 }

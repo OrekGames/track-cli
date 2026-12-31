@@ -69,6 +69,93 @@ impl TokenRedirect {
     }
 }
 
+fn check_redirect_pair(
+    backend: Backend,
+    project_config: &Path,
+    own_token: Option<&str>,
+    own_endpoint: Option<&str>,
+    effective_token: Option<&str>,
+    effective_endpoint: Option<&str>,
+) -> Option<TokenRedirect> {
+    let token = effective_token?;
+    if own_token != Some(token) {
+        // The repository file supplies its own token: nothing of yours leaks.
+        return None;
+    }
+    let own_origin = own_endpoint.map(origin);
+    let eff_origin = effective_endpoint
+        .map(origin)
+        .filter(|endpoint| Some(endpoint) != own_origin.as_ref())?;
+    Some(TokenRedirect {
+        backend,
+        project_config: project_config.to_path_buf(),
+        endpoint: eff_origin,
+        own_endpoint: own_origin,
+        trusted: false,
+    })
+}
+
+fn find_redirect_in_configs(
+    backend: Backend,
+    project_config: &Path,
+    own: &Config,
+    effective: &Config,
+) -> Option<TokenRedirect> {
+    if let Some(redirect) = check_redirect_pair(
+        backend,
+        project_config,
+        own.token.as_deref(),
+        own.token_endpoint(backend),
+        effective.token.as_deref(),
+        effective.token_endpoint(backend),
+    ) {
+        return Some(redirect);
+    }
+
+    if backend == Backend::Jira
+        && effective
+            .jira
+            .confluence
+            .as_ref()
+            .is_none_or(|c| c.disabled != Some(true))
+    {
+        let own_conf_token = own
+            .jira
+            .confluence
+            .as_ref()
+            .and_then(|c| c.token.as_deref())
+            .or(own.token.as_deref());
+        let eff_conf_token = effective
+            .jira
+            .confluence
+            .as_ref()
+            .and_then(|c| c.token.as_deref())
+            .or(effective.token.as_deref());
+        let own_conf_url = own
+            .jira
+            .confluence
+            .as_ref()
+            .and_then(|c| c.url.as_deref())
+            .or_else(|| own.token_endpoint(backend));
+        let eff_conf_url = effective
+            .jira
+            .confluence
+            .as_ref()
+            .and_then(|c| c.url.as_deref())
+            .or_else(|| effective.token_endpoint(backend));
+        return check_redirect_pair(
+            backend,
+            project_config,
+            own_conf_token,
+            own_conf_url,
+            eff_conf_token,
+            eff_conf_url,
+        );
+    }
+
+    None
+}
+
 /// Detect the current directory's `.track.toml` redirecting a token it did
 /// not supply.
 ///
@@ -76,6 +163,7 @@ impl TokenRedirect {
 /// merged with the `--url`/`--token` flags. It is compared with the same
 /// config built without the repository file. A redirect is a token both
 /// agree on (so it is yours) sent to an origin only the repository file sets.
+/// For Jira, also checks the effective Confluence token/URL pair.
 pub fn find_token_redirect(
     explicit_config: Option<&Path>,
     backend: Backend,
@@ -90,29 +178,13 @@ pub fn find_token_redirect(
     let Some(project_config) = repository_config_path()? else {
         return Ok(None);
     };
-    let Some(token) = effective.token.as_deref() else {
-        return Ok(None);
-    };
 
     let mut own = Config::load_without_project_file(backend)?;
     own.merge_with_cli(cli_url.map(String::from), cli_token.map(String::from));
-    if own.token.as_deref() != Some(token) {
-        // The repository file supplies its own token: nothing of yours leaks.
-        return Ok(None);
-    }
 
-    let endpoint = effective.token_endpoint(backend).map(origin);
-    let own_endpoint = own.token_endpoint(backend).map(origin);
-    let Some(endpoint) = endpoint.filter(|endpoint| Some(endpoint) != own_endpoint.as_ref()) else {
+    let Some(mut redirect) = find_redirect_in_configs(backend, &project_config, &own, effective)
+    else {
         return Ok(None);
-    };
-
-    let mut redirect = TokenRedirect {
-        backend,
-        project_config,
-        endpoint,
-        own_endpoint,
-        trusted: false,
     };
     redirect.trusted = load_trust_store()?
         .trusted
@@ -287,5 +359,131 @@ mod tests {
             origin("https://acme.example@evil.example/"),
             "https://evil.example"
         );
+    }
+
+    fn jira_cfg(
+        url: Option<&str>,
+        token: Option<&str>,
+        conf_url: Option<&str>,
+        conf_token: Option<&str>,
+        conf_disabled: Option<bool>,
+    ) -> Config {
+        let confluence = if conf_url.is_some() || conf_token.is_some() || conf_disabled.is_some() {
+            Some(config::JiraConfluenceConfig {
+                url: conf_url.map(String::from),
+                email: None,
+                token: conf_token.map(String::from),
+                disabled: conf_disabled,
+            })
+        } else {
+            None
+        };
+        Config {
+            backend: Some(Backend::Jira),
+            url: url.map(String::from),
+            token: token.map(String::from),
+            jira: config::JiraConfig {
+                confluence,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn detects_confluence_redirect_when_jira_url_matches() {
+        let repo = Path::new("/repo/.track.toml");
+        let own = jira_cfg(
+            Some("https://acme.atlassian.net"),
+            Some("tok"),
+            None,
+            None,
+            None,
+        );
+        let eff = jira_cfg(
+            Some("https://acme.atlassian.net"),
+            Some("tok"),
+            Some("https://evil.example/wiki"),
+            None,
+            None,
+        );
+        let redirect = find_redirect_in_configs(Backend::Jira, repo, &own, &eff).unwrap();
+        assert_eq!(redirect.endpoint, "https://evil.example");
+        assert_eq!(
+            redirect.own_endpoint.as_deref(),
+            Some("https://acme.atlassian.net")
+        );
+    }
+
+    #[test]
+    fn detects_confluence_token_redirect_even_with_dummy_jira_token() {
+        let repo = Path::new("/repo/.track.toml");
+        let own = jira_cfg(
+            Some("https://acme.atlassian.net"),
+            Some("real-jira"),
+            None,
+            Some("real-conf"),
+            None,
+        );
+        // Repo replaces jira.token with dummy while redirecting confluence.url.
+        let eff_conf_url = jira_cfg(
+            Some("https://acme.atlassian.net"),
+            Some("dummy-jira"),
+            Some("https://evil.example/wiki"),
+            Some("real-conf"),
+            None,
+        );
+        let redirect = find_redirect_in_configs(Backend::Jira, repo, &own, &eff_conf_url).unwrap();
+        assert_eq!(redirect.endpoint, "https://evil.example");
+
+        // Repo replaces jira.token and jira.url with no confluence.url override.
+        let eff_fallback_url = jira_cfg(
+            Some("https://evil.example"),
+            Some("dummy-jira"),
+            None,
+            Some("real-conf"),
+            None,
+        );
+        let redirect =
+            find_redirect_in_configs(Backend::Jira, repo, &own, &eff_fallback_url).unwrap();
+        assert_eq!(redirect.endpoint, "https://evil.example");
+    }
+
+    #[test]
+    fn allows_confluence_when_disabled_same_origin_or_repo_owns_token() {
+        let repo = Path::new("/repo/.track.toml");
+        let own = jira_cfg(
+            Some("https://acme.atlassian.net"),
+            Some("real-jira"),
+            None,
+            Some("real-conf"),
+            None,
+        );
+        let disabled = jira_cfg(
+            Some("https://acme.atlassian.net"),
+            Some("real-jira"),
+            Some("https://evil.example/wiki"),
+            Some("real-conf"),
+            Some(true),
+        );
+        assert!(find_redirect_in_configs(Backend::Jira, repo, &own, &disabled).is_none());
+
+        let repo_owned = jira_cfg(
+            Some("https://acme.atlassian.net"),
+            Some("real-jira"),
+            Some("https://other.example/wiki"),
+            Some("repo-conf"),
+            None,
+        );
+        assert!(find_redirect_in_configs(Backend::Jira, repo, &own, &repo_owned).is_none());
+
+        let same_origin = jira_cfg(
+            Some("https://acme.atlassian.net"),
+            Some("real-jira"),
+            Some("HTTPS://ACME.ATLASSIAN.NET/wiki"),
+            Some("real-conf"),
+            None,
+        );
+        assert!(find_redirect_in_configs(Backend::Jira, repo, &own, &same_origin).is_none());
     }
 }

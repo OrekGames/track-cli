@@ -1,9 +1,4 @@
-# Request-to-Response Mapping for capped-pagination scenario
-#
-# Three issues and three articles, each with three comments. Every request
-# gets all three, which is what a real backend returns for any page of 3 or
-# more starting at 0 (issue comments are paged by the mock itself), so
-# TRACK_MAX_RESULTS of 4, 3 and 2 put `--all` below, at and over the cap.
+# v3.0 MockBackend manifest
 
 [[responses]]
 method = "list_projects"
@@ -13,40 +8,34 @@ file = "list_projects.json"
 method = "get_project"
 file = "get_project_DEMO.json"
 [responses.args]
-id = "DEMO"
+key = "DEMO"
 
 [[responses]]
-method = "get_project_custom_fields"
+method = "project_schema"
 file = "project_custom_fields.json"
 [responses.args]
-project_id = "*"
+project = "*"
 
 [[responses]]
-method = "search_issues"
+method = "search_items"
 file = "search_issues.json"
-[responses.args]
-skip = "0"
 
 [[responses]]
-method = "list_articles"
+method = "list_docs"
 file = "articles.json"
-[responses.args]
-skip = "0"
 
 [[responses]]
-method = "search_articles"
+method = "search_docs"
 file = "articles.json"
-[responses.args]
-skip = "0"
 
 [[responses]]
-method = "get_comments"
+method = "list_comments"
 file = "comments.json"
 [responses.args]
-issue_id = "*"
+key = "*"
 
 [[responses]]
-method = "get_article_comments"
+method = "list_doc_comments"
 file = "comments.json"
 [responses.args]
-article_id = "*"
+key = "*"

@@ -6,17 +6,15 @@ Read when the project uses YouTrack (the default backend).
 |--------|-------|
 | **Flag** | `-b youtrack` / `-b yt` (default) |
 | **Auth** | Bearer token |
-| **Query** | `project: PROJ #Unresolved` |
-| **Issue IDs** | `PROJ-123` |
-| **Knowledge Base** | Yes (`article` commands) |
-| **Project Creation** | Yes |
-| **Issue Delete** | Yes |
-| **Issue Links** | Yes |
-| **Subtasks** | Yes |
+| **Native Query** | `project: PROJ #Unresolved` |
+| **Item Keys** | `PROJ-123` |
+| **Knowledge Base** | Yes (`article` commands, hierarchy, comments, attachments) |
+| **Schema / Field Admin** | Yes (`project new`, `field`, `bundle`) |
+| **Delete / Links / Unlink** | Yes / Yes (`blocks`, `parent_of`, `relates_to`, `duplicates`, custom) / Yes |
+| **FilterCaps** | All except `milestone` and `ready_dag` |
 
 ## Setup
 
-**YouTrack**:
 ```toml
 backend = "youtrack"
 url = "https://youtrack.example.com"
@@ -28,21 +26,19 @@ default_project = "PROJ"
 track init --url https://youtrack.example.com --token YOUR_TOKEN --project PROJ
 ```
 
-| Backend | Variables |
-|---------|-----------|
-| YouTrack | `YOUTRACK_URL`, `YOUTRACK_TOKEN` |
+Env vars: `YOUTRACK_URL`, `YOUTRACK_TOKEN`.
 
-## Query syntax
+## Queries
 
 ```bash
+track i s --stage todo,in_progress --priority high
 track i s "project: PROJ #Unresolved" --limit 20
 track i s "project: PROJ State: {In Progress}"
 track i s "project: PROJ Assignee: me"
-track i s "project: PROJ #Unresolved Priority: Major"
 ```
 
 ## Notes
 
-- Field names and values are applied exactly as given, so validation is strict here: an unknown field or a value outside a field's bundle is refused before the write.
-- The state field is `State` on some projects and `Stage` on others; `track prime` names it.
-- Custom field and bundle administration (`track field`, `track bundle`) exists only on this backend: see `admin`.
+- Validation is strict (`exhaustive_fields: true`): unknown attributes or out-of-bundle values fail before the write.
+- Status field name varies by project (`State` or `Stage`); `track prime` prints the exact name.
+- Custom field and bundle DDL (`track field`, `track bundle`, `track project new/attach-field`) exists only on YouTrack.

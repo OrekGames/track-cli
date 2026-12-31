@@ -84,89 +84,63 @@ track config backend linear
 
 ### Link type mappings
 
-`track issue link` accepts a small set of canonical link names, so the same
-names work with every service that supports issue links:
+Use the same canonical kind with `issue link -t` and the `kind` field of
+a version 3 `link` operation. The first item is the source (`from`), the
+second the target (`to`). With `blocks`, the source blocks the target.
+With `blocked_by`, the target blocks the source. On YouTrack and Linear,
+`depends` means `blocked_by`, while `required` and `required-for` mean
+`blocks`. Jira and GitLab reverse those legacy meanings.
 
-`relates`, `depends`, `required`, `duplicates`, `duplicated-by`, `subtask`, and
-`parent`.
-
-`track` then translates each name into the link type the service's API expects.
-This matters when the admins of your project management or issue tracking tool
-rename issue link types, add custom relationship names, or use different words
-for the same workflow. For example, one Jira instance might call a dependency
-link `Blocks`, while another calls it `Requires`.
-
-`subtask` and `parent` use the service's own parent/subtask API where it has
-one. Link type mappings apply to the other link types: `relates`, `depends`,
-`required`, `duplicates`, `duplicated-by`, and any custom type name you pass with
-`-t`. GitHub supports only `subtask` and `parent` (as sub-issues) and has no
-other issue links, so it has no column below.
+`parent_of` and `child_of` use each service's hierarchy features. GitHub
+supports these two kinds through sub-issues and has no general link types.
 
 #### Defaults
 
-| CLI link type | YouTrack | Jira | GitLab | Linear |
+An API may use the same name for both directions. Track chooses the correct
+order for the two items. For example, Linear stores `blocked_by` as a
+`blocks` link with the target first.
+
+| Canonical kind | YouTrack | Jira | GitLab | Linear |
 | --- | --- | --- | --- | --- |
-| `relates` | `Relates` | `Relates` | `relates_to` | `related` |
-| `depends` | `Depend` | `Blocks` | `blocks` | `blocks` |
-| `required` | `Depend` | `Blocks` | `is_blocked_by` | `blocks` |
+| `relates_to` | `Relates` | `Relates` | `relates_to` | `related` |
+| `blocks` | `Depend` | `Blocks` | `blocks` | `blocks` |
+| `blocked_by` | `Depend` | `Blocks` | `is_blocked_by` | `blocks` |
 | `duplicates` | `Duplicate` | `Duplicate` | `relates_to` | `duplicate` |
-| `duplicated-by` | `Duplicate` | `Duplicate` | `relates_to` | `duplicate` |
+| `duplicated_by` | `Duplicate` | `Duplicate` | `relates_to` | `duplicate` |
 
 #### Override mappings
 
-To change a mapping, add a `link_mappings` table under that service's name to
-`.track.toml`, such as `[jira.link_mappings]`. Keys are the CLI link type names
-you want to use; values are the names the service itself uses.
+To map a canonical or custom name, add `link_mappings` under the service's
+name in `.track.toml`. Canonical keys take precedence over legacy keys such
+as `depends`, `required`, `relates` and `duplicated-by`. Use the CLI name
+as the key and a native type supported by your service as the value. For example, a team can refer
+to Linear's `similar` type as `design-related`.
 
 ```toml
-[jira.link_mappings]
-depends = "Requires"
-required = "Requires"
-duplicates = "Cloners"
-
-[youtrack.link_mappings]
-depends = "Is required for"
-
-[gitlab.link_mappings]
-duplicates = "blocks"
-
-[linear.link_mappings]
-relates = "similar"
-```
-
-With that config, scripts and interactive use keep the same command shape:
-
-```bash
-track -b j  i link PROJ-10 PROJ-11 -t depends
-track -b yt i link PROJ-10 PROJ-11 -t depends
-track -b gl i link 42 43 -t duplicates
-track -b lin i link ORE-10 ORE-11 -t relates
-```
-
-You can also create local aliases for custom relationship names. Unrecognized
-types are passed through by default, but a mapping lets your team expose a stable
-CLI vocabulary even if the service's own name for the link type is awkward:
-
-```toml
-[jira.link_mappings]
-qa-blocker = "Blocks"
-
 [linear.link_mappings]
 design-related = "similar"
 ```
 
 ```bash
-track -b j   i link PROJ-20 PROJ-21 -t qa-blocker
-track -b lin i link ORE-20 ORE-21 -t design-related
+track -b lin i link LAB-1 LAB-2 -t design-related
+```
+
+If a Jira administrator has renamed the native `Blocks` type to `Requires`,
+map both canonical directions to the new type name.
+
+```toml
+[jira.link_mappings]
+blocks = "Requires"
+blocked_by = "Requires"
 ```
 
 ## Workflow packs
 
 One `[workflow_pack]` table defines local query templates that overlay cached
-built-ins. Selection is whole-pack (not field-merged): `--config` /
-`TRACKER_CONFIG` inspects only that file; otherwise `./.track.toml` if it has
-`[workflow_pack]`; otherwise `~/.tracker-cli/.track.toml`. There is no parent
-directory walk.
+`server_templates` and universal portable `FilterSpec` built-ins. Selection is
+whole-pack (not field-merged): `--config` / `TRACKER_CONFIG` inspects only that
+file; otherwise `./.track.toml` if it has `[workflow_pack]`; otherwise
+`~/.tracker-cli/.track.toml`. There is no parent directory walk.
 
 ```toml
 [workflow_pack]
@@ -176,28 +150,36 @@ default_project = "PROJ"
 
 [[workflow_pack.queries]]
 name = "ready"
-description = "Issues ready for implementation."
-query = "project: {PROJECT} #Unresolved State: {Ready}"  # YouTrack syntax; see Query Syntax for other services
+description = "Items ready for implementation."
+query = { stages_in = ["todo"], labels_all = ["ready"] }
+
+[[workflow_pack.queries]]
+name = "yt_custom"
+description = "Native YouTrack query."
+query = "project: {PROJECT} #Unresolved State: {Ready}"
 ```
 
 Rules:
 
 - `name` is required and non-empty. `description` and `default_project` are
   optional; if present they must be non-empty. At least one query is required.
-- Each query needs non-empty `name`, `description`, and `query`.
+- Each query needs non-empty `name`, `description`, and `query` (either a
+  structured `FilterSpec` table or a native query string; `raw` is accepted as
+  an alias for native strings).
 - Query names are `^[a-z][a-z0-9_]*$` and unique case-insensitively.
 - Unknown fields on the pack or a query record are rejected.
 - Only exact `{PROJECT}` is substituted: `--project`, then pack
   `default_project`, then top-level `default_project`.
-- Pack queries win on name collision with built-ins. Duplicate names inside one
-  pack are an error. An invalid pack fails `-T` search and `workflow` commands.
+- Pack queries win on name collision with server templates and built-ins.
+  Duplicate names inside one pack are an error. An invalid pack fails `-T`
+  search and `workflow` commands.
 - `track config set` keeps the section when it rewrites the file, but cannot
   edit it. Packs are not written into `.tracker-cache/`.
-- Cached built-ins belong to one service: the cache records which service it
-  was written for, and `workflow list` / `-T` resolution only use templates for
-  the selected service. A cache refreshed for another service is ignored, not
-  mixed in — run `track cache refresh` after switching services. A project pack
-  shadows the global one and its queries always win on name collision.
+- Run `track workflow list` offline to see the selected backend's built-in
+  templates and any overrides. GitHub and GitLab add `no_assignee`.
+  GitHub also provides `enhancements` for open issues labeled `enhancement`.
+  On GitHub, `recent` sorts all issues by last update. On GitLab, it sorts
+  open issues. Both omit the usual seven-day cutoff.
 
 ## Environment variables
 
@@ -349,7 +331,7 @@ track doctor --all-backends           # Check every configured service
 track -b github doctor                # Check one service, chosen with -b
 track doctor --project PROJ           # Use a project for scoped checks
 track doctor --write-check            # Local schema validation only; nothing is written to the service
-track doctor --all-backends --strict -o json
+track doctor --all-backends --strict -o jsonl
 ```
 
 `doctor` reports `ok`, `degraded`, `failed`, or `skipped` per check. A

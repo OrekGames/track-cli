@@ -1,22 +1,28 @@
 {
   "id": "2-201",
-  "id_readable": "BETA-1",
-  "summary": "Beta issue one",
+  "key": "BETA-1",
   "project": {
     "id": "0-20",
-    "short_name": "BETA"
+    "key": "BETA",
+    "name": null
   },
-  "custom_fields": [
-    {
-      "State": {
-        "name": "Stage",
-        "value": "Develop",
-        "is_resolved": false
-      }
-    }
-  ],
-  "created": "2024-01-12T09:00:00Z",
-  "updated": "2024-01-20T10:00:00Z",
-  "tags": [],
-  "description": null
+  "kind": null,
+  "milestone": null,
+  "title": "Beta issue one",
+  "body": null,
+  "body_lossy": false,
+  "status": {
+    "name": "Develop",
+    "stage": "in_progress"
+  },
+  "priority": null,
+  "assignees": [],
+  "labels": [],
+  "parent_key": null,
+  "attributes": {},
+  "url": null,
+  "version": null,
+  "created_at": "2024-01-12T09:00:00Z",
+  "updated_at": "2024-01-20T10:00:00Z",
+  "resolved_at": null
 }

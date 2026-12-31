@@ -1,14 +1,14 @@
 [
   {
     "id": "1296269",
+    "key": "octocat/hello-world",
     "name": "hello-world",
-    "short_name": "octocat/hello-world",
     "description": "My first repository on GitHub!"
   },
   {
     "id": "1296270",
+    "key": "octocat/Spoon-Knife",
     "name": "Spoon-Knife",
-    "short_name": "octocat/Spoon-Knife",
     "description": "This repo is for demonstration purposes."
   }
 ]

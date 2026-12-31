@@ -1,47 +1,41 @@
 {
   "id": "2-1",
-  "id_readable": "DEMO-1",
-  "summary": "Implement user authentication",
-  "description": "Add login/logout functionality to the application.\n\nAcceptance criteria:\n- Users can log in with email/password\n- Session expires after 24 hours\n- Password reset via email",
+  "key": "DEMO-1",
   "project": {
     "id": "0-1",
-    "name": "Demo Project",
-    "short_name": "DEMO"
+    "key": "DEMO",
+    "name": "Demo Project"
   },
-  "custom_fields": [
+  "kind": "Task",
+  "milestone": null,
+  "title": "Implement user authentication",
+  "body": "Add login/logout functionality to the application.\n\nAcceptance criteria:\n- Users can log in with email/password\n- Session expires after 24 hours\n- Password reset via email",
+  "body_lossy": false,
+  "status": {
+    "name": "Open",
+    "stage": "todo"
+  },
+  "priority": {
+    "name": "Normal",
+    "level": "normal"
+  },
+  "assignees": [
     {
-      "State": {
-        "name": "State",
-        "value": "Open",
-        "is_resolved": false
-      }
-    },
-    {
-      "SingleEnum": {
-        "name": "Priority",
-        "value": "Normal"
-      }
-    },
-    {
-      "SingleEnum": {
-        "name": "Type",
-        "value": "Task"
-      }
-    },
-    {
-      "SingleUser": {
-        "name": "Assignee",
-        "login": "john.doe",
-        "display_name": "John Doe"
-      }
+      "handle": "john.doe",
+      "name": "John Doe"
     }
   ],
-  "tags": [
+  "labels": [
     {
       "id": "tag-1",
       "name": "backend"
     }
   ],
-  "created": "2024-01-10T09:00:00Z",
-  "updated": "2024-01-15T14:30:00Z"
+  "parent_key": null,
+  "attributes": {},
+  "url": null,
+  "version": null,
+  "created_at": "2024-01-10T09:00:00Z",
+  "updated_at": "2024-01-15T14:30:00Z",
+  "resolved_at": null
 }

@@ -6,9 +6,12 @@
 mod anthropic;
 mod claude_code;
 mod copilot_cli;
+mod eval_cli;
+mod evaluator;
 mod gemini_runner;
 mod permissions;
 mod runner;
+mod scenario;
 mod subprocess;
 mod text;
 mod tools;
@@ -16,8 +19,10 @@ mod tools;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use colored::Colorize;
+use evaluator::Evaluator;
+use scenario::Scenario;
 use std::path::{Path, PathBuf};
-use tracker_mock::{Evaluator, MockClient, Scenario};
+use track::mock;
 
 /// Model for the Anthropic provider when `--model` is not given
 const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-4-20250514";
@@ -112,6 +117,10 @@ enum Commands {
         /// Path to scenarios directory
         #[arg(long, default_value = "./fixtures/scenarios")]
         path: PathBuf,
+
+        /// Output format
+        #[arg(long, short = 'o', value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
 
     /// Show scenario details
@@ -119,6 +128,77 @@ enum Commands {
         /// Path to scenario directory
         #[arg(required = true)]
         scenario: PathBuf,
+
+        /// Output format
+        #[arg(long, short = 'o', value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+
+    /// Evaluate a scenario's existing call log without running an agent
+    Evaluate {
+        /// Path to scenario directory
+        #[arg(required = true)]
+        scenario: PathBuf,
+
+        /// Minimum score percentage to pass
+        #[arg(long, default_value_t = 70)]
+        min_score: u8,
+
+        /// Fail unless all expected outcomes were achieved (always enforced; kept for compatibility)
+        #[arg(long)]
+        strict: bool,
+
+        /// Output format
+        #[arg(long, short = 'o', value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+
+    /// Evaluate every scenario with a non-empty call log
+    EvaluateAll {
+        /// Path to scenarios directory
+        #[arg(long, default_value = "./fixtures/scenarios")]
+        path: PathBuf,
+
+        /// Minimum score percentage to pass
+        #[arg(long, default_value_t = 70)]
+        min_score: u8,
+
+        /// Stop on first failure
+        #[arg(long)]
+        fail_fast: bool,
+
+        /// Output format
+        #[arg(long, short = 'o', value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+
+    /// Show whether mock mode (TRACK_MOCK_DIR) is enabled
+    Status {
+        /// Output format
+        #[arg(long, short = 'o', value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+
+    /// Clear the call log for a single scenario directory
+    Clear {
+        /// Path to scenario directory
+        #[arg(required = true)]
+        scenario: PathBuf,
+
+        /// Output format
+        #[arg(long, short = 'o', value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+
+    /// Clear call logs for all scenarios under a directory
+    ClearAll {
+        /// Path to scenarios directory
+        #[arg(long, default_value = "./fixtures/scenarios")]
+        path: PathBuf,
+
+        /// Output format
+        #[arg(long, short = 'o', value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
 }
 
@@ -212,15 +292,35 @@ fn main() -> Result<()> {
             &path, provider, model, max_turns, api_key, min_score, fail_fast, format, options,
         ),
 
-        Commands::List { path } => list_scenarios(&path),
+        Commands::List { path, format } => list_scenarios(&path, format),
 
-        Commands::Show { scenario } => show_scenario(&scenario),
+        Commands::Show { scenario, format } => show_scenario(&scenario, format),
+
+        Commands::Evaluate {
+            scenario,
+            min_score,
+            strict: _,
+            format,
+        } => eval_cli::evaluate_scenario(&scenario, min_score, format),
+
+        Commands::EvaluateAll {
+            path,
+            min_score,
+            fail_fast,
+            format,
+        } => eval_cli::evaluate_all_scenarios(&path, min_score, fail_fast, format),
+
+        Commands::Status { format } => eval_cli::print_status(format),
+
+        Commands::Clear { scenario, format } => eval_cli::clear_one(&scenario, format),
+
+        Commands::ClearAll { path, format } => eval_cli::clear_all(&path, format),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_scenario(
-    scenario_path: &PathBuf,
+    scenario_path: &Path,
     provider: Provider,
     model: Option<String>,
     max_turns: usize,
@@ -245,8 +345,7 @@ fn run_scenario(
     )?;
 
     // Evaluate results
-    let client = MockClient::new(scenario_path)?;
-    let calls = client.read_call_log()?;
+    let calls = mock::read_call_log(scenario_path)?;
     let evaluator = Evaluator::new(scenario);
     let usage = session_result.context_usage();
     let eval_result = evaluator.evaluate_with_usage(&calls, Some(usage));
@@ -336,29 +435,7 @@ fn run_scenario(
                 usage.tool_output_bytes
             );
 
-            // Outcomes
-            println!("\n{}:", "Expected Outcomes".white().bold());
-            for outcome in &eval_result.outcomes {
-                let icon = if outcome.achieved {
-                    "✓".green()
-                } else {
-                    "✗".red()
-                };
-                println!("  {} {}", icon, outcome.name);
-                if !outcome.achieved {
-                    println!("    Expected: {}", outcome.expected.dimmed());
-                    println!("    Actual:   {}", outcome.actual.yellow());
-                }
-            }
-
-            // Suggestions
-            if !eval_result.suggestions.is_empty() {
-                println!("\n{}:", "Suggestions".white().bold());
-                for suggestion in &eval_result.suggestions {
-                    println!("  • {}", suggestion.yellow());
-                }
-            }
-
+            eval_cli::print_outcomes_and_suggestions(&eval_result);
             println!();
         }
     }
@@ -386,7 +463,7 @@ fn prepare_run(
         .tempdir()
         .context("Failed to create run cache dir")?;
     let run = runner::RunSetup::prepare(scenario_path, scenario, context, cache_dir.path());
-    tracker_mock::clear_call_log(scenario_path).with_context(|| {
+    mock::clear_call_log(scenario_path).with_context(|| {
         format!(
             "Failed to clear the call log in {}",
             scenario_path.display()
@@ -413,49 +490,39 @@ fn run_agent_session(
     // Held until the session ends, then removed.
     let (_cache_dir, run) = prepare_run(&scenario_path, &scenario, options.context)?;
 
+    if matches!(provider, Provider::Anthropic) {
+        let api_key =
+            api_key.context("API key required. Set ANTHROPIC_API_KEY or use --api-key")?;
+        return runner::SessionRunner::new(
+            scenario_path,
+            scenario,
+            run,
+            api_key.to_string(),
+            model.unwrap_or(DEFAULT_ANTHROPIC_MODEL).to_string(),
+            max_turns,
+            verbose,
+        )
+        .run();
+    }
+
+    let config = runner::RunnerConfig {
+        scenario_path,
+        scenario,
+        run,
+        max_turns,
+        verbose,
+    };
     match provider {
-        Provider::Anthropic => {
-            let api_key =
-                api_key.context("API key required. Set ANTHROPIC_API_KEY or use --api-key")?;
-            runner::SessionRunner::new(
-                scenario_path,
-                scenario,
-                run,
-                api_key.to_string(),
-                model.unwrap_or(DEFAULT_ANTHROPIC_MODEL).to_string(),
-                max_turns,
-                verbose,
-            )
-            .run()
-        }
-        Provider::ClaudeCode => claude_code::run_claude_code(&claude_code::ClaudeCodeConfig {
-            scenario_path,
-            scenario,
-            run,
-            max_turns,
-            verbose,
-        }),
-        Provider::CopilotCli => copilot_cli::run_copilot_cli(&copilot_cli::CopilotCliConfig {
-            scenario_path,
-            scenario,
-            run,
-            max_turns,
-            verbose,
-            copilot_mode: copilot_cli::CopilotMode::Suggest,
-        }),
-        Provider::Gemini => gemini_runner::run_gemini(&gemini_runner::GeminiRunnerConfig {
-            scenario_path,
-            scenario,
-            run,
-            max_turns,
-            verbose,
-        }),
+        Provider::Anthropic => unreachable!(),
+        Provider::ClaudeCode => claude_code::run_claude_code(&config),
+        Provider::CopilotCli => copilot_cli::run_copilot_cli(&config),
+        Provider::Gemini => gemini_runner::run_gemini(&config),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_all_scenarios(
-    path: &PathBuf,
+    path: &std::path::Path,
     provider: Provider,
     model: Option<String>,
     max_turns: usize,
@@ -472,18 +539,7 @@ fn run_all_scenarios(
         ));
     }
 
-    let entries = std::fs::read_dir(path)?;
-    let mut scenarios: Vec<(PathBuf, Scenario)> = Vec::new();
-
-    for entry in entries.flatten() {
-        let scenario_file = entry.path().join("scenario.toml");
-        if scenario_file.exists()
-            && let Ok(scenario) = Scenario::load(&scenario_file)
-        {
-            scenarios.push((entry.path(), scenario));
-        }
-    }
-
+    let scenarios = eval_cli::discover_scenarios(path)?;
     if scenarios.is_empty() {
         return Err(anyhow::anyhow!("No scenarios found in {}", path.display()));
     }
@@ -523,8 +579,7 @@ fn run_all_scenarios(
         };
 
         // Evaluate
-        let client = MockClient::new(scenario_path)?;
-        let calls = client.read_call_log()?;
+        let calls = mock::read_call_log(scenario_path)?;
         let evaluator = Evaluator::new(scenario.clone());
         let usage = session_result.context_usage();
         let eval_result = evaluator.evaluate_with_usage(&calls, Some(usage));
@@ -567,46 +622,7 @@ fn run_all_scenarios(
         }
     }
 
-    // Final summary
-    match format {
-        OutputFormat::Json => {
-            let passed_count = results
-                .iter()
-                .filter(|r| r["passed"].as_bool().unwrap_or(false))
-                .count();
-            let output = serde_json::json!({
-                "all_passed": all_passed,
-                "total": results.len(),
-                "passed": passed_count,
-                "failed": results.len() - passed_count,
-                "results": results,
-            });
-            println!("{}", serde_json::to_string_pretty(&output)?);
-        }
-        OutputFormat::Text => {
-            println!("\n{}", "─".repeat(60));
-            let passed_count = results
-                .iter()
-                .filter(|r| r["passed"].as_bool().unwrap_or(false))
-                .count();
-            if all_passed {
-                println!(
-                    "  {} {}/{} scenarios passed",
-                    "✓".green().bold(),
-                    passed_count,
-                    results.len()
-                );
-            } else {
-                println!(
-                    "  {} {}/{} scenarios passed",
-                    "✗".red().bold(),
-                    passed_count,
-                    results.len()
-                );
-            }
-            println!();
-        }
-    }
+    eval_cli::print_batch_summary("Run Summary", &results, all_passed, format)?;
 
     if !all_passed {
         std::process::exit(1);
@@ -615,74 +631,102 @@ fn run_all_scenarios(
     Ok(())
 }
 
-fn list_scenarios(path: &PathBuf) -> Result<()> {
-    let entries = std::fs::read_dir(path)?;
+fn list_scenarios(path: &Path, format: OutputFormat) -> Result<()> {
+    let scenarios = eval_cli::discover_scenarios(path)?;
 
-    println!("\n{}:", "Available Scenarios".white().bold());
+    match format {
+        OutputFormat::Json => {
+            let list: Vec<_> = scenarios
+                .iter()
+                .map(|(scenario_path, s)| {
+                    serde_json::json!({
+                        "path": scenario_path,
+                        "name": s.scenario.name,
+                        "description": s.scenario.description,
+                        "backend": s.scenario.backend,
+                        "difficulty": s.scenario.difficulty,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&list)?);
+        }
+        OutputFormat::Text => {
+            if scenarios.is_empty() {
+                println!("No scenarios found in {}", path.display());
+                return Ok(());
+            }
 
-    for entry in entries.flatten() {
-        let scenario_file = entry.path().join("scenario.toml");
-        if scenario_file.exists()
-            && let Ok(scenario) = Scenario::load(&scenario_file)
-        {
-            println!(
-                "\n  {} ({})",
-                scenario.scenario.name.cyan().bold(),
-                scenario.scenario.difficulty.dimmed()
-            );
-            println!("    {}", scenario.scenario.description);
-            println!("    Path: {}", entry.path().display().to_string().dimmed());
+            println!("\n{}:", "Available Scenarios".white().bold());
+            for (scenario_path, scenario) in &scenarios {
+                println!(
+                    "\n  {} ({})",
+                    scenario.scenario.name.cyan().bold(),
+                    scenario.scenario.difficulty.dimmed()
+                );
+                println!("    {}", scenario.scenario.description);
+                println!("    Path: {}", scenario_path.display().to_string().dimmed());
+                if !scenario.scenario.tags.is_empty() {
+                    println!("    Tags: {}", scenario.scenario.tags.join(", ").magenta());
+                }
+            }
+            println!();
         }
     }
-    println!();
     Ok(())
 }
 
-fn show_scenario(scenario_path: &Path) -> Result<()> {
+fn show_scenario(scenario_path: &Path, format: OutputFormat) -> Result<()> {
     let scenario = Scenario::load_from_dir(scenario_path)?;
 
-    println!(
-        "\n{}: {}",
-        "Scenario".white().bold(),
-        scenario.scenario.name.cyan().bold()
-    );
-    println!("{}", "═".repeat(60));
-    println!("{}", scenario.scenario.description);
+    match format {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&scenario)?);
+        }
+        OutputFormat::Text => {
+            println!(
+                "\n{}: {}",
+                "Scenario".white().bold(),
+                scenario.scenario.name.cyan().bold()
+            );
+            println!("{}", "═".repeat(60));
+            println!("{}", scenario.scenario.description);
 
-    println!("\n{}:", "Agent Prompt".white().bold());
-    println!("{}", "─".repeat(60));
-    for line in scenario.setup.prompt.lines() {
-        println!("{}", line);
-    }
-    println!("{}", "─".repeat(60));
+            println!("\n{}:", "Agent Prompt".white().bold());
+            println!("{}", "─".repeat(60));
+            for line in scenario.setup.prompt.lines() {
+                println!("{}", line);
+            }
+            println!("{}", "─".repeat(60));
 
-    if let Some(hints) = &scenario.setup.hints {
-        println!("\n{}:", "Hints (--hints on)".white().bold());
-        for line in hints.trim().lines() {
-            println!("  {}", line.dimmed());
+            if let Some(hints) = &scenario.setup.hints {
+                println!("\n{}:", "Hints (--hints on)".white().bold());
+                for line in hints.trim().lines() {
+                    println!("  {}", line.dimmed());
+                }
+            }
+
+            if let Some(context) = &scenario.setup.context {
+                println!("\n{}:", "Additional Context".white().bold());
+                for line in context.lines() {
+                    println!("  {}", line.dimmed());
+                }
+            }
+
+            println!("\n{}:", "Expected Outcomes".white().bold());
+            for name in scenario.expected_outcomes.keys() {
+                println!("  • {}", name);
+            }
+
+            println!("\n{}:", "Scoring".white().bold());
+            if let Some(opt) = scenario.scoring.optimal_commands {
+                println!("  Optimal commands: {}", opt.to_string().green());
+            }
+            if let Some(max) = scenario.scoring.max_commands {
+                println!("  Max commands: {}", max);
+            }
+            println!();
         }
     }
-
-    if let Some(context) = &scenario.setup.context {
-        println!("\n{}:", "Additional Context".white().bold());
-        for line in context.lines() {
-            println!("  {}", line.dimmed());
-        }
-    }
-
-    println!("\n{}:", "Expected Outcomes".white().bold());
-    for name in scenario.expected_outcomes.keys() {
-        println!("  • {}", name);
-    }
-
-    println!("\n{}:", "Scoring".white().bold());
-    if let Some(opt) = scenario.scoring.optimal_commands {
-        println!("  Optimal commands: {}", opt.to_string().green());
-    }
-    if let Some(max) = scenario.scoring.max_commands {
-        println!("  Max commands: {}", max);
-    }
-    println!();
 
     Ok(())
 }
@@ -737,11 +781,11 @@ context = "Valid Priority values: Low, High"
     fn prepare_run_clears_a_stale_call_log_and_owns_the_cache() {
         let dir = tempfile::tempdir().unwrap();
         let scenario = scenario_with_hints();
-        let log = tracker_mock::call_log_path(dir.path());
+        let log = mock::call_log_path(dir.path());
         // Prime mode is left out: it would run whatever `track` is on PATH.
         for context in [runner::ContextMode::None, runner::ContextMode::Skill] {
             // A call left over from an earlier run.
-            tracker_mock::log_cli_command(dir.path(), "get_issue", &[("id", "DEMO-1")]);
+            mock::log_cli_command(dir.path(), "get_item", &[("key", "DEMO-1")]);
 
             let (cache_dir, run) = prepare_run(dir.path(), &scenario, context).unwrap();
 

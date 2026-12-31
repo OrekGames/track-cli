@@ -1,24 +1,62 @@
-[
-  {
-    "id": "field-a1",
-    "name": "State",
-    "field_type": "state[1]",
-    "required": true,
-    "values": ["Open", "In Progress", "In Review", "On hold", "Done", "Canceled"],
-    "state_values": [
-      { "name": "Open", "is_resolved": false, "ordinal": 0 },
-      { "name": "In Progress", "is_resolved": false, "ordinal": 1 },
-      { "name": "In Review", "is_resolved": false, "ordinal": 2 },
-      { "name": "On hold", "is_resolved": false, "ordinal": 3 },
-      { "name": "Done", "is_resolved": true, "ordinal": 4 },
-      { "name": "Canceled", "is_resolved": true, "ordinal": 5 }
-    ]
-  },
-  {
-    "id": "field-a2",
-    "name": "Priority",
-    "field_type": "enum[1]",
-    "required": true,
-    "values": ["Low", "Normal", "High", "Critical"]
-  }
-]
+{
+  "project_key": "ALPHA",
+  "is_project_independent": false,
+  "exhaustive_fields": true,
+  "status_field_name": "State",
+  "states": [
+    {
+      "name": "Open",
+      "stage": "todo",
+      "ordinal": 0,
+      "is_default_for_stage": true
+    },
+    {
+      "name": "In Progress",
+      "stage": "in_progress",
+      "ordinal": 1,
+      "is_default_for_stage": true
+    },
+    {
+      "name": "In Review",
+      "stage": "review",
+      "ordinal": 2,
+      "is_default_for_stage": true
+    },
+    {
+      "name": "On hold",
+      "stage": "blocked",
+      "ordinal": 3,
+      "is_default_for_stage": true
+    },
+    {
+      "name": "Done",
+      "stage": "done",
+      "ordinal": 4,
+      "is_default_for_stage": true
+    },
+    {
+      "name": "Canceled",
+      "stage": "canceled",
+      "ordinal": 5,
+      "is_default_for_stage": true
+    }
+  ],
+  "priorities": [
+    {
+      "name": "Low",
+      "level": "low"
+    },
+    {
+      "name": "Normal",
+      "level": "normal"
+    },
+    {
+      "name": "High",
+      "level": "high"
+    },
+    {
+      "name": "Critical",
+      "level": "urgent"
+    }
+  ]
+}

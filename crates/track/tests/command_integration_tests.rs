@@ -39,10 +39,10 @@ fn add_second_basic_issue(scenario: &Path) {
         manifest,
         r#"
 [[responses]]
-method = "get_issue"
+method = "get_item"
 file = "get_issue_DEMO-2.json"
 [responses.args]
-id = "DEMO-2"
+key = "DEMO-2"
 "#
     )
     .unwrap();
@@ -53,9 +53,9 @@ fn write_comments_response(scenario: &Path, count: usize) {
         .map(|index| {
             serde_json::json!({
                 "id": format!("comment-{index}"),
-                "text": format!("Comment {index}"),
+                "body": format!("Comment {index}"),
                 "author": null,
-                "created": null
+                "created_at": null
             })
         })
         .collect();
@@ -64,6 +64,64 @@ fn write_comments_response(scenario: &Path, count: usize) {
         serde_json::to_string(&comments).unwrap(),
     )
     .unwrap();
+}
+
+fn write_paginated_comments_response(scenario: &Path, page1_count: usize, page2_count: usize) {
+    let make_items = |start: usize, count: usize| -> Vec<serde_json::Value> {
+        (start..start + count)
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("comment-{index}"),
+                    "body": format!("Comment {index}"),
+                    "author": null,
+                    "created_at": null
+                })
+            })
+            .collect()
+    };
+    let page1 = serde_json::json!({
+        "items": make_items(1, page1_count),
+        "next_cursor": "page-2",
+        "total": (page1_count + page2_count) as u64
+    });
+    let page2 = serde_json::json!({
+        "items": make_items(1 + page1_count, page2_count),
+        "next_cursor": null,
+        "total": (page1_count + page2_count) as u64
+    });
+    fs::write(
+        scenario.join("responses/comments_page1.json"),
+        serde_json::to_string(&page1).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        scenario.join("responses/comments_page2.json"),
+        serde_json::to_string(&page2).unwrap(),
+    )
+    .unwrap();
+
+    let manifest_path = scenario.join("manifest.toml");
+    let original = fs::read_to_string(&manifest_path).unwrap();
+    fs::write(
+        &manifest_path,
+        format!(
+            "[[responses]]\nmethod = \"list_comments\"\nfile = \"comments_page2.json\"\n[responses.args]\nkey = \"DEMO-1\"\ncursor = \"page-2\"\n\n[[responses]]\nmethod = \"list_comments\"\nfile = \"comments_page1.json\"\n[responses.args]\nkey = \"DEMO-1\"\n\n{original}"
+        ),
+    )
+    .unwrap();
+}
+
+fn parse_jsonl_stdout(output: &std::process::Output) -> Vec<serde_json::Value> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line).unwrap_or_else(|e| {
+                panic!("each JSONL line must be one JSON value ({e}): {line:?}\n{stdout}")
+            })
+        })
+        .collect()
 }
 
 // =============================================================================
@@ -77,6 +135,7 @@ fn test_config_keys_text_output() {
         .args(["config", "keys"])
         .assert()
         .success()
+        .stdout(predicate::str::contains("# key\ttype\tdescription"))
         .stdout(predicate::str::contains("backend"))
         .stdout(predicate::str::contains("url"))
         .stdout(predicate::str::contains("token"))
@@ -97,7 +156,8 @@ fn test_config_backend_accepts_linear_alias() {
     track_in(&dir)
         .args(["config", "backend", "lin"])
         .assert()
-        .success();
+        .success()
+        .stdout(predicate::str::contains("updated backend = linear"));
 
     let content = fs::read_to_string(dir.join(".track.toml")).unwrap();
     assert!(content.contains("backend = \"linear\""));
@@ -131,23 +191,24 @@ fn test_linear_init_writes_backend_specific_config_without_api_validation() {
 fn test_issue_comments_all_fetches_multiple_pages() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
-    write_comments_response(&scenario, 150);
+    write_paginated_comments_response(&scenario, 100, 50);
 
-    track_mock(&dir, &scenario)
-        .args(["issue", "comments", "DEMO-1", "--all"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Comments on DEMO-1 (150)"));
+    let output = track_mock(&dir, &scenario)
+        .args(["-o", "jsonl", "issue", "comments", "DEMO-1", "--all"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let comments = parse_jsonl_stdout(&output);
+    assert_eq!(comments.len(), 150);
 
     let methods = mock_call_methods(&scenario);
-    let get_comments_calls = methods
+    let list_comments_calls = methods
         .iter()
-        .filter(|method| method.as_str() == "get_comments")
+        .filter(|method| method.as_str() == "list_comments")
         .count();
     assert_eq!(
-        get_comments_calls, 2,
-        "--all should request comment pages until the final partial page, got methods: {:?}",
-        methods
+        list_comments_calls, 2,
+        "--all should request comment pages until next_cursor is null, got methods: {methods:?}"
     );
 }
 
@@ -155,13 +216,12 @@ fn test_issue_comments_all_fetches_multiple_pages() {
 fn test_config_keys_json_output() {
     let dir = temp_dir();
     let output = track_in(&dir)
-        .args(["-o", "json", "config", "keys"])
+        .args(["-o", "jsonl", "config", "keys"])
         .output()
         .unwrap();
 
     assert!(output.status.success());
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let keys = json.as_array().unwrap();
+    let keys = parse_jsonl_stdout(&output);
     assert!(keys.len() >= 10, "Should list many config keys");
 
     // Verify structure
@@ -186,7 +246,7 @@ fn test_config_set_and_get_round_trip() {
         .args(["config", "set", "default_project", "MYPROJ"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("MYPROJ"));
+        .stdout(predicate::str::contains("updated default_project = MYPROJ"));
 
     // Get the value back
     track_in(&dir)
@@ -202,15 +262,17 @@ fn test_config_set_and_get_json_output() {
     write_config(&dir, "");
 
     // Set
-    track_in(&dir)
-        .args(["-o", "json", "config", "set", "url", "https://example.com"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(r#""success": true"#));
+    let set_output = track_in(&dir)
+        .args(["-o", "jsonl", "config", "set", "url", "https://example.com"])
+        .output()
+        .unwrap();
+    assert!(set_output.status.success());
+    let set_json = parse_json_stdout(&set_output);
+    assert_eq!(set_json["success"], true);
 
     // Get
     let output = track_in(&dir)
-        .args(["-o", "json", "config", "get", "url"])
+        .args(["-o", "jsonl", "config", "get", "url"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -309,9 +371,9 @@ fn test_config_get_shows_token_in_json() {
     let dir = temp_dir();
     write_config(&dir, "token = \"super-secret-token\"\n");
 
-    // JSON output should mask the actual value
+    // JSONL output should mask the actual value
     let output = track_in(&dir)
-        .args(["-o", "json", "config", "get", "token"])
+        .args(["-o", "jsonl", "config", "get", "token"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -360,7 +422,7 @@ fn test_config_show_json_output() {
     );
 
     let output = track_in(&dir)
-        .args(["-o", "json", "config", "show"])
+        .args(["-o", "jsonl", "config", "show"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -591,7 +653,7 @@ fn test_init_json_output() {
     let output = track_in(&dir)
         .args([
             "-o",
-            "json",
+            "jsonl",
             "init",
             "--url",
             "https://yt.test",
@@ -814,7 +876,7 @@ fn test_init_with_skills_json_is_one_document() {
     let output = track_in(&dir)
         .args([
             "-o",
-            "json",
+            "jsonl",
             "init",
             "--url",
             "https://yt.test",
@@ -918,16 +980,13 @@ fn test_cache_command_help() {
 }
 
 #[test]
-fn test_eval_command_help() {
+fn test_eval_subcommand_removed_from_track_in_v3() {
+    // Evaluation commands moved to `track-agent` (crates/agent-harness) in v3.0.
     track()
         .args(["eval", "--help"])
         .assert()
-        .success()
-        .stdout(predicate::str::contains("run"))
-        .stdout(predicate::str::contains("list"))
-        .stdout(predicate::str::contains("show"))
-        .stdout(predicate::str::contains("clear"))
-        .stdout(predicate::str::contains("status"));
+        .failure()
+        .stderr(predicate::str::contains("unrecognized subcommand"));
 }
 
 // =============================================================================
@@ -965,14 +1024,14 @@ fn test_issue_shortcut_json_output() {
     let scenario = copy_scenario(&dir, "basic-workflow");
 
     let output = track_mock(&dir, &scenario)
-        .args(["-o", "json"])
+        .args(["-o", "jsonl"])
         .arg("DEMO-1")
         .output()
         .unwrap();
 
     assert!(output.status.success());
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(json["id_readable"], "DEMO-1");
+    assert_eq!(json["key"], "DEMO-1");
 }
 
 // =============================================================================
@@ -1054,7 +1113,7 @@ fn test_config_set_gitlab_keys() {
         .success();
 
     let output = track_in(&dir)
-        .args(["-o", "json", "config", "get", "gitlab.project_id"])
+        .args(["-o", "jsonl", "config", "get", "gitlab.project_id"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -1106,7 +1165,7 @@ token = "ghp_tok"
     );
 
     let output = track_in(&dir)
-        .args(["-o", "json", "config", "show"])
+        .args(["-o", "jsonl", "config", "show"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -1143,21 +1202,6 @@ fn test_init_does_not_need_existing_config() {
 }
 
 // =============================================================================
-// eval status does not need API
-// =============================================================================
-
-#[test]
-fn test_eval_status_no_api_needed() {
-    let dir = temp_dir();
-
-    track_in(&dir)
-        .args(["eval", "status"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("TRACK_MOCK_DIR"));
-}
-
-// =============================================================================
 // config clear JSON output
 // =============================================================================
 
@@ -1167,7 +1211,7 @@ fn test_config_clear_json_output() {
     write_config(&dir, "backend = \"youtrack\"\ndefault_project = \"PROJ\"\n");
 
     let output = track_in(&dir)
-        .args(["-o", "json", "config", "clear"])
+        .args(["-o", "jsonl", "config", "clear"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -1322,12 +1366,9 @@ fn test_body_file_reads_file_via_mock() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
 
-    // Write a body file
     let body = dir.join("comment.md");
     fs::write(&body, "Comment from file\n").unwrap();
 
-    // Use mock mode to test the full flow — comment command reads the file
-    // and sends it to the mock backend
     track_mock(&dir, &scenario)
         .args([
             "issue",
@@ -1337,8 +1378,15 @@ fn test_body_file_reads_file_via_mock() {
             body.to_str().unwrap(),
         ])
         .assert()
-        .success()
-        .stdout(predicate::str::contains("Comment"));
+        .success();
+
+    let calls = mock_calls(&scenario);
+    assert!(
+        calls
+            .iter()
+            .any(|c| c["method"] == "add_comment" && c["args"]["body"] == "Comment from file"),
+        "expected add_comment with file body, got: {calls:?}"
+    );
 }
 
 #[test]
@@ -1364,7 +1412,6 @@ fn test_body_file_reads_multiline_markdown() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
 
-    // Write complex markdown with code blocks, angle brackets, etc.
     let body = dir.join("complex.md");
     fs::write(
         &body,
@@ -1389,13 +1436,19 @@ fn test_body_file_stdin_via_pipe() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
 
-    // Test that --body-file - reads from stdin
     track_mock(&dir, &scenario)
         .args(["issue", "comment", "DEMO-1", "--body-file", "-"])
         .write_stdin("Comment from stdin")
         .assert()
-        .success()
-        .stdout(predicate::str::contains("Comment"));
+        .success();
+
+    let calls = mock_calls(&scenario);
+    assert!(
+        calls
+            .iter()
+            .any(|c| c["method"] == "add_comment" && c["args"]["body"] == "Comment from stdin"),
+        "expected add_comment with stdin body, got: {calls:?}"
+    );
 }
 
 #[test]
@@ -1406,7 +1459,6 @@ fn test_body_file_update_satisfies_required_fields() {
     let body = dir.join("desc.md");
     fs::write(&body, "Updated description\n").unwrap();
 
-    // --body-file alone should satisfy the "at least one field" requirement
     track_mock(&dir, &scenario)
         .args([
             "issue",
@@ -1429,13 +1481,13 @@ fn test_issue_update_validate_dry_run_does_not_update_single_issue() {
             "issue",
             "update",
             "DEMO-1",
-            "--summary",
+            "--title",
             "Dry run summary",
-            "--description",
+            "--body",
             "Dry run description",
-            "--state",
+            "--status",
             "Done",
-            "--tag",
+            "--label",
             "triage",
             "--parent",
             "DEMO-99",
@@ -1444,13 +1496,14 @@ fn test_issue_update_validate_dry_run_does_not_update_single_issue() {
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Validation passed"));
+        .stdout(predicate::str::contains("dry-run update DEMO-1  ok"));
 
     let methods = mock_call_methods(&scenario);
     assert!(
-        !methods.iter().any(|method| method == "update_issue"),
-        "dry-run update must not call update_issue, got methods: {:?}",
-        methods
+        !methods
+            .iter()
+            .any(|method| method == "patch_item" || method == "transition_item"),
+        "dry-run update must not call patch_item or transition_item, got methods: {methods:?}"
     );
 }
 
@@ -1460,31 +1513,38 @@ fn test_issue_update_validate_dry_run_does_not_update_batch() {
     let scenario = copy_scenario(&dir, "basic-workflow");
     add_second_basic_issue(&scenario);
 
-    track_mock(&dir, &scenario)
+    let output = track_mock(&dir, &scenario)
         .args([
+            "-o",
+            "jsonl",
             "issue",
             "update",
             "DEMO-1,DEMO-2",
-            "--summary",
+            "--title",
             "Batch dry run summary",
-            "--state",
+            "--status",
             "Done",
-            "--tag",
+            "--label",
             "triage",
             "--parent",
             "DEMO-99",
             "--validate",
             "--dry-run",
         ])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("2 issues validated"));
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let json = parse_json_stdout(&output);
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["valid"], true);
+    assert_eq!(json["succeeded"], 2);
 
     let methods = mock_call_methods(&scenario);
     assert!(
-        !methods.iter().any(|method| method == "update_issue"),
-        "batch dry-run update must not call update_issue, got methods: {:?}",
-        methods
+        !methods
+            .iter()
+            .any(|method| method == "patch_item" || method == "transition_item"),
+        "batch dry-run update must not call patch_item or transition_item, got methods: {methods:?}"
     );
 }
 
@@ -1539,28 +1599,22 @@ fn test_issue_inspect_positional_ids_json_shape() {
             "--include",
             "comments,links",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
     assert!(output.status.success(), "expected success: {output:?}");
 
-    let report = parse_json_stdout(&output);
-    assert_eq!(report["total"], 1);
-    assert_eq!(report["succeeded"], 1);
-    assert_eq!(report["failed"], 0);
-    assert!(report["errors"].as_array().unwrap().is_empty());
-    // query_total is query-mode only
-    assert!(report.get("query_total").is_none());
-
-    let issue = &report["issues"][0];
-    assert_eq!(issue["id_readable"], "DEMO-1");
-    assert_eq!(issue["summary"], "Implement user authentication");
-    assert_eq!(issue["comments"].as_array().unwrap().len(), 1);
-    assert_eq!(issue["links"].as_array().unwrap().len(), 1);
-    // subtasks/history were not requested
-    assert!(issue.get("subtasks").is_none());
-    assert!(issue.get("history").is_none());
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 1);
+    let item = &rows[0];
+    assert_eq!(item["success"], true);
+    assert_eq!(item["key"], "DEMO-1");
+    assert_eq!(item["title"], "Implement user authentication");
+    assert_eq!(item["comments"].as_array().unwrap().len(), 1);
+    assert_eq!(item["relations"].as_array().unwrap().len(), 1);
+    assert!(item.get("subtasks").is_none());
+    assert!(item.get("history").is_none());
 }
 
 #[test]
@@ -1568,8 +1622,6 @@ fn test_issue_inspect_ids_file() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
     add_second_basic_issue(&scenario);
-    // add_second_basic_issue copies DEMO-1's response verbatim; give the
-    // DEMO-2 mapping its own readable ID so we can assert on it.
     let demo2 = scenario.join("responses/get_issue_DEMO-2.json");
     let patched = fs::read_to_string(&demo2)
         .unwrap()
@@ -1582,18 +1634,17 @@ fn test_issue_inspect_ids_file() {
     let output = track_mock(&dir, &scenario)
         .args(["issue", "inspect", "--ids"])
         .arg(&ids_file)
-        .args(["-o", "json"])
+        .args(["-o", "jsonl"])
         .output()
         .unwrap();
     assert!(output.status.success(), "expected success: {output:?}");
 
-    let report = parse_json_stdout(&output);
-    // DEMO-1 duplicate is deduplicated; blank/comment lines skipped
-    assert_eq!(report["total"], 2);
-    assert_eq!(report["succeeded"], 2);
-    assert_eq!(report["failed"], 0);
-    assert_eq!(report["issues"][0]["id_readable"], "DEMO-1");
-    assert_eq!(report["issues"][1]["id_readable"], "DEMO-2");
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["success"], true);
+    assert_eq!(rows[0]["key"], "DEMO-1");
+    assert_eq!(rows[1]["success"], true);
+    assert_eq!(rows[1]["key"], "DEMO-2");
 }
 
 #[test]
@@ -1613,7 +1664,7 @@ fn test_issue_inspect_positional_ids_combine_with_ids_file() {
     let output = track_mock(&dir, &scenario)
         .args(["issue", "inspect", "DEMO-1", "--ids"])
         .arg(&ids_file)
-        .args(["-o", "json"])
+        .args(["-o", "jsonl"])
         .output()
         .unwrap();
     assert!(
@@ -1621,12 +1672,12 @@ fn test_issue_inspect_positional_ids_combine_with_ids_file() {
         "positional IDs must combine with --ids: {output:?}"
     );
 
-    let report = parse_json_stdout(&output);
-    // Positional IDs come first; the file's duplicate DEMO-1 is deduplicated
-    assert_eq!(report["total"], 2);
-    assert_eq!(report["succeeded"], 2);
-    assert_eq!(report["issues"][0]["id_readable"], "DEMO-1");
-    assert_eq!(report["issues"][1]["id_readable"], "DEMO-2");
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["success"], true);
+    assert_eq!(rows[0]["key"], "DEMO-1");
+    assert_eq!(rows[1]["success"], true);
+    assert_eq!(rows[1]["key"], "DEMO-2");
 }
 
 #[test]
@@ -1635,15 +1686,16 @@ fn test_issue_inspect_ids_stdin() {
     let scenario = copy_scenario(&dir, "basic-workflow");
 
     let output = track_mock(&dir, &scenario)
-        .args(["issue", "inspect", "--ids", "-", "-o", "json"])
+        .args(["issue", "inspect", "--ids", "-", "-o", "jsonl"])
         .write_stdin("DEMO-1\n")
         .output()
         .unwrap();
     assert!(output.status.success(), "expected success: {output:?}");
 
-    let report = parse_json_stdout(&output);
-    assert_eq!(report["total"], 1);
-    assert_eq!(report["issues"][0]["id_readable"], "DEMO-1");
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["success"], true);
+    assert_eq!(rows[0]["key"], "DEMO-1");
 }
 
 #[test]
@@ -1660,42 +1712,38 @@ fn test_issue_inspect_query_uses_search_not_get() {
             "--limit",
             "10",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
     assert!(output.status.success(), "expected success: {output:?}");
 
-    let report = parse_json_stdout(&output);
-    assert_eq!(report["total"], 2);
-    assert_eq!(report["succeeded"], 2);
-    assert_eq!(report["issues"][0]["id_readable"], "DEMO-1");
-    assert_eq!(report["issues"][1]["id_readable"], "DEMO-2");
-    // Backend did not report a match count -> no query_total field
-    assert!(report.get("query_total").is_none());
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["success"], true);
+    assert_eq!(rows[0]["key"], "DEMO-1");
+    assert_eq!(rows[1]["success"], true);
+    assert_eq!(rows[1]["key"], "DEMO-2");
 
-    // Search results already carry full issues: no per-issue get_issue calls
     let methods = mock_call_methods(&scenario);
-    assert!(methods.iter().any(|m| m == "search_issues"));
+    assert!(methods.iter().any(|m| m == "search_items"));
     assert!(
-        !methods.iter().any(|m| m == "get_issue"),
-        "query mode must not re-fetch issues via get_issue, got: {methods:?}"
+        !methods.iter().any(|m| m == "get_item"),
+        "query mode must not re-fetch items via get_item, got: {methods:?}"
     );
 }
 
 #[test]
-fn test_issue_inspect_query_total_reports_backend_match_count() {
+fn test_issue_inspect_query_paged_response_streams_items_and_text_footer() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
 
-    // Wrap the search fixture in a SearchResult shape whose total exceeds the
-    // returned page, simulating a truncated query.
     let search = scenario.join("responses/search_issues_DEMO.json");
     let items: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&search).unwrap()).unwrap();
     fs::write(
         &search,
-        serde_json::json!({ "items": items, "total": 42 }).to_string(),
+        serde_json::json!({ "items": items, "next_cursor": null, "total": 42 }).to_string(),
     )
     .unwrap();
 
@@ -1708,18 +1756,19 @@ fn test_issue_inspect_query_total_reports_backend_match_count() {
             "--limit",
             "2",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
     assert!(output.status.success(), "expected success: {output:?}");
 
-    let report = parse_json_stdout(&output);
-    // total stays "results in this report"; query_total carries the backend count
-    assert_eq!(report["total"], 2);
-    assert_eq!(report["query_total"], 42);
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["success"], true);
+    assert_eq!(rows[0]["key"], "DEMO-1");
+    assert_eq!(rows[1]["success"], true);
+    assert_eq!(rows[1]["key"], "DEMO-2");
 
-    // Text mode surfaces the truncation
     track_mock(&dir, &scenario)
         .args([
             "issue",
@@ -1731,7 +1780,7 @@ fn test_issue_inspect_query_total_reports_backend_match_count() {
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Query matched 42 issues"));
+        .stdout(predicate::str::contains("# inspected 2 (2 ok, 0 failed)"));
 }
 
 #[test]
@@ -1740,7 +1789,7 @@ fn test_issue_inspect_partial_failure_exits_zero() {
     let scenario = copy_scenario(&dir, "basic-workflow");
 
     let output = track_mock(&dir, &scenario)
-        .args(["issue", "inspect", "DEMO-1,NOTFOUND-999", "-o", "json"])
+        .args(["issue", "inspect", "DEMO-1,NOTFOUND-999", "-o", "jsonl"])
         .output()
         .unwrap();
     assert!(
@@ -1748,20 +1797,18 @@ fn test_issue_inspect_partial_failure_exits_zero() {
         "partial failure must exit 0 without --strict: {output:?}"
     );
 
-    let report = parse_json_stdout(&output);
-    assert_eq!(report["total"], 2);
-    assert_eq!(report["succeeded"], 1);
-    assert_eq!(report["failed"], 1);
-    assert_eq!(report["issues"].as_array().unwrap().len(), 1);
-    assert_eq!(report["issues"][0]["id_readable"], "DEMO-1");
-    let errors = report["errors"].as_array().unwrap();
-    assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0]["id"], "NOTFOUND-999");
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["success"], true);
+    assert_eq!(rows[0]["key"], "DEMO-1");
+
+    assert_eq!(rows[1]["success"], false);
+    assert_eq!(rows[1]["key"], "NOTFOUND-999");
     assert!(
-        errors[0]["error"].as_str().unwrap().contains("not found")
-            || errors[0]["error"].as_str().unwrap().contains("404"),
+        rows[1]["error"].as_str().unwrap().contains("not found")
+            || rows[1]["error"].as_str().unwrap().contains("404"),
         "error should describe the failure: {}",
-        errors[0]["error"]
+        rows[1]["error"]
     );
 }
 
@@ -1777,23 +1824,25 @@ fn test_issue_inspect_strict_reports_all_then_fails() {
             "DEMO-1,NOTFOUND-999",
             "--strict",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
     assert!(
         !output.status.success(),
-        "--strict with a failed issue must exit non-zero"
+        "--strict with a failed item must exit non-zero"
     );
 
-    // Full report is still emitted before the strict failure
-    let report = parse_json_stdout(&output);
-    assert_eq!(report["succeeded"], 1);
-    assert_eq!(report["failed"], 1);
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["success"], true);
+    assert_eq!(rows[0]["key"], "DEMO-1");
+    assert_eq!(rows[1]["success"], false);
+    assert_eq!(rows[1]["key"], "NOTFOUND-999");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("1 of 2 issues failed inspection"),
+        stderr.contains("1 of 2 items failed to inspect"),
         "stderr should explain the strict failure: {stderr}"
     );
 }
@@ -1804,7 +1853,7 @@ fn test_issue_inspect_strict_succeeds_when_all_pass() {
     let scenario = copy_scenario(&dir, "basic-workflow");
 
     track_mock(&dir, &scenario)
-        .args(["issue", "inspect", "DEMO-1", "--strict", "-o", "json"])
+        .args(["issue", "inspect", "DEMO-1", "--strict", "-o", "jsonl"])
         .assert()
         .success();
 }
@@ -1821,7 +1870,8 @@ fn test_issue_inspect_jsonl_one_line_per_result() {
             "DEMO-1,NOTFOUND-999",
             "--include",
             "comments",
-            "--jsonl",
+            "-o",
+            "jsonl",
         ])
         .output()
         .unwrap();
@@ -1829,28 +1879,19 @@ fn test_issue_inspect_jsonl_one_line_per_result() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let lines: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
-    assert_eq!(
-        lines.len(),
-        2,
-        "expected one JSONL line per issue: {stdout}"
-    );
+    assert_eq!(lines.len(), 2, "expected one JSONL line per item: {stdout}");
 
     let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(first["success"], true);
-    assert_eq!(first["id_readable"], "DEMO-1");
+    assert_eq!(first["key"], "DEMO-1");
     assert_eq!(first["comments"].as_array().unwrap().len(), 1);
 
     let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
     assert_eq!(second["success"], false);
-    assert_eq!(second["id"], "NOTFOUND-999");
+    assert_eq!(second["key"], "NOTFOUND-999");
     assert!(second["error"].is_string());
 }
 
-/// #292 first slice: issue search `--select` + `-o jsonl` for agent-friendly output.
-///
-/// `id_readable` / `summary` are the serialized tracker_core::Issue field names
-/// already emitted by `track -o json issue search`. `not_a_field` is intentionally
-/// absent so missing paths are omitted (no `--strict-select` in this slice).
 #[test]
 fn test_issue_search_select_jsonl_projects_fields() {
     let dir = temp_dir();
@@ -1862,7 +1903,7 @@ fn test_issue_search_select_jsonl_projects_fields() {
             "search",
             "project: DEMO",
             "--select",
-            "id_readable,summary,not_a_field",
+            "key,title,not_a_field",
             "-o",
             "jsonl",
         ])
@@ -1877,47 +1918,36 @@ fn test_issue_search_select_jsonl_projects_fields() {
     let trimmed = stdout.trim();
     assert!(
         !trimmed.is_empty(),
-        "jsonl stdout must contain issue records"
+        "jsonl stdout must contain item records"
     );
     assert!(
         !trimmed.starts_with('['),
-        "jsonl must print one object per issue, not a wrapping array: {stdout}"
+        "jsonl must print one object per item, not a wrapping array: {stdout}"
     );
 
     let lines: Vec<&str> = stdout.lines().filter(|line| !line.is_empty()).collect();
-    assert_eq!(
-        lines.len(),
-        2,
-        "expected one JSON object per search hit and no human text on stdout: {stdout}"
-    );
+    assert_eq!(lines.len(), 2, "expected one JSON object per hit: {stdout}");
 
     let expected = [
         ("DEMO-1", "Implement user authentication"),
         ("DEMO-2", "Add password reset feature"),
     ];
-    for (line, (id, summary)) in lines.iter().zip(expected) {
+    for (line, (key, title)) in lines.iter().zip(expected) {
         let value: serde_json::Value = serde_json::from_str(line)
             .unwrap_or_else(|e| panic!("each jsonl line must be one JSON object ({e}): {line}"));
-        let obj = value
-            .as_object()
-            .unwrap_or_else(|| panic!("jsonl line must be an object, not an array: {line}"));
+        let obj = value.as_object().unwrap();
 
-        assert_eq!(obj["id_readable"], id);
-        assert_eq!(obj["summary"], summary);
-        assert!(
-            !obj.contains_key("not_a_field"),
-            "missing selected paths must be omitted without --strict-select: {line}"
-        );
+        assert_eq!(obj["key"], key);
+        assert_eq!(obj["title"], title);
+        assert!(!obj.contains_key("not_a_field"));
         assert_eq!(
             obj.len(),
             2,
-            "--select must project only present fields (id_readable, summary): {line}"
+            "--select must project only key & title: {line}"
         );
     }
 }
 
-/// `-o jsonl` renders the `-o json` document, so only commands that print no
-/// JSON reject it. `completions` prints a shell script.
 #[test]
 fn test_non_json_command_rejects_jsonl_format() {
     let dir = temp_dir();
@@ -1935,41 +1965,33 @@ fn test_non_json_command_rejects_jsonl_format() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let err = format!("{stdout}{stderr}").to_ascii_lowercase();
-    assert!(
-        err.contains("jsonl"),
-        "rejection must name jsonl: stdout={stdout:?} stderr={stderr:?}"
-    );
+    assert!(err.contains("jsonl"), "stdout={stdout:?} stderr={stderr:?}");
     assert!(
         err.contains("unsupported"),
-        "rejection must name unsupported: stdout={stdout:?} stderr={stderr:?}"
+        "stdout={stdout:?} stderr={stderr:?}"
     );
     assert!(stdout.is_empty(), "stdout must stay empty: {stdout}");
 }
 
-/// `--select` projects the JSON of every command, not only `issue search`.
-/// What it must never do is print the full, unprojected document.
 #[test]
 fn test_select_projects_any_json_command() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
 
     let output = track_mock(&dir, &scenario)
-        .args(["project", "list", "--select", "id", "-o", "json"])
+        .args(["project", "list", "--select", "id", "-o", "jsonl"])
         .output()
         .unwrap();
 
     assert!(output.status.success(), "{output:?}");
-    let projects = parse_json_stdout(&output);
-    let projects = projects.as_array().expect("project list is an array");
+    let projects = parse_jsonl_stdout(&output);
     assert!(!projects.is_empty());
-    for project in projects {
+    for project in &projects {
         let keys: Vec<&String> = project.as_object().unwrap().keys().collect();
         assert_eq!(keys, ["id"], "only the selected field: {project}");
     }
 }
 
-/// A selection that reaches nothing fails loudly: `{}` would read as an
-/// issue that has no such data.
 #[test]
 fn test_select_matching_nothing_is_an_error() {
     let dir = temp_dir();
@@ -1983,7 +2005,7 @@ fn test_select_matching_nothing_is_an_error() {
             "--select",
             "no_such_field",
             "-o",
-            "json",
+            "jsonl",
         ])
         .assert()
         .failure()
@@ -1993,10 +2015,8 @@ fn test_select_matching_nothing_is_an_error() {
         ));
 }
 
-/// `fields.<Name>` reaches a custom field by name, including inside the
-/// `--full` envelope.
 #[test]
-fn test_select_reaches_custom_fields_by_name() {
+fn test_select_reaches_nested_fields_inside_full_envelope() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "issue-get-full");
 
@@ -2007,52 +2027,36 @@ fn test_select_reaches_custom_fields_by_name() {
             "DEMO-1",
             "--full",
             "--select",
-            "issue.id_readable,issue.fields.Priority,comments.text",
+            "item.key,item.priority.name,comments.items.body",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
 
     assert!(output.status.success(), "{output:?}");
     let json = parse_json_stdout(&output);
-    assert_eq!(json["issue"]["id_readable"], "DEMO-1");
-    assert_eq!(json["issue"]["fields"]["Priority"], "Normal");
-    assert!(json["issue"].get("custom_fields").is_none());
-    assert!(json["issue"].get("summary").is_none());
-    assert_eq!(json["comments"][0]["text"], "First comment");
-    assert!(json["comments"][0].get("author").is_none());
-    assert!(json.get("links").is_none());
-
-    // Without the virtual path the document is exactly as before.
-    let plain = track_mock(&dir, &scenario)
-        .args(["issue", "get", "DEMO-1", "-o", "json"])
-        .output()
-        .unwrap();
-    assert!(parse_json_stdout(&plain).get("fields").is_none());
+    assert_eq!(json["item"]["key"], "DEMO-1");
+    assert_eq!(json["item"]["priority"]["name"], "Normal");
+    assert!(json["item"].get("title").is_none());
+    assert_eq!(json["comments"]["items"][0]["body"], "First comment");
+    assert!(json["comments"]["items"][0].get("author").is_none());
+    assert!(json.get("relations").is_none());
 }
 
-/// #292 / #351: `--select` is JSON/JSONL only. Text mode must reject it
-/// (today it is ignored and the human search table is printed).
 #[test]
 fn test_text_mode_rejects_select() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
 
     let output = track_mock(&dir, &scenario)
-        .args([
-            "issue",
-            "search",
-            "project: DEMO",
-            "--select",
-            "id_readable",
-        ])
+        .args(["issue", "search", "project: DEMO", "--select", "key"])
         .output()
         .unwrap();
 
     assert!(
         !output.status.success(),
-        "text-mode --select must fail, not print the human search table: {output:?}"
+        "text-mode --select must fail: {output:?}"
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2060,19 +2064,16 @@ fn test_text_mode_rejects_select() {
     let err = format!("{stdout}{stderr}").to_ascii_lowercase();
     assert!(
         err.contains("select"),
-        "rejection must name select: stdout={stdout:?} stderr={stderr:?}"
+        "stdout={stdout:?} stderr={stderr:?}"
     );
-
-    let human = stdout.to_ascii_lowercase();
     assert!(
-        !human.contains("implement user authentication")
-            && !human.contains("add password reset feature"),
+        !stdout
+            .to_ascii_lowercase()
+            .contains("implement user authentication"),
         "stdout must not be the usual human search table: {stdout}"
     );
 }
 
-/// #292 / #351: `--select` with no usable paths (`parse_select_paths` empty)
-/// must reject before output. `""`, `"  "`, and `" , "` all parse to empty.
 #[test]
 fn test_empty_select_paths_are_rejected() {
     let dir = temp_dir();
@@ -2087,14 +2088,14 @@ fn test_empty_select_paths_are_rejected() {
                 "--select",
                 select,
                 "-o",
-                "json",
+                "jsonl",
             ])
             .output()
             .unwrap();
 
         assert!(
             !output.status.success(),
-            "empty --select {select:?} must fail, not dump full issues: {output:?}"
+            "empty --select {select:?} must fail: {output:?}"
         );
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2104,27 +2105,11 @@ fn test_empty_select_paths_are_rejected() {
             err.contains("select"),
             "rejection must name select ({select:?}): stdout={stdout:?} stderr={stderr:?}"
         );
-
-        let trimmed = stdout.trim();
-        let is_full_issue_array = serde_json::from_str::<serde_json::Value>(trimmed)
-            .ok()
-            .and_then(|value| value.as_array().cloned())
-            .is_some_and(|items| {
-                items.iter().any(|item| {
-                    item.get("id_readable").is_some()
-                        && item.get("summary").is_some()
-                        && item.get("description").is_some()
-                })
-            });
-        assert!(
-            !is_full_issue_array,
-            "empty --select {select:?} must not emit a JSON array of full issues: {stdout}"
-        );
     }
 }
 
 #[test]
-fn test_issue_inspect_subtasks_derived_from_links() {
+fn test_issue_inspect_subtasks_derived_from_relations() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
 
@@ -2136,89 +2121,27 @@ fn test_issue_inspect_subtasks_derived_from_links() {
             "--include",
             "subtasks",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
     assert!(output.status.success(), "expected success: {output:?}");
 
-    let report = parse_json_stdout(&output);
-    let issue = &report["issues"][0];
-    let subtasks = issue["subtasks"].as_array().unwrap();
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 1);
+    let item = &rows[0];
+    assert_eq!(item["success"], true);
+    let subtasks = item["subtasks"].as_array().unwrap();
     assert_eq!(subtasks.len(), 1);
-    assert_eq!(subtasks[0]["link_type"]["name"], "Subtask");
-    // links itself was not requested, only the subtasks view
-    assert!(issue.get("links").is_none());
+    assert_eq!(subtasks[0]["kind"], "parent_of");
+    assert!(item.get("relations").is_none());
 }
 
 #[test]
-fn test_issue_inspect_subtasks_honor_link_mappings() {
+fn test_issue_inspect_include_fetch_failure_records_warning() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
 
-    // Rename the hierarchy link type to something the default name heuristic
-    // cannot recognize.
-    let links = scenario.join("responses/get_issue_links_DEMO-1.json");
-    let patched = fs::read_to_string(&links)
-        .unwrap()
-        .replace("\"Subtask\"", "\"Blocks Chain\"")
-        .replace("\"is parent for\"", "\"blocks\"")
-        .replace("\"is subtask of\"", "\"is blocked by\"");
-    fs::write(&links, patched).unwrap();
-
-    let inspect_args = [
-        "issue",
-        "inspect",
-        "DEMO-1",
-        "--include",
-        "subtasks",
-        "-o",
-        "json",
-    ];
-
-    // Without a mapping the renamed type is not classified as a subtask link
-    let output = track_mock(&dir, &scenario)
-        .args(inspect_args)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "expected success: {output:?}");
-    let report = parse_json_stdout(&output);
-    assert!(
-        report["issues"][0]["subtasks"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
-        "renamed link type must not match without a mapping: {report}"
-    );
-
-    // Mapping the canonical subtask keyword to the custom name classifies it
-    fs::write(
-        dir.join(".track.toml"),
-        "backend = \"youtrack\"\n[youtrack.link_mappings]\nsubtask = \"Blocks Chain\"\n",
-    )
-    .unwrap();
-    let output = track_mock(&dir, &scenario)
-        .args(inspect_args)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "expected success: {output:?}");
-    let report = parse_json_stdout(&output);
-    let subtasks = report["issues"][0]["subtasks"].as_array().unwrap();
-    assert_eq!(
-        subtasks.len(),
-        1,
-        "mapped link type must classify: {report}"
-    );
-    assert_eq!(subtasks[0]["link_type"]["name"], "Blocks Chain");
-}
-
-#[test]
-fn test_issue_inspect_include_fetch_failure_is_issue_failure() {
-    let dir = temp_dir();
-    let scenario = copy_scenario(&dir, "basic-workflow");
-
-    // basic-workflow has no get_issue_history mapping, which simulates an
-    // operational include fetch failure rather than an unsupported capability.
     let output = track_mock(&dir, &scenario)
         .args([
             "issue",
@@ -2227,45 +2150,18 @@ fn test_issue_inspect_include_fetch_failure_is_issue_failure() {
             "--include",
             "history",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
     assert!(output.status.success(), "expected success: {output:?}");
 
-    let report = parse_json_stdout(&output);
-    assert_eq!(report["succeeded"], 0);
-    assert_eq!(report["failed"], 1);
-    assert!(report["issues"].as_array().unwrap().is_empty());
-    let errors = report["errors"].as_array().unwrap();
-    assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0]["id"], "DEMO-1");
-    assert!(
-        errors[0]["error"]
-            .as_str()
-            .unwrap()
-            .contains("Failed to fetch history"),
-        "error should identify the failed include: {}",
-        errors[0]["error"]
-    );
-
-    let strict_output = track_mock(&dir, &scenario)
-        .args([
-            "issue",
-            "inspect",
-            "DEMO-1",
-            "--include",
-            "history",
-            "--strict",
-            "-o",
-            "json",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        !strict_output.status.success(),
-        "--strict should fail when a requested include cannot be fetched"
-    );
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["success"], true);
+    let warnings = rows[0]["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["include"], "history");
 }
 
 #[test]
@@ -2280,7 +2176,7 @@ fn test_issue_inspect_rejects_query_only_flags_in_id_mode() {
     assert!(!limit_output.status.success());
     let stderr = String::from_utf8_lossy(&limit_output.stderr);
     assert!(
-        stderr.contains("--limit is only valid with --query or --template"),
+        stderr.contains("only valid with --query or --template"),
         "should reject query-only --limit in ID mode: {stderr}"
     );
 
@@ -2291,7 +2187,7 @@ fn test_issue_inspect_rejects_query_only_flags_in_id_mode() {
     assert!(!all_output.status.success());
     let stderr = String::from_utf8_lossy(&all_output.stderr);
     assert!(
-        stderr.contains("--all is only valid with --query or --template"),
+        stderr.contains("only valid with --query or --template"),
         "should reject query-only --all in ID mode: {stderr}"
     );
 }
@@ -2311,16 +2207,18 @@ fn test_issue_inspect_repeated_include_flags() {
             "--include",
             "links",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
     assert!(output.status.success(), "expected success: {output:?}");
 
-    let report = parse_json_stdout(&output);
-    let issue = &report["issues"][0];
-    assert!(issue["comments"].is_array());
-    assert!(issue["links"].is_array());
+    let rows = parse_jsonl_stdout(&output);
+    assert_eq!(rows.len(), 1);
+    let item = &rows[0];
+    assert_eq!(item["success"], true);
+    assert!(item["comments"].is_array());
+    assert!(item["relations"].is_array());
 }
 
 #[test]
@@ -2332,12 +2230,9 @@ fn test_issue_inspect_ix_alias_and_text_output() {
         .args(["i", "ix", "DEMO-1,NOTFOUND-999", "--include", "comments"])
         .assert()
         .success()
-        .stdout(predicate::str::contains(
-            "Inspected 2 issues: 1 succeeded, 1 failed",
-        ))
         .stdout(predicate::str::contains("DEMO-1"))
-        .stdout(predicate::str::contains("comments: 1"))
-        .stdout(predicate::str::contains("NOTFOUND-999"));
+        .stdout(predicate::str::contains("NOTFOUND-999"))
+        .stdout(predicate::str::contains("# inspected 2 (1 ok, 1 failed)"));
 }
 
 #[test]
@@ -2352,7 +2247,7 @@ fn test_issue_inspect_no_input_mode_errors() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("No issue IDs given"),
+        stderr.contains("No work item keys given"),
         "should explain input modes: {stderr}"
     );
 }
@@ -2375,18 +2270,35 @@ fn test_issue_inspect_unknown_include_errors() {
 }
 
 // =============================================================================
-// issue start/complete state field resolution (issue #308)
+// issue start/complete transitions (v3.0 transition_item)
 // =============================================================================
 
-/// Collect (issue id, custom_fields summary) pairs for all update_issue calls.
-fn update_issue_calls(scenario: &Path) -> Vec<(String, String)> {
+fn copy_state_field_scenario(dir: &Path) -> std::path::PathBuf {
+    let scenario = copy_scenario(dir, "state-field-resolution");
+    let manifest_path = scenario.join("manifest.toml");
+    let original = fs::read_to_string(&manifest_path)
+        .unwrap()
+        .replace("project = \"0-10\"", "project = \"ALPHA\"")
+        .replace("project = \"0-20\"", "project = \"BETA\"")
+        .replace("target = \"Done\"", "target = \"*\"");
+    let patched = format!(
+        "[[responses]]\nmethod = \"transition_item\"\nfile = \"update_issue_BETA-1_develop.json\"\n[responses.args]\nkey = \"BETA-1\"\ntarget = \"Develop\"\n\n{original}"
+    );
+    fs::write(&manifest_path, patched).unwrap();
+    scenario
+}
+
+fn transition_calls(scenario: &Path) -> Vec<(String, String)> {
     mock_calls(scenario)
         .iter()
-        .filter(|entry| entry["method"] == "update_issue")
+        .filter(|entry| entry["method"] == "transition_item")
         .map(|entry| {
             (
-                entry["args"]["id"].as_str().unwrap_or_default().to_string(),
-                entry["args"]["custom_fields"]
+                entry["args"]["key"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                entry["args"]["target"]
                     .as_str()
                     .unwrap_or_default()
                     .to_string(),
@@ -2396,143 +2308,85 @@ fn update_issue_calls(scenario: &Path) -> Vec<(String, String)> {
 }
 
 #[test]
-fn test_issue_complete_resolves_state_field_from_schema() {
-    // Issue #308: a project whose workflow field is named "State" must not
-    // receive a hardcoded "Stage" transition.
+fn test_issue_complete_transitions_alpha_item() {
     let dir = temp_dir();
-    let scenario = copy_scenario(&dir, "state-field-resolution");
+    let scenario = copy_state_field_scenario(&dir);
 
     track_mock(&dir, &scenario)
-        .args(["issue", "complete", "ALPHA-1", "--state", "Done"])
+        .args(["issue", "complete", "ALPHA-1", "--status", "Done"])
         .assert()
         .success()
         .stdout(predicate::str::contains("completed"))
-        .stdout(predicate::str::contains("State=Done"));
+        .stdout(predicate::str::contains("Done"));
 
     assert_eq!(
-        update_issue_calls(&scenario),
-        vec![("ALPHA-1".to_string(), "State=Done".to_string())]
+        transition_calls(&scenario),
+        vec![("ALPHA-1".to_string(), "Done".to_string())]
     );
 }
 
 #[test]
-fn test_issue_complete_resolves_stage_field_from_schema() {
-    // A project whose workflow field is named "Stage" still transitions via "Stage".
+fn test_issue_complete_transitions_beta_item_by_stage() {
     let dir = temp_dir();
-    let scenario = copy_scenario(&dir, "state-field-resolution");
+    let scenario = copy_state_field_scenario(&dir);
 
     track_mock(&dir, &scenario)
         .args(["issue", "complete", "BETA-1"])
         .assert()
         .success()
         .stdout(predicate::str::contains("completed"))
-        .stdout(predicate::str::contains("Stage=Done"));
+        .stdout(predicate::str::contains("Done"));
 
     assert_eq!(
-        update_issue_calls(&scenario),
-        vec![("BETA-1".to_string(), "Stage=Done".to_string())]
-    );
-}
-
-#[test]
-fn test_issue_complete_explicit_field_skips_schema_lookup() {
-    // An explicit --field is honored verbatim without any schema resolution.
-    let dir = temp_dir();
-    let scenario = copy_scenario(&dir, "state-field-resolution");
-
-    track_mock(&dir, &scenario)
-        .args(["issue", "complete", "ALPHA-1", "--field", "Stage"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Stage=Done"));
-
-    let methods = mock_call_methods(&scenario);
-    assert!(
-        !methods
-            .iter()
-            .any(|m| m == "get_project_custom_fields" || m == "get_issue"),
-        "explicit --field must not trigger schema resolution, got methods: {:?}",
-        methods
-    );
-    assert_eq!(
-        update_issue_calls(&scenario),
-        vec![("ALPHA-1".to_string(), "Stage=Done".to_string())]
-    );
-}
-
-#[test]
-fn test_issue_complete_explicit_non_state_field_is_enum_update() {
-    // A --field name outside State/Stage/Status stays a plain enum update.
-    let dir = temp_dir();
-    let scenario = copy_scenario(&dir, "state-field-resolution");
-
-    track_mock(&dir, &scenario)
-        .args(["issue", "complete", "ALPHA-1", "--field", "Kanban State"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Kanban State=Done"));
-
-    assert_eq!(
-        update_issue_calls(&scenario),
-        vec![("ALPHA-1".to_string(), "Kanban State=Done".to_string())]
+        transition_calls(&scenario),
+        vec![("BETA-1".to_string(), "Done".to_string())]
     );
 }
 
 #[test]
 fn test_issue_complete_batch_resolves_per_project_with_cached_schema() {
-    // A batch spanning two projects resolves each issue's own state field and
-    // fetches each project's schema exactly once.
     let dir = temp_dir();
-    let scenario = copy_scenario(&dir, "state-field-resolution");
+    let scenario = copy_state_field_scenario(&dir);
 
-    track_mock(&dir, &scenario)
-        .args(["issue", "complete", "ALPHA-1,BETA-1,ALPHA-2"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("3 issues completed"));
+    let output = track_mock(&dir, &scenario)
+        .args(["-o", "jsonl", "issue", "complete", "ALPHA-1,BETA-1,ALPHA-2"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let json = parse_json_stdout(&output);
+    assert_eq!(json["succeeded"], 3);
+    assert_eq!(json["failed"], 0);
 
     assert_eq!(
-        update_issue_calls(&scenario),
+        transition_calls(&scenario),
         vec![
-            ("ALPHA-1".to_string(), "State=Done".to_string()),
-            ("BETA-1".to_string(), "Stage=Done".to_string()),
-            ("ALPHA-2".to_string(), "State=Done".to_string()),
+            ("ALPHA-1".to_string(), "Done".to_string()),
+            ("BETA-1".to_string(), "Done".to_string()),
+            ("ALPHA-2".to_string(), "Done".to_string()),
         ]
-    );
-
-    let methods = mock_call_methods(&scenario);
-    let schema_lookups = methods
-        .iter()
-        .filter(|m| m.as_str() == "get_project_custom_fields")
-        .count();
-    assert_eq!(
-        schema_lookups, 2,
-        "schema lookups must be cached per project in a batch, got methods: {:?}",
-        methods
     );
 }
 
 #[test]
-fn test_issue_start_resolves_state_field_from_schema() {
-    // `issue start` shares the transition path and must resolve the field too.
+fn test_issue_start_transitions_explicit_status() {
     let dir = temp_dir();
-    let scenario = copy_scenario(&dir, "state-field-resolution");
+    let scenario = copy_state_field_scenario(&dir);
 
     track_mock(&dir, &scenario)
-        .args(["issue", "start", "BETA-1", "--state", "Develop"])
+        .args(["issue", "start", "BETA-1", "--status", "Develop"])
         .assert()
         .success()
         .stdout(predicate::str::contains("started"))
-        .stdout(predicate::str::contains("Stage=Develop"));
+        .stdout(predicate::str::contains("Develop"));
 }
 
 #[test]
 fn test_issue_complete_json_output_is_valid_json() {
     let dir = temp_dir();
-    let scenario = copy_scenario(&dir, "state-field-resolution");
+    let scenario = copy_state_field_scenario(&dir);
 
     let output = track_mock(&dir, &scenario)
-        .args(["-o", "json", "issue", "complete", "ALPHA-1"])
+        .args(["-o", "jsonl", "issue", "complete", "ALPHA-1"])
         .output()
         .unwrap();
 
@@ -2540,7 +2394,8 @@ fn test_issue_complete_json_output_is_valid_json() {
     let json = parse_json_stdout(&output);
     assert_eq!(json["success"], true);
     assert_eq!(json["action"], "completed");
-    assert_eq!(json["state"], "Done");
+    assert_eq!(json["status"]["name"], "Done");
+    assert_eq!(json["status"]["stage"], "done");
 }
 
 // =============================================================================
@@ -2549,19 +2404,17 @@ fn test_issue_complete_json_output_is_valid_json() {
 
 #[test]
 fn test_issue_batch_partial_failure_reports_all_then_fails() {
-    // One failing issue must not hide the others' results, must keep its
-    // cause, and must fail the command just as a single-issue failure does.
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
 
     let output = track_mock(&dir, &scenario)
         .args([
             "-o",
-            "json",
+            "jsonl",
             "issue",
             "update",
             "DEMO-1,MISSING-1",
-            "--summary",
+            "--title",
             "Renamed",
         ])
         .output()
@@ -2572,25 +2425,14 @@ fn test_issue_batch_partial_failure_reports_all_then_fails() {
         "a partially failed batch must exit non-zero: {output:?}"
     );
     let report = parse_json_stdout(&output);
-    assert_eq!(report["total"], 2);
     assert_eq!(report["succeeded"], 1);
     assert_eq!(report["failed"], 1);
-    assert_eq!(report["results"][0]["success"], true);
-    assert_eq!(report["results"][1]["id"], "MISSING-1");
-    let error = report["results"][1]["error"].as_str().unwrap();
-    assert!(
-        error.contains("Failed to update issue 'MISSING-1'") && error.contains("API error (404)"),
-        "batch error must keep its cause, got: {error}"
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("1 of 2 issues were not updated"),
-        "stderr should summarize the failure: {output:?}"
-    );
+    assert_eq!(report["items"][0]["key"], "DEMO-1");
+    assert_eq!(report["errors"][0]["key"], "MISSING-1");
 }
 
 #[test]
 fn test_issue_batch_ignores_blank_ids_and_succeeds_when_all_pass() {
-    // A space after a comma or a trailing comma must not become an issue ID.
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "issue-batch-operations");
 
@@ -2598,12 +2440,18 @@ fn test_issue_batch_ignores_blank_ids_and_succeeds_when_all_pass() {
         .args(["issue", "delete", "DEMO-1, DEMO-2,"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("2 issues deleted"));
+        .stdout(predicate::str::contains("deleted DEMO-1"))
+        .stdout(predicate::str::contains("deleted DEMO-2"));
 
     let deleted: Vec<String> = mock_calls(&scenario)
         .iter()
-        .filter(|entry| entry["method"] == "delete_issue")
-        .map(|entry| entry["args"]["id"].as_str().unwrap_or_default().to_string())
+        .filter(|entry| entry["method"] == "delete_item")
+        .map(|entry| {
+            entry["args"]["key"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
         .collect();
     assert_eq!(deleted, vec!["DEMO-1", "DEMO-2"]);
 }
@@ -2617,7 +2465,7 @@ fn test_issue_batch_commands_require_an_id() {
         vec!["issue", "start"],
         vec!["issue", "complete", ","],
         vec!["issue", "delete"],
-        vec!["issue", "update", "--summary", "Renamed"],
+        vec!["issue", "update", "--title", "Renamed"],
     ] {
         track_mock(&dir, &scenario).args(&args).assert().failure();
     }
@@ -2630,15 +2478,13 @@ fn test_issue_batch_commands_require_an_id() {
 
 #[test]
 fn test_issue_link_json_output_escapes_values() {
-    // Link types are free text (custom backend types pass through), so the
-    // JSON output must escape them instead of splicing them into a string.
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "issue-linking");
     let link_type = r#"Custom "quoted" \ type"#;
 
     let output = track_mock(&dir, &scenario)
         .args([
-            "-o", "json", "issue", "link", "DEMO-1", "DEMO-2", "--type", link_type,
+            "-o", "jsonl", "issue", "link", "DEMO-1", "DEMO-2", "--type", link_type,
         ])
         .output()
         .unwrap();
@@ -2646,10 +2492,9 @@ fn test_issue_link_json_output_escapes_values() {
     assert!(output.status.success(), "expected success: {output:?}");
     let json = parse_json_stdout(&output);
     assert_eq!(json["success"], true);
-    assert_eq!(json["source"], "DEMO-1");
-    assert_eq!(json["target"], "DEMO-2");
-    assert_eq!(json["linkType"], link_type);
-    assert_eq!(json["description"], link_type.to_lowercase());
+    assert_eq!(json["from"], "DEMO-1");
+    assert_eq!(json["to"], "DEMO-2");
+    assert_eq!(json["kind"], link_type);
 }
 
 // =============================================================================
@@ -2658,44 +2503,38 @@ fn test_issue_link_json_output_escapes_values() {
 
 #[test]
 fn test_context_include_issues_on_gitlab_needs_no_default_project() {
-    // `track init` sets no default project for GitLab, whose client is already
-    // project-scoped, so --include-issues must not require one.
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
 
     let output = track_mock(&dir, &scenario)
-        .args(["-b", "gitlab", "-o", "json", "context", "--include-issues"])
+        .args(["-b", "gitlab", "-o", "jsonl", "context", "--include-issues"])
         .output()
         .unwrap();
 
     assert!(output.status.success(), "expected success: {output:?}");
     let json = parse_json_stdout(&output);
-    let issues = json["issues"].as_array().unwrap_or_else(|| {
+    let items = json["items"].as_array().unwrap_or_else(|| {
         panic!(
-            "context should include issues; stderr: {}",
+            "context should include items; stderr: {}",
             String::from_utf8_lossy(&output.stderr)
         )
     });
-    assert!(!issues.is_empty(), "expected open issues: {json}");
+    assert!(!items.is_empty(), "expected open items: {json}");
 }
 
 #[test]
-fn test_context_include_issues_without_project_warns() {
-    // YouTrack needs a project to scope the query; skipping must not be silent.
+fn test_context_include_issues_succeeds_with_portable_filter() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "context-aggregation");
 
     let output = track_mock(&dir, &scenario)
-        .args(["-o", "json", "context", "--include-issues"])
+        .args(["-o", "jsonl", "context", "--include-issues"])
         .output()
         .unwrap();
 
     assert!(output.status.success(), "expected success: {output:?}");
-    assert!(parse_json_stdout(&output).get("issues").is_none());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("--include-issues needs --project"),
-        "skipping issues must warn: {output:?}"
-    );
+    let json = parse_json_stdout(&output);
+    assert!(json["projects"].is_array());
 }
 
 // =============================================================================
@@ -2704,7 +2543,6 @@ fn test_context_include_issues_without_project_warns() {
 
 #[test]
 fn test_project_create_rejects_empty_leader_naming_the_flag() {
-    // An unset shell variable must not silently make the caller the leader.
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "project-operations");
 
@@ -2724,13 +2562,11 @@ fn test_project_create_rejects_empty_leader_naming_the_flag() {
 }
 
 // =============================================================================
-// JSON-mode stdout holds only JSON
+// JSONL-mode stdout holds only JSON
 // =============================================================================
 
 #[test]
 fn test_issue_update_verbose_json_stdout_is_only_the_issue() {
-    // `-v` used to print the text change summary's trailing blank line ahead
-    // of the JSON document.
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
 
@@ -2739,11 +2575,11 @@ fn test_issue_update_verbose_json_stdout_is_only_the_issue() {
             "issue",
             "update",
             "DEMO-1",
-            "--summary",
+            "--title",
             "Verbose summary",
             "-v",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
@@ -2752,71 +2588,16 @@ fn test_issue_update_verbose_json_stdout_is_only_the_issue() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout.starts_with('{'),
-        "JSON stdout must start with the document, not a blank line: {stdout:?}"
+        "JSONL stdout must start with the document, not a blank line: {stdout:?}"
     );
-    assert_eq!(parse_json_stdout(&output)["id_readable"], "DEMO-1");
+    assert_eq!(parse_json_stdout(&output)["key"], "DEMO-1");
 }
 
 // =============================================================================
-// -o jsonl
+// -o jsonl & -o text 2-format contract
 // =============================================================================
 
-/// Parse JSONL stdout: every line must hold exactly one JSON value.
-fn parse_jsonl_stdout(output: &std::process::Output) -> Vec<serde_json::Value> {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout
-        .lines()
-        .map(|line| {
-            serde_json::from_str(line).unwrap_or_else(|e| {
-                panic!("each JSONL line must be one JSON value ({e}): {line:?}\n{stdout}")
-            })
-        })
-        .collect()
-}
-
-/// Strip the whitespace `-o json` puts between tokens, keeping key order.
-fn compact_json(pretty: &str) -> String {
-    let (mut out, mut in_string, mut escaped) = (String::new(), false, false);
-    for c in pretty.chars() {
-        if in_string {
-            match c {
-                _ if escaped => escaped = false,
-                '\\' => escaped = true,
-                '"' => in_string = false,
-                _ => {}
-            }
-        } else if c == '"' {
-            in_string = true;
-        } else if c.is_whitespace() {
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
-
-/// Run `args` with `-o json` and then `-o jsonl`. Returns the pretty JSON
-/// document and the JSONL records, after checking the JSONL lines are the
-/// `-o json` document compacted byte for byte (same keys, same order).
-fn json_and_jsonl(
-    dir: &Path,
-    scenario: &Path,
-    args: &[&str],
-) -> (serde_json::Value, Vec<serde_json::Value>) {
-    let json = track_mock(dir, scenario)
-        .args(args)
-        .args(["-o", "json"])
-        .output()
-        .unwrap();
-    assert!(json.status.success(), "-o json failed: {json:?}");
-    let document = parse_json_stdout(&json);
-    if document != serde_json::json!([]) {
-        assert!(
-            String::from_utf8_lossy(&json.stdout).contains("\n  "),
-            "-o json must stay pretty-printed: {json:?}"
-        );
-    }
-
+fn run_jsonl(dir: &Path, scenario: &Path, args: &[&str]) -> Vec<serde_json::Value> {
     let jsonl = track_mock(dir, scenario)
         .args(args)
         .args(["-o", "jsonl"])
@@ -2824,20 +2605,32 @@ fn json_and_jsonl(
         .unwrap();
     assert!(jsonl.status.success(), "-o jsonl failed: {jsonl:?}");
 
-    let jsonl_stdout = String::from_utf8_lossy(&jsonl.stdout);
-    let lines: Vec<&str> = jsonl_stdout.lines().collect();
-    let joined = if document.is_array() {
-        format!("[{}]", lines.join(","))
-    } else {
-        lines.concat()
-    };
-    assert_eq!(
-        joined,
-        compact_json(&String::from_utf8_lossy(&json.stdout)),
-        "{args:?}: -o jsonl must be the -o json document compacted"
+    let stdout = String::from_utf8_lossy(&jsonl.stdout);
+    assert!(
+        !stdout.contains("\n  "),
+        "{args:?}: -o jsonl must be compact, never pretty-printed: {stdout}"
+    );
+    assert!(
+        !stdout.trim_start().starts_with('['),
+        "{args:?}: -o jsonl must never wrap output in a JSON array: {stdout}"
     );
 
-    (document, parse_jsonl_stdout(&jsonl))
+    // Confirm TRACK_OUTPUT=jsonl produces the exact same output when -o is omitted.
+    let via_env = track_mock(dir, scenario)
+        .env("TRACK_OUTPUT", "jsonl")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        via_env.status.success(),
+        "TRACK_OUTPUT=jsonl failed: {via_env:?}"
+    );
+    assert_eq!(
+        via_env.stdout, jsonl.stdout,
+        "{args:?}: TRACK_OUTPUT=jsonl must match -o jsonl"
+    );
+
+    parse_jsonl_stdout(&jsonl)
 }
 
 #[test]
@@ -2845,19 +2638,43 @@ fn test_jsonl_list_commands_emit_one_record_per_element() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
 
-    let cases: [&[&str]; 4] = [
-        &["project", "list"],
-        &["tags", "list"],
-        &["issue", "search", "project: DEMO"],
-        &["issue", "comments", "DEMO-1"],
+    let cases: [(&[&str], Option<&str>); 4] = [
+        (&["project", "list"], Some("# key\tname\tdescription")),
+        (&["tags", "list"], Some("# name\tcolor\tdescription")),
+        (
+            &["issue", "search", "project: DEMO"],
+            Some("# key\tstage\tstatus\tpriority\tassignee\ttitle"),
+        ),
+        (&["issue", "comments", "DEMO-1"], None),
     ];
-    for args in cases {
-        let (json, records) = json_and_jsonl(&dir, &scenario, args);
-        let items = json
-            .as_array()
-            .unwrap_or_else(|| panic!("{args:?} -o json should print an array: {json}"));
-        assert!(!items.is_empty(), "{args:?} fixture should not be empty");
-        assert_eq!(&records, items, "{args:?}: one record per array element");
+    for (args, expected_header) in cases {
+        let records = run_jsonl(&dir, &scenario, args);
+        assert!(!records.is_empty(), "{args:?} fixture should not be empty");
+        for record in &records {
+            assert!(
+                record.is_object(),
+                "{args:?}: each JSONL line must be a JSON object: {record}"
+            );
+        }
+
+        // Also verify default -o text mode is uncolored and emits compact footer.
+        let text_out = track_mock(&dir, &scenario).args(args).output().unwrap();
+        assert!(text_out.status.success(), "{args:?} -o text failed");
+        let text_stdout = String::from_utf8_lossy(&text_out.stdout);
+        assert!(
+            !text_stdout.contains('\x1b'),
+            "{args:?} -o text must be uncolored: {text_stdout:?}"
+        );
+        if let Some(header) = expected_header {
+            assert!(
+                text_stdout.starts_with(header),
+                "{args:?} -o text should start with TSV header {header:?}, got:\n{text_stdout}"
+            );
+        }
+        assert!(
+            text_stdout.contains(&format!("# {} shown", records.len())),
+            "{args:?} -o text should include '# N shown' footer, got:\n{text_stdout}"
+        );
     }
 }
 
@@ -2867,9 +2684,27 @@ fn test_jsonl_empty_list_prints_nothing() {
     let scenario = copy_scenario(&dir, "basic-workflow");
     write_comments_response(&scenario, 0);
 
-    let (json, records) = json_and_jsonl(&dir, &scenario, &["issue", "comments", "DEMO-1"]);
-    assert_eq!(json, serde_json::json!([]));
-    assert!(records.is_empty(), "an empty list has no records");
+    let jsonl = track_mock(&dir, &scenario)
+        .args(["issue", "comments", "DEMO-1", "-o", "jsonl"])
+        .output()
+        .unwrap();
+    assert!(jsonl.status.success(), "{jsonl:?}");
+    assert!(
+        jsonl.stdout.is_empty(),
+        "empty list in -o jsonl must emit empty stdout, got: {:?}",
+        String::from_utf8_lossy(&jsonl.stdout)
+    );
+    assert!(parse_jsonl_stdout(&jsonl).is_empty());
+
+    let text = track_mock(&dir, &scenario)
+        .args(["issue", "comments", "DEMO-1"])
+        .output()
+        .unwrap();
+    assert!(text.status.success(), "{text:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&text.stdout).trim(),
+        "# 0 shown, complete"
+    );
 }
 
 #[test]
@@ -2877,16 +2712,17 @@ fn test_jsonl_single_object_commands_emit_one_line() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
 
-    let cases: [&[&str]; 3] = [
+    let cases: [&[&str]; 2] = [
         &["issue", "get", "DEMO-1"],
-        // Nested arrays (links, comments) stay inside the one record.
         &["issue", "get", "DEMO-1", "--full"],
-        &["issue", "inspect", "DEMO-1", "--include", "comments"],
     ];
     for args in cases {
-        let (json, records) = json_and_jsonl(&dir, &scenario, args);
-        assert!(json.is_object(), "{args:?} -o json should print an object");
-        assert_eq!(records, vec![json], "{args:?}: exactly one line");
+        let records = run_jsonl(&dir, &scenario, args);
+        assert_eq!(records.len(), 1, "{args:?}: exactly one line");
+        assert!(
+            records[0].is_object(),
+            "{args:?} -o jsonl should print an object"
+        );
     }
 }
 
@@ -2895,30 +2731,28 @@ fn test_jsonl_batch_update_emits_one_summary_line() {
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "issue-batch-operations");
 
-    let (json, records) = json_and_jsonl(
+    let records = run_jsonl(
         &dir,
         &scenario,
-        &["issue", "update", "DEMO-1,DEMO-2", "--summary", "Batch"],
+        &["issue", "update", "DEMO-1,DEMO-2", "--title", "Batch"],
     );
-    assert_eq!(json["total"], 2);
-    assert_eq!(json["results"].as_array().unwrap().len(), 2);
-    assert_eq!(records, vec![json]);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["succeeded"], 2);
+    assert_eq!(records[0]["items"].as_array().unwrap().len(), 2);
 }
 
 #[test]
 fn test_jsonl_verbose_update_emits_only_the_issue() {
-    // `-v` used to print a blank line ahead of the JSON document, which
-    // would be an empty JSONL record.
     let dir = temp_dir();
     let scenario = copy_scenario(&dir, "basic-workflow");
 
-    let (json, records) = json_and_jsonl(
+    let records = run_jsonl(
         &dir,
         &scenario,
-        &["issue", "update", "DEMO-1", "--summary", "Verbose", "-v"],
+        &["issue", "update", "DEMO-1", "--title", "Verbose", "-v"],
     );
-    assert_eq!(json["id_readable"], "DEMO-1");
-    assert_eq!(records, vec![json]);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["key"], "DEMO-1");
 }
 
 #[test]

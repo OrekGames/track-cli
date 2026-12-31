@@ -1,6 +1,3 @@
-# Issue Linking Scenario
-# Tests: issue link with different relationship types
-
 [scenario]
 name = "issue-linking"
 description = "Test linking issues with various relationship types"
@@ -28,10 +25,10 @@ Issues DEMO-1 through DEMO-8 exist in the project.
 """
 
 [expected_outcomes]
-relates_link = { method_called = "link_issues", min_calls = 1 }
-depends_link = { method_called = "link_issues", min_calls = 1 }
-blocks_link = { method_called = "link_issues", min_calls = 1 }
-subtask_link = { method_called = "link_issues", min_calls = 1 }
+relates_link = { method_called = "add_relation", min_calls = 1 }
+depends_link = { method_called = "add_relation", min_calls = 1 }
+blocks_link = { method_called = "add_relation", min_calls = 1 }
+subtask_link = { method_called = "add_relation", min_calls = 1 }
 
 [scoring]
 min_commands = 4

@@ -1,8 +1,4 @@
-# Request-to-Response Mapping for validation-dry-run scenario
-
-# =============================================================================
-# Project Operations
-# =============================================================================
+# v3.0 MockBackend manifest
 
 [[responses]]
 method = "list_projects"
@@ -12,58 +8,30 @@ file = "list_projects.json"
 method = "get_project"
 file = "get_project_DEMO.json"
 [responses.args]
-id = "DEMO"
+key = "DEMO"
 
 [[responses]]
-method = "get_project_custom_fields"
+method = "project_schema"
 file = "project_custom_fields.json"
 [responses.args]
-project_id = "*"
-
-# =============================================================================
-# Issue Operations
-# =============================================================================
+project = "*"
 
 [[responses]]
-method = "get_issue"
+method = "get_item"
 file = "get_issue_DEMO-1.json"
 [responses.args]
-id = "DEMO-1"
-
-# =============================================================================
-# Validation Operations
-# =============================================================================
+key = "DEMO-1"
 
 [[responses]]
-method = "validate_issue"
-file = "validate_success.json"
-
-[[responses]]
-method = "dry_run_create"
-file = "dry_run_create.json"
-
-[[responses]]
-method = "dry_run_update"
-file = "dry_run_update.json"
-
-# =============================================================================
-# Create/Update (if validation passes and they proceed)
-# =============================================================================
-
-[[responses]]
-method = "create_issue"
+method = "create_item"
 file = "create_issue_success.json"
 
 [[responses]]
-method = "update_issue"
+method = "patch_item"
 file = "update_issue_success.json"
 [responses.args]
-id = "*"
-
-# =============================================================================
-# Supporting Operations
-# =============================================================================
+key = "*"
 
 [[responses]]
-method = "list_tags"
+method = "list_labels"
 file = "list_tags.json"

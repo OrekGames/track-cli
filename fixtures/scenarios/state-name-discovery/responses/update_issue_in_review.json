@@ -1,22 +1,28 @@
 {
   "id": "2-2",
-  "id_readable": "DEMO-2",
-  "summary": "Issue DEMO-2",
+  "key": "DEMO-2",
   "project": {
     "id": "0-1",
-    "short_name": "DEMO"
+    "key": "DEMO",
+    "name": null
   },
-  "custom_fields": [
-    {
-      "State": {
-        "name": "Stage",
-        "value": "In Review",
-        "is_resolved": false
-      }
-    }
-  ],
-  "tags": [],
-  "description": null,
-  "created": "2024-01-20T10:00:00Z",
-  "updated": "2024-01-20T10:00:00Z"
+  "kind": null,
+  "milestone": null,
+  "title": "Issue DEMO-2",
+  "body": null,
+  "body_lossy": false,
+  "status": {
+    "name": "In Review",
+    "stage": "review"
+  },
+  "priority": null,
+  "assignees": [],
+  "labels": [],
+  "parent_key": null,
+  "attributes": {},
+  "url": null,
+  "version": null,
+  "created_at": "2024-01-20T10:00:00Z",
+  "updated_at": "2024-01-20T10:00:00Z",
+  "resolved_at": null
 }

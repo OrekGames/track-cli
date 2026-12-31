@@ -67,7 +67,7 @@ an `--all` flag that fetches page after page of results for you:
 
 ```bash
 track i s "project: PROJ #Unresolved" --all      # All unresolved issues
-track -o json i s "project: PROJ" --all           # As JSON for scripting
+track -o jsonl i s "project: PROJ" --all         # As JSON Lines for scripting
 track article list -p PROJ --all                  # All wiki pages in a project
 ```
 
@@ -76,11 +76,11 @@ default; raise it with the `TRACK_MAX_RESULTS` environment variable. `--all`
 conflicts with `--limit` and `--skip`.
 
 When `--all` stops at the cap with more results left, track says so instead of
-presenting the list as complete: a hint on stderr in text, JSON and JSONL
-output, and the last line of `-o agent` output:
+presenting the list as complete: a `# ...` footer on the last line of `-o text`
+output, or a `warning:` line on stderr in `-o jsonl` output (keeping stdout
+pure JSONL):
 
 ```
-  ┄┄ 1000 results shown (--all stopped at the 1000-result cap)  ·  more exist: narrow the query or raise TRACK_MAX_RESULTS
 # 1000 shown, cut at TRACK_MAX_RESULTS=1000; more exist: narrow the query or raise TRACK_MAX_RESULTS
 ```
 
@@ -91,9 +91,9 @@ wiki page instead of only the first `--limit` comments, under the same cap. Comm
 have no query to narrow, so their hint says only to raise `TRACK_MAX_RESULTS`.
 
 `issue inspect --all` caps the issue set and each issue's comments the same
-way: a capped issue set adds `capped_at` to the JSON report (plus the stderr
-hint) and a note to the text report, and an issue whose comments were cut gets
-a `comments` entry in its `warnings`. `issue get --full` reads the whole
-comment thread under the same cap; when the cap cut it, the JSON envelope adds
-`comments_capped_at` (with the stderr hint) and the text and agent views stop
-calling the comments they show the newest.
+way: a capped issue set adds a `# cut at TRACK_MAX_RESULTS=...` footer in
+`-o text` (or a `warning:` line on stderr in `-o jsonl`), and an issue whose
+comments were cut gets a `comments` entry in its `warnings`. `issue get --full`
+reads the whole comment thread under the same cap; when the cap cuts it, the
+JSONL envelope marks `comments.capped: true` (with the stderr warning) and
+`-o text` appends the `# ... cut at TRACK_MAX_RESULTS=...` footer.

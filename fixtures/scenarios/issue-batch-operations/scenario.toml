@@ -1,6 +1,3 @@
-# Issue Batch Operations Scenario
-# Tests: batch update, delete, start, complete with comma-separated IDs
-
 [scenario]
 name = "issue-batch-operations"
 description = "Test batch operations on multiple issues using comma-separated IDs"
@@ -29,10 +26,10 @@ Priority: Low, Normal, High, Critical
 """
 
 [expected_outcomes]
-batch_update = { method_called = "update_issue", min_calls = 3 }
-batch_start = { method_called = "update_issue", min_calls = 2 }
-batch_complete = { method_called = "update_issue", min_calls = 2 }
-batch_delete = { method_called = "delete_issue", min_calls = 2 }
+batch_update = { method_called = "patch_item", min_calls = 3 }
+batch_start = { method_called = "transition_item", min_calls = 2 }
+batch_complete = { method_called = "transition_item", min_calls = 2 }
+batch_delete = { method_called = "delete_item", min_calls = 2 }
 
 [scoring]
 min_commands = 4

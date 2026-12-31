@@ -1,39 +1,42 @@
 {
   "id": "1",
-  "id_readable": "octocat/hello-world#1",
-  "summary": "Found a bug in the greeting module",
-  "description": "The greeting module returns 'Hello World' instead of 'Hello, World!' with proper punctuation.",
+  "key": "octocat/hello-world#1",
   "project": {
     "id": "octocat/hello-world",
-    "name": "hello-world",
-    "short_name": "octocat/hello-world"
+    "key": "octocat/hello-world",
+    "name": "hello-world"
   },
-  "custom_fields": [
+  "kind": "bug",
+  "milestone": null,
+  "title": "Found a bug in the greeting module",
+  "body": "The greeting module returns 'Hello World' instead of 'Hello, World!' with proper punctuation.",
+  "body_lossy": false,
+  "status": {
+    "name": "Open",
+    "stage": "todo"
+  },
+  "priority": null,
+  "assignees": [
     {
-      "State": {
-        "name": "Status",
-        "value": "Open",
-        "is_resolved": false
-      }
-    },
-    {
-      "SingleEnum": {
-        "name": "Type",
-        "value": "bug"
-      }
-    },
-    {
-      "SingleUser": {
-        "name": "Assignee",
-        "login": "octocat",
-        "display_name": "The Octocat"
-      }
+      "handle": "octocat",
+      "name": "The Octocat"
     }
   ],
-  "tags": [
-    {"id": "bug", "name": "bug"},
-    {"id": "good first issue", "name": "good first issue"}
+  "labels": [
+    {
+      "id": "bug",
+      "name": "bug"
+    },
+    {
+      "id": "good first issue",
+      "name": "good first issue"
+    }
   ],
-  "created": "2024-01-10T09:00:00Z",
-  "updated": "2024-01-15T14:30:00Z"
+  "parent_key": null,
+  "attributes": {},
+  "url": null,
+  "version": null,
+  "created_at": "2024-01-10T09:00:00Z",
+  "updated_at": "2024-01-15T14:30:00Z",
+  "resolved_at": null
 }

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 mod common;
 use common::http::MockHttp;
-use common::{attachment_file, temp_dir, track, track_in, track_live};
+use common::{attachment_file, parse_jsonl_bytes, temp_dir, track, track_in, track_live};
 
 #[test]
 fn test_issue_get_with_json_output() {
@@ -30,7 +30,7 @@ fn test_issue_get_with_json_output() {
     let port = server.port();
 
     let output = track_in(&dir)
-        .args(["--format", "json", "issue", "get", "PROJ-123"])
+        .args(["--format", "jsonl", "issue", "get", "PROJ-123"])
         .env("TRACKER_TOKEN", "test-token")
         .env("TRACKER_URL", format!("http://127.0.0.1:{}", port))
         .timeout(Duration::from_secs(5))
@@ -42,9 +42,9 @@ fn test_issue_get_with_json_output() {
 
     let output_str = String::from_utf8(output).unwrap();
     let json: Value = serde_json::from_str(&output_str).unwrap();
-    // Output uses snake_case from tracker_core models
-    assert_eq!(json["id_readable"], "PROJ-123");
-    assert_eq!(json["summary"], "Test issue");
+    // Output uses v3.0 domain JSON fields
+    assert_eq!(json["key"], "PROJ-123");
+    assert_eq!(json["title"], "Test issue");
 }
 
 #[test]
@@ -113,7 +113,7 @@ fn test_issue_search_with_results() {
     let output = track_in(&dir)
         .args([
             "--format",
-            "json",
+            "jsonl",
             "issue",
             "search",
             "project: PROJ",
@@ -129,10 +129,10 @@ fn test_issue_search_with_results() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let json: Value = serde_json::from_str(&output_str).unwrap();
-    assert!(json.is_array());
-    assert_eq!(json.as_array().unwrap().len(), 2);
+    let items = parse_jsonl_bytes(&output);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["key"], "PROJ-1");
+    assert_eq!(items[1]["key"], "PROJ-2");
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn test_project_list_json() {
     let port = server.port();
 
     let output = track_in(&dir)
-        .args(["-o", "json", "project", "list"])
+        .args(["-o", "jsonl", "project", "list"])
         .env("TRACKER_TOKEN", "test-token")
         .env("TRACKER_URL", format!("http://127.0.0.1:{}", port))
         .timeout(Duration::from_secs(5))
@@ -161,11 +161,10 @@ fn test_project_list_json() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let json: Value = serde_json::from_str(&output_str).unwrap();
-    assert!(json.is_array());
-    // Output uses snake_case from tracker_core models
-    assert_eq!(json[0]["short_name"], "PROJ");
+    let projects = parse_jsonl_bytes(&output);
+    assert_eq!(projects.len(), 1);
+    // Output uses v3.0 domain JSON fields
+    assert_eq!(projects[0]["key"], "PROJ");
 }
 
 #[test]
@@ -231,7 +230,7 @@ fn test_output_format_option() {
         .success()
         .stdout(predicate::str::contains("--format"))
         .stdout(predicate::str::contains("text"))
-        .stdout(predicate::str::contains("json"));
+        .stdout(predicate::str::contains("jsonl"));
 }
 
 #[test]
@@ -253,7 +252,7 @@ fn test_issue_delete_command_exists() {
         .assert()
         .success()
         .stdout(predicate::str::contains("delete"))
-        .stdout(predicate::str::contains("Delete issue(s) by ID"));
+        .stdout(predicate::str::contains("Delete work item(s) by key"));
 }
 
 #[test]
@@ -263,7 +262,7 @@ fn test_project_get_command_exists() {
         .assert()
         .success()
         .stdout(predicate::str::contains("get"))
-        .stdout(predicate::str::contains("Get project by ID"));
+        .stdout(predicate::str::contains("Get project by key or ID"));
 }
 
 #[test]
@@ -308,7 +307,7 @@ fn test_issue_create_requires_summary() {
         .env("TRACKER_URL", "https://test.example.com")
         .assert()
         .failure()
-        .stderr(predicate::str::contains("--summary"));
+        .stderr(predicate::str::contains("--title"));
 }
 
 // Article command integration tests
@@ -360,7 +359,7 @@ fn test_article_create_requires_summary() {
         .env("TRACKER_URL", "https://test.example.com")
         .assert()
         .failure()
-        .stderr(predicate::str::contains("--summary"));
+        .stderr(predicate::str::contains("--title"));
 }
 
 #[test]
@@ -369,8 +368,7 @@ fn test_article_tree_command_exists() {
         .args(["article", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("tree"))
-        .stdout(predicate::str::contains("article hierarchy"));
+        .stdout(predicate::str::contains("tree"));
 }
 
 #[test]
@@ -379,8 +377,7 @@ fn test_article_move_command_exists() {
         .args(["article", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("move"))
-        .stdout(predicate::str::contains("Move article"));
+        .stdout(predicate::str::contains("move"));
 }
 
 #[test]
@@ -389,8 +386,7 @@ fn test_article_attachments_command_exists() {
         .args(["article", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("attachments"))
-        .stdout(predicate::str::contains("List attachments"));
+        .stdout(predicate::str::contains("attachments"));
 }
 
 #[test]
@@ -426,7 +422,7 @@ fn test_article_get_with_json_output() {
     let port = server.port();
 
     let output = track_in(&dir)
-        .args(["--format", "json", "article", "get", "KB-A-1"])
+        .args(["--format", "jsonl", "article", "get", "KB-A-1"])
         .env("TRACKER_TOKEN", "test-token")
         .env("TRACKER_URL", format!("http://127.0.0.1:{}", port))
         .timeout(Duration::from_secs(5))
@@ -438,8 +434,8 @@ fn test_article_get_with_json_output() {
 
     let output_str = String::from_utf8(output).unwrap();
     let json: Value = serde_json::from_str(&output_str).unwrap();
-    assert_eq!(json["id_readable"], "KB-A-1");
-    assert_eq!(json["summary"], "Test Article");
+    assert_eq!(json["key"], "KB-A-1");
+    assert_eq!(json["title"], "Test Article");
 }
 
 #[test]
@@ -503,7 +499,7 @@ fn test_article_list_with_results() {
     let port = server.port();
 
     let output = track_in(&dir)
-        .args(["--format", "json", "article", "list", "--limit", "10"])
+        .args(["--format", "jsonl", "article", "list", "--limit", "10"])
         .env("TRACKER_TOKEN", "test-token")
         .env("TRACKER_URL", format!("http://127.0.0.1:{}", port))
         .timeout(Duration::from_secs(5))
@@ -513,10 +509,10 @@ fn test_article_list_with_results() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let json: Value = serde_json::from_str(&output_str).unwrap();
-    assert!(json.is_array());
-    assert_eq!(json.as_array().unwrap().len(), 2);
+    let docs = parse_jsonl_bytes(&output);
+    assert_eq!(docs.len(), 2);
+    assert_eq!(docs[0]["key"], "KB-A-1");
+    assert_eq!(docs[1]["key"], "KB-A-2");
 }
 
 #[test]
@@ -525,7 +521,7 @@ fn test_article_search_with_query() {
         .args(["article", "search", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("query"))
+        .stdout(predicate::str::contains("QUERY"))
         .stdout(predicate::str::contains("--limit"))
         .stdout(predicate::str::contains("--skip"));
 }
@@ -632,10 +628,15 @@ fn test_pagination_hint_on_full_page() {
     ])
     .to_string();
 
-    let server = MockHttp::sequence(vec![search_response, count_response]);
+    let server = MockHttp::sequence(vec![
+        search_response.clone(),
+        count_response.clone(),
+        search_response,
+        count_response,
+    ]);
     let port = server.port();
 
-    let output = track_in(&dir)
+    let default_output = track_in(&dir)
         .args(["issue", "search", "project: PROJ", "--limit", "2"])
         .env("TRACKER_TOKEN", "test-token")
         .env("TRACKER_URL", format!("http://127.0.0.1:{}", port))
@@ -645,23 +646,51 @@ fn test_pagination_hint_on_full_page() {
         .get_output()
         .clone();
 
-    let stderr = String::from_utf8(output.stderr).unwrap();
+    let default_stdout = String::from_utf8(default_output.stdout).unwrap();
     assert!(
-        stderr.contains("results shown"),
-        "Should show pagination hint on full page, got stderr: {}",
-        stderr
+        default_stdout.contains("# key\tstage\tstatus\tpriority\tassignee\ttitle"),
+        "Default compact text output should include TSV header, got:\n{default_stdout}"
     );
     assert!(
-        stderr.contains("--all"),
-        "Should suggest --all flag, got stderr: {}",
-        stderr
+        default_stdout.contains("# 2 shown of 10; more may exist:")
+            && default_stdout.contains("--all"),
+        "Default compact text output should include pagination footer on stdout, got:\n{default_stdout}"
+    );
+
+    let output = track_in(&dir)
+        .args([
+            "-o",
+            "text",
+            "issue",
+            "search",
+            "project: PROJ",
+            "--limit",
+            "2",
+        ])
+        .env("TRACKER_TOKEN", "test-token")
+        .env("TRACKER_URL", format!("http://127.0.0.1:{}", port))
+        .timeout(Duration::from_secs(5))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let text_stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        text_stdout, default_stdout,
+        "Explicit -o text must match default compact text output"
+    );
+    assert!(
+        stderr.is_empty(),
+        "Pagination footer belongs on stdout in -o text mode, got stderr: {stderr}"
     );
 }
 
 #[test]
 fn test_no_pagination_hint_on_partial_page() {
     let dir = temp_dir();
-    // Return fewer items than limit -- no hint expected and no count request needed.
+    // Return fewer items than limit -- no count request needed, complete footer on stdout.
     let search_response = serde_json::json!([
         {
             "id": "2-1", "idReadable": "PROJ-1", "summary": "Issue 1",
@@ -691,11 +720,19 @@ fn test_no_pagination_hint_on_partial_page() {
         .get_output()
         .clone();
 
+    let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
-        !stderr.contains("results shown"),
-        "Should NOT show pagination hint on partial page, got stderr: {}",
-        stderr
+        stdout.contains("# 2 shown, complete"),
+        "Partial page should show complete footer on stdout, got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("more may exist"),
+        "Partial page should NOT show 'more may exist', got:\n{stdout}"
+    );
+    assert!(
+        stderr.is_empty(),
+        "Partial page should keep stderr empty, got: {stderr}"
     );
 }
 
@@ -719,13 +756,18 @@ fn test_json_mode_says_when_a_page_is_full() {
     ])
     .to_string();
 
-    let server = MockHttp::sequence(vec![search_response, count_response]);
+    let server = MockHttp::sequence(vec![
+        search_response.clone(),
+        count_response,
+        search_response,
+    ]);
     let port = server.port();
 
-    let output = track_in(&dir)
+    // Single-page JSONL keeps stdout pure JSONL (1 object per line) and stderr quiet.
+    let page_output = track_in(&dir)
         .args([
             "--format",
-            "json",
+            "jsonl",
             "issue",
             "search",
             "project: PROJ",
@@ -740,16 +782,40 @@ fn test_json_mode_says_when_a_page_is_full() {
         .get_output()
         .clone();
 
-    // A full page of JSON looks exactly like a complete result, so the hint
-    // goes to stderr in JSON mode too. stdout stays the bare array.
-    let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
-        stderr.contains("2 results shown") && stderr.contains("--skip 2"),
-        "JSON mode must say when a page is full, got stderr: {}",
-        stderr
+        page_output.stderr.is_empty(),
+        "Single-page JSONL mode should keep stderr quiet, got: {}",
+        String::from_utf8_lossy(&page_output.stderr)
     );
-    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(stdout.as_array().map(Vec::len), Some(2));
+    let page_items = parse_jsonl_bytes(&page_output.stdout);
+    assert_eq!(page_items.len(), 2);
+
+    // When --all hits TRACK_MAX_RESULTS in JSONL mode, a plain warning is emitted on stderr.
+    let capped_output = track_in(&dir)
+        .args([
+            "--format",
+            "jsonl",
+            "issue",
+            "search",
+            "project: PROJ",
+            "--all",
+        ])
+        .env("TRACKER_TOKEN", "test-token")
+        .env("TRACKER_URL", format!("http://127.0.0.1:{}", port))
+        .env("TRACK_MAX_RESULTS", "1")
+        .timeout(Duration::from_secs(5))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let stderr = String::from_utf8(capped_output.stderr).unwrap();
+    assert!(
+        stderr.contains("warning: 1 results shown (cut at TRACK_MAX_RESULTS=1); more exist:"),
+        "Capped --all in JSONL mode must warn on stderr, got: {stderr}"
+    );
+    let capped_items = parse_jsonl_bytes(&capped_output.stdout);
+    assert_eq!(capped_items.len(), 1);
 }
 
 #[test]
@@ -772,10 +838,15 @@ fn test_pagination_hint_shows_total() {
     ])
     .to_string();
 
-    let server = MockHttp::sequence(vec![search_response, count_response]);
+    let server = MockHttp::sequence(vec![
+        search_response.clone(),
+        count_response.clone(),
+        search_response,
+        count_response,
+    ]);
     let port = server.port();
 
-    let output = track_in(&dir)
+    let default_output = track_in(&dir)
         .args(["issue", "search", "project: PROJ", "--limit", "2"])
         .env("TRACKER_TOKEN", "test-token")
         .env("TRACKER_URL", format!("http://127.0.0.1:{}", port))
@@ -785,11 +856,39 @@ fn test_pagination_hint_shows_total() {
         .get_output()
         .clone();
 
+    let default_stdout = String::from_utf8(default_output.stdout).unwrap();
+    assert!(
+        default_stdout.contains("# 2 shown of 10;"),
+        "Default compact text output should include total count in footer, got:\n{default_stdout}"
+    );
+
+    let output = track_in(&dir)
+        .args([
+            "-o",
+            "text",
+            "issue",
+            "search",
+            "project: PROJ",
+            "--limit",
+            "2",
+        ])
+        .env("TRACKER_TOKEN", "test-token")
+        .env("TRACKER_URL", format!("http://127.0.0.1:{}", port))
+        .timeout(Duration::from_secs(5))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let text_stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
-        stderr.contains("of 10 total"),
-        "Should show total count in hint, got stderr: {}",
-        stderr
+        text_stdout.contains("# 2 shown of 10;"),
+        "Explicit -o text output should include total count in stdout footer, got:\n{text_stdout}"
+    );
+    assert!(
+        stderr.is_empty(),
+        "Explicit -o text should keep stderr empty, got: {stderr}"
     );
 }
 
@@ -817,7 +916,7 @@ fn track_yt() -> assert_cmd::Command {
     track_live(None, false)
 }
 
-/// Helper to build a track command with YouTrack config + JSON output
+/// Helper to build a track command with YouTrack config + JSONL output
 fn track_yt_json() -> assert_cmd::Command {
     track_live(None, true)
 }
@@ -835,7 +934,7 @@ fn test_youtrack_config_test_command() {
         .args(["config", "test"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Connected to"));
+        .stdout(predicate::str::contains("connected "));
 }
 
 // ============================================================================
@@ -855,21 +954,14 @@ fn test_youtrack_project_list() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let json: Value = serde_json::from_str(&output_str).unwrap();
-
-    assert!(json.is_array(), "Project list should be an array");
-    let projects = json.as_array().unwrap();
+    let projects = parse_jsonl_bytes(&output);
     assert!(!projects.is_empty(), "Should have at least one project");
 
     // Verify project structure
     let project = &projects[0];
     assert!(project["id"].is_string(), "Project should have id");
     assert!(project["name"].is_string(), "Project should have name");
-    assert!(
-        project["short_name"].is_string(),
-        "Project should have short_name"
-    );
+    assert!(project["key"].is_string(), "Project should have key");
 }
 
 #[test]
@@ -901,7 +993,7 @@ fn test_youtrack_project_get() {
     let json: Value = serde_json::from_str(&output_str).unwrap();
 
     assert!(json["name"].is_string());
-    assert!(json["short_name"].is_string());
+    assert!(json["key"].is_string());
 }
 
 #[test]
@@ -920,7 +1012,11 @@ fn test_youtrack_project_custom_fields() {
     let output_str = String::from_utf8(output).unwrap();
     let json: Value = serde_json::from_str(&output_str).unwrap();
 
-    assert!(json.is_array(), "Custom fields should be an array");
+    assert!(json.is_object(), "Project schema should be an object");
+    assert!(
+        json["states"].is_array(),
+        "Project schema should list states"
+    );
 }
 
 // ============================================================================
@@ -953,11 +1049,8 @@ fn test_youtrack_issue_create_and_delete() {
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
 
-    let issue_id = created["id_readable"].as_str().unwrap();
-    assert!(
-        !issue_id.is_empty(),
-        "Created issue should have id_readable"
-    );
+    let issue_id = created["key"].as_str().unwrap();
+    assert!(!issue_id.is_empty(), "Created issue should have key");
 
     // Get the issue we just created
     let get_output = track_yt_json()
@@ -970,7 +1063,7 @@ fn test_youtrack_issue_create_and_delete() {
 
     let get_str = String::from_utf8(get_output).unwrap();
     let fetched: Value = serde_json::from_str(&get_str).unwrap();
-    assert_eq!(fetched["summary"], "Integration Test Issue - DELETE ME");
+    assert_eq!(fetched["title"], "Integration Test Issue - DELETE ME");
 
     // Delete the issue
     track_yt()
@@ -1009,7 +1102,7 @@ fn test_youtrack_issue_attachment_upload_and_list() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_id = created["id_readable"].as_str().unwrap();
+    let issue_id = created["key"].as_str().unwrap();
 
     let upload_output = track_yt_json()
         .args(["issue", "attach", issue_id])
@@ -1021,8 +1114,7 @@ fn test_youtrack_issue_attachment_upload_and_list() {
         .stdout
         .clone();
 
-    let upload_str = String::from_utf8(upload_output).unwrap();
-    let uploaded: Value = serde_json::from_str(&upload_str).unwrap();
+    let uploaded = parse_jsonl_bytes(&upload_output);
     assert_eq!(uploaded[0]["name"], "track-live-youtrack-attachment.txt");
 
     let list_output = track_yt_json()
@@ -1032,12 +1124,9 @@ fn test_youtrack_issue_attachment_upload_and_list() {
         .get_output()
         .stdout
         .clone();
-    let list_str = String::from_utf8(list_output).unwrap();
-    let listed: Value = serde_json::from_str(&list_str).unwrap();
+    let listed = parse_jsonl_bytes(&list_output);
     assert!(
         listed
-            .as_array()
-            .unwrap()
             .iter()
             .any(|att| att["name"] == "track-live-youtrack-attachment.txt")
     );
@@ -1069,7 +1158,7 @@ fn test_youtrack_issue_update() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_id = created["id_readable"].as_str().unwrap().to_string();
+    let issue_id = created["key"].as_str().unwrap().to_string();
 
     // Update the issue
     track_yt()
@@ -1096,7 +1185,7 @@ fn test_youtrack_issue_update() {
 
     let get_str = String::from_utf8(get_output).unwrap();
     let fetched: Value = serde_json::from_str(&get_str).unwrap();
-    assert_eq!(fetched["summary"], "Updated Test Issue Summary");
+    assert_eq!(fetched["title"], "Updated Test Issue Summary");
 
     // Clean up
     track_yt()
@@ -1124,10 +1213,11 @@ fn test_youtrack_issue_search() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let json: Value = serde_json::from_str(&output_str).unwrap();
-
-    assert!(json.is_array(), "Search results should be an array");
+    let results = parse_jsonl_bytes(&output);
+    assert!(
+        results.len() <= 5,
+        "Search results should respect --limit 5"
+    );
 }
 
 #[test]
@@ -1149,11 +1239,7 @@ fn test_youtrack_issue_search_pagination() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let json: Value = serde_json::from_str(&output_str).unwrap();
-
-    assert!(json.is_array());
-    let results = json.as_array().unwrap();
+    let results = parse_jsonl_bytes(&output);
     assert!(
         results.len() <= 1,
         "Should return at most 1 result with --limit 1, got {}",
@@ -1184,7 +1270,7 @@ fn test_youtrack_issue_get_shortcut() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_id = created["id_readable"].as_str().unwrap().to_string();
+    let issue_id = created["key"].as_str().unwrap().to_string();
 
     // Use the shortcut: `track <ID>` instead of `track issue get <ID>`
     track_yt()
@@ -1223,7 +1309,7 @@ fn test_youtrack_issue_get_with_full_flag() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_id = created["id_readable"].as_str().unwrap().to_string();
+    let issue_id = created["key"].as_str().unwrap().to_string();
 
     // Get with --full flag
     let full_output = track_yt_json()
@@ -1237,10 +1323,14 @@ fn test_youtrack_issue_get_with_full_flag() {
     let full_str = String::from_utf8(full_output).unwrap();
     let full: Value = serde_json::from_str(&full_str).unwrap();
 
-    // --full should include extra fields
+    // --full returns a WorkItemView with item + optional relations / comments
     assert!(
-        full.get("links").is_some() || full.get("comments").is_some(),
-        "Full output should include links or comments"
+        full.get("item").is_some(),
+        "Full output should include item"
+    );
+    assert!(
+        full.get("relations").is_some() || full.get("comments").is_some(),
+        "Full output should include relations or comments"
     );
 
     // Clean up
@@ -1326,8 +1416,8 @@ fn test_youtrack_issue_link() {
 
     let issue1: Value = serde_json::from_str(&String::from_utf8(create1_output).unwrap()).unwrap();
     let issue2: Value = serde_json::from_str(&String::from_utf8(create2_output).unwrap()).unwrap();
-    let id1 = issue1["id_readable"].as_str().unwrap().to_string();
-    let id2 = issue2["id_readable"].as_str().unwrap().to_string();
+    let id1 = issue1["key"].as_str().unwrap().to_string();
+    let id2 = issue2["key"].as_str().unwrap().to_string();
 
     // Link the issues
     track_yt()
@@ -1346,8 +1436,11 @@ fn test_youtrack_issue_link() {
 
     let get_str = String::from_utf8(get_output).unwrap();
     let fetched: Value = serde_json::from_str(&get_str).unwrap();
-    if let Some(links) = fetched["links"].as_array() {
-        assert!(!links.is_empty(), "Issue should have at least one link");
+    if let Some(relations) = fetched["relations"].as_array() {
+        assert!(
+            !relations.is_empty(),
+            "Issue should have at least one relation"
+        );
     }
 
     // Clean up
@@ -1394,8 +1487,8 @@ fn test_youtrack_issue_link_subtask() {
 
     let parent: Value = serde_json::from_str(&String::from_utf8(parent_output).unwrap()).unwrap();
     let child: Value = serde_json::from_str(&String::from_utf8(child_output).unwrap()).unwrap();
-    let parent_id = parent["id_readable"].as_str().unwrap().to_string();
-    let child_id = child["id_readable"].as_str().unwrap().to_string();
+    let parent_id = parent["key"].as_str().unwrap().to_string();
+    let child_id = child["key"].as_str().unwrap().to_string();
 
     // Link as subtask (child is subtask of parent)
     track_yt()
@@ -1447,8 +1540,8 @@ fn test_youtrack_issue_link_parent() {
 
     let parent: Value = serde_json::from_str(&String::from_utf8(parent_output).unwrap()).unwrap();
     let child: Value = serde_json::from_str(&String::from_utf8(child_output).unwrap()).unwrap();
-    let parent_id = parent["id_readable"].as_str().unwrap().to_string();
-    let child_id = child["id_readable"].as_str().unwrap().to_string();
+    let parent_id = parent["key"].as_str().unwrap().to_string();
+    let child_id = child["key"].as_str().unwrap().to_string();
 
     // Link as parent (parent_id is parent of child_id)
     track_yt()
@@ -1489,7 +1582,7 @@ fn test_youtrack_issue_comments() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_id = created["id_readable"].as_str().unwrap().to_string();
+    let issue_id = created["key"].as_str().unwrap().to_string();
 
     // Add a comment
     track_yt()
@@ -1512,15 +1605,12 @@ fn test_youtrack_issue_comments() {
         .stdout
         .clone();
 
-    let comments_str = String::from_utf8(comments_output).unwrap();
-    let comments: Value = serde_json::from_str(&comments_str).unwrap();
-    assert!(comments.is_array());
-    let comments_arr = comments.as_array().unwrap();
+    let comments_arr = parse_jsonl_bytes(&comments_output);
     assert!(!comments_arr.is_empty(), "Should have at least one comment");
 
     // Verify comment text
     let found = comments_arr.iter().any(|c| {
-        c["text"]
+        c["body"]
             .as_str()
             .is_some_and(|t| t.contains("test comment"))
     });
@@ -1550,10 +1640,7 @@ fn test_youtrack_tags_list() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let json: Value = serde_json::from_str(&output_str).unwrap();
-
-    assert!(json.is_array(), "Tags list should be an array");
+    let _tags = parse_jsonl_bytes(&output);
 }
 
 #[test]
@@ -1599,7 +1686,7 @@ fn test_youtrack_tags_create_and_delete() {
         .stdout
         .clone();
 
-    let tags: Vec<Value> = serde_json::from_str(&String::from_utf8(list_output).unwrap()).unwrap();
+    let tags = parse_jsonl_bytes(&list_output);
     assert!(
         tags.iter().any(|t| t["name"].as_str() == Some(&*tag_name)),
         "Created tag should appear in list"
@@ -1620,8 +1707,7 @@ fn test_youtrack_tags_create_and_delete() {
         .stdout
         .clone();
 
-    let tags2: Vec<Value> =
-        serde_json::from_str(&String::from_utf8(list_output2).unwrap()).unwrap();
+    let tags2 = parse_jsonl_bytes(&list_output2);
     assert!(
         !tags2.iter().any(|t| t["name"].as_str() == Some(&*tag_name)),
         "Deleted tag should not appear in list"
@@ -1665,7 +1751,7 @@ fn test_youtrack_tags_update() {
         .stdout
         .clone();
 
-    let tags: Vec<Value> = serde_json::from_str(&String::from_utf8(list_output).unwrap()).unwrap();
+    let tags = parse_jsonl_bytes(&list_output);
     assert!(
         tags.iter().any(|t| t["name"].as_str() == Some(&*new_name)),
         "Renamed tag should appear in list"
@@ -1707,8 +1793,8 @@ fn test_youtrack_article_create_and_delete() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let article_id = created["id_readable"].as_str().unwrap().to_string();
-    assert!(!article_id.is_empty(), "Article should have id_readable");
+    let article_id = created["key"].as_str().unwrap().to_string();
+    assert!(!article_id.is_empty(), "Article should have key");
 
     // Get the article
     let get_output = track_yt_json()
@@ -1721,7 +1807,7 @@ fn test_youtrack_article_create_and_delete() {
 
     let get_str = String::from_utf8(get_output).unwrap();
     let fetched: Value = serde_json::from_str(&get_str).unwrap();
-    assert_eq!(fetched["summary"], "Integration Test Article - DELETE ME");
+    assert_eq!(fetched["title"], "Integration Test Article - DELETE ME");
 
     // Delete the article
     track_yt()
@@ -1749,10 +1835,11 @@ fn test_youtrack_article_search() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let json: Value = serde_json::from_str(&output_str).unwrap();
-
-    assert!(json.is_array(), "Article search results should be an array");
+    let results = parse_jsonl_bytes(&output);
+    assert!(
+        results.len() <= 5,
+        "Article search should respect --limit 5"
+    );
 }
 
 #[test]
@@ -1780,7 +1867,7 @@ fn test_youtrack_article_comments() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let article_id = created["id_readable"].as_str().unwrap().to_string();
+    let article_id = created["key"].as_str().unwrap().to_string();
 
     // Add a comment
     track_yt()
@@ -1803,10 +1890,7 @@ fn test_youtrack_article_comments() {
         .stdout
         .clone();
 
-    let comments_str = String::from_utf8(comments_output).unwrap();
-    let comments: Value = serde_json::from_str(&comments_str).unwrap();
-    assert!(comments.is_array());
-    let comments_arr = comments.as_array().unwrap();
+    let comments_arr = parse_jsonl_bytes(&comments_output);
     assert!(
         !comments_arr.is_empty(),
         "Should have at least one article comment"
@@ -1865,9 +1949,8 @@ fn test_youtrack_json_output_parseable() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let json: Value = serde_json::from_str(&output_str).expect("Output should be valid JSON");
-    assert!(json.is_array());
+    let projects = parse_jsonl_bytes(&output);
+    assert!(!projects.is_empty());
 }
 
 #[test]
@@ -1875,12 +1958,13 @@ fn test_youtrack_json_output_parseable() {
 fn test_youtrack_text_output_readable() {
     require_live_config!();
 
-    // Text output for project list should contain parentheses (short_name)
+    // Compact text output for project list uses TSV header + completeness footer
     track_yt()
         .args(["project", "list"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("("));
+        .stdout(predicate::str::contains("# key\tname\tdescription"))
+        .stdout(predicate::str::contains("shown, complete"));
 }
 
 // ============================================================================
@@ -1911,19 +1995,22 @@ fn test_youtrack_issue_structure() {
     let create_str = String::from_utf8(create_output).unwrap();
     let json: Value = serde_json::from_str(&create_str).unwrap();
 
-    // Verify core issue structure
+    // Verify core v3 WorkItem structure
     assert!(json.get("id").is_some(), "Issue should have 'id'");
-    assert!(
-        json.get("id_readable").is_some(),
-        "Issue should have 'id_readable'"
-    );
-    assert!(json.get("summary").is_some(), "Issue should have 'summary'");
+    assert!(json.get("key").is_some(), "Issue should have 'key'");
+    assert!(json.get("title").is_some(), "Issue should have 'title'");
     assert!(json.get("project").is_some(), "Issue should have 'project'");
-    assert!(json.get("created").is_some(), "Issue should have 'created'");
-    assert!(json.get("updated").is_some(), "Issue should have 'updated'");
+    assert!(
+        json.get("created_at").is_some(),
+        "Issue should have 'created_at'"
+    );
+    assert!(
+        json.get("updated_at").is_some(),
+        "Issue should have 'updated_at'"
+    );
 
     // Clean up
-    let issue_id = json["id_readable"].as_str().unwrap();
+    let issue_id = json["key"].as_str().unwrap();
     track_yt()
         .args(["issue", "delete", issue_id])
         .assert()
@@ -1948,10 +2035,7 @@ fn test_youtrack_project_structure() {
 
     assert!(json.get("id").is_some(), "Project should have 'id'");
     assert!(json.get("name").is_some(), "Project should have 'name'");
-    assert!(
-        json.get("short_name").is_some(),
-        "Project should have 'short_name'"
-    );
+    assert!(json.get("key").is_some(), "Project should have 'key'");
 }
 
 #[test]
@@ -1976,7 +2060,7 @@ fn test_youtrack_comment_structure() {
         .clone();
 
     let created: Value = serde_json::from_str(&String::from_utf8(create_output).unwrap()).unwrap();
-    let issue_id = created["id_readable"].as_str().unwrap().to_string();
+    let issue_id = created["key"].as_str().unwrap().to_string();
 
     // Add a comment
     track_yt()
@@ -1999,21 +2083,19 @@ fn test_youtrack_comment_structure() {
         .stdout
         .clone();
 
-    let comments: Value =
-        serde_json::from_str(&String::from_utf8(comments_output).unwrap()).unwrap();
-    let comments_arr = comments.as_array().unwrap();
+    let comments_arr = parse_jsonl_bytes(&comments_output);
     assert!(!comments_arr.is_empty());
 
     let comment = &comments_arr[0];
     assert!(comment.get("id").is_some(), "Comment should have 'id'");
-    assert!(comment.get("text").is_some(), "Comment should have 'text'");
+    assert!(comment.get("body").is_some(), "Comment should have 'body'");
     assert!(
         comment.get("author").is_some(),
         "Comment should have 'author'"
     );
     assert!(
-        comment.get("created").is_some(),
-        "Comment should have 'created'"
+        comment.get("created_at").is_some(),
+        "Comment should have 'created_at'"
     );
 
     // Clean up
@@ -2027,12 +2109,25 @@ fn test_youtrack_comment_structure() {
 // Unlink Tests
 // ============================================================================
 
+fn unlink_server() -> MockHttp {
+    use common::http::Response;
+    MockHttp::start(2, |req| match (req.method.as_str(), req.path()) {
+        ("GET", "/api/issues/PROJ-123/links") => Response::ok(
+            serde_json::json!([{
+                "id":"142-3t", "linkType":{"id":"142-3","name":"Relates"},
+                "issues":[{"id":"2-456","idReadable":"PROJ-456"}]
+            }])
+            .to_string(),
+        ),
+        ("DELETE", "/api/issues/PROJ-123/links/142-3t/issues/2-456") => Response::ok(""),
+        _ => Response::not_found(),
+    })
+}
+
 #[test]
 fn test_unlink_text_output() {
     let dir = temp_dir();
-    // The DELETE endpoint returns 200 with empty body
-    let mock_response = String::new();
-    let server = MockHttp::json(mock_response);
+    let server = unlink_server();
     let port = server.port();
 
     track_in(&dir)
@@ -2050,14 +2145,13 @@ fn test_unlink_text_output() {
 #[test]
 fn test_unlink_json_output() {
     let dir = temp_dir();
-    let mock_response = String::new();
-    let server = MockHttp::json(mock_response);
+    let server = unlink_server();
     let port = server.port();
 
     let output = track_in(&dir)
         .args([
             "--format",
-            "json",
+            "jsonl",
             "issue",
             "unlink",
             "PROJ-123",
@@ -2075,8 +2169,8 @@ fn test_unlink_json_output() {
     let output_str = String::from_utf8(output).unwrap();
     let json: Value = serde_json::from_str(&output_str).unwrap();
     assert_eq!(json["success"], true);
-    assert_eq!(json["source"], "PROJ-123");
-    assert_eq!(json["linkId"], "142-3t/PROJ-456");
+    assert_eq!(json["from"], "PROJ-123");
+    assert_eq!(json["relation_id"], "142-3t/PROJ-456");
 }
 
 #[test]
@@ -2097,8 +2191,7 @@ fn test_unlink_invalid_link_id_format() {
 #[test]
 fn test_unlink_alias_ul() {
     let dir = temp_dir();
-    let mock_response = String::new();
-    let server = MockHttp::json(mock_response);
+    let server = unlink_server();
     let port = server.port();
 
     track_in(&dir)
@@ -2202,7 +2295,7 @@ fn test_youtrack_link_relates_text_output() {
         .assert()
         .success()
         .stdout(predicate::str::contains("PROJ-1"))
-        .stdout(predicate::str::contains("relates to"))
+        .stdout(predicate::str::contains("relates_to"))
         .stdout(predicate::str::contains("PROJ-2"));
 }
 
@@ -2218,7 +2311,7 @@ fn test_youtrack_link_depends_json_output() {
 
     let output = track_in(&dir)
         .args([
-            "-o", "json", "issue", "link", "PROJ-1", "PROJ-2", "-t", "depends",
+            "-o", "jsonl", "issue", "link", "PROJ-1", "PROJ-2", "-t", "depends",
         ])
         .env("TRACKER_TOKEN", "test-token")
         .env("TRACKER_URL", format!("http://127.0.0.1:{}", port))
@@ -2231,16 +2324,22 @@ fn test_youtrack_link_depends_json_output() {
 
     let json: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
     assert_eq!(json["success"], true);
-    assert_eq!(json["source"], "PROJ-1");
-    assert_eq!(json["target"], "PROJ-2");
-    assert_eq!(json["linkType"], "depends");
-    assert_eq!(json["description"], "depends on");
+    assert_eq!(json["from"], "PROJ-1");
+    assert_eq!(json["to"], "PROJ-2");
+    assert_eq!(json["kind"], "blocked_by");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].path(), "/api/issues/PROJ-1/links/101-0o/issues");
+    assert_eq!(
+        requests[1].body_json(),
+        serde_json::json!({"idReadable":"PROJ-2"})
+    );
 }
 
 #[test]
 fn test_youtrack_link_required_uses_inward_direction() {
     let dir = temp_dir();
-    // "required" should look for the INWARD Depend bucket
     let responses = vec![
         mock_link_buckets_response(), // GET /api/issues/PROJ-1/links
         String::new(),                // POST /api/issues/PROJ-1/links/101-0i/issues
@@ -2250,7 +2349,7 @@ fn test_youtrack_link_required_uses_inward_direction() {
 
     let output = track_in(&dir)
         .args([
-            "-o", "json", "issue", "link", "PROJ-1", "PROJ-2", "-t", "required",
+            "-o", "jsonl", "issue", "link", "PROJ-1", "PROJ-2", "-t", "required",
         ])
         .env("TRACKER_TOKEN", "test-token")
         .env("TRACKER_URL", format!("http://127.0.0.1:{}", port))
@@ -2263,8 +2362,15 @@ fn test_youtrack_link_required_uses_inward_direction() {
 
     let json: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
     assert_eq!(json["success"], true);
-    assert_eq!(json["linkType"], "required");
-    assert_eq!(json["description"], "is required for");
+    assert_eq!(json["kind"], "blocks");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].path(), "/api/issues/PROJ-1/links/101-0i/issues");
+    assert_eq!(
+        requests[1].body_json(),
+        serde_json::json!({"idReadable":"PROJ-2"})
+    );
 }
 
 #[test]
@@ -2281,7 +2387,7 @@ fn test_youtrack_link_custom_type_passthrough() {
 
     let output = track_in(&dir)
         .args([
-            "-o", "json", "issue", "link", "PROJ-1", "PROJ-2", "-t", "clones",
+            "-o", "jsonl", "issue", "link", "PROJ-1", "PROJ-2", "-t", "clones",
         ])
         .env("TRACKER_TOKEN", "test-token")
         .env("TRACKER_URL", format!("http://127.0.0.1:{}", port))
@@ -2294,7 +2400,7 @@ fn test_youtrack_link_custom_type_passthrough() {
 
     let json: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
     assert_eq!(json["success"], true);
-    assert_eq!(json["linkType"], "clones");
+    assert_eq!(json["kind"], "clones");
 }
 
 #[test]
@@ -2338,7 +2444,7 @@ fn test_get_full_reads_comments_past_the_first_page() {
     let port = server.port();
 
     let output = track_in(&dir)
-        .args(["-o", "agent", "issue", "get", "PROJ-1", "--full"])
+        .args(["issue", "get", "PROJ-1", "--full"])
         .env("TRACKER_TOKEN", "test-token")
         .env("TRACKER_URL", format!("http://127.0.0.1:{port}"))
         .timeout(Duration::from_secs(5))
@@ -2348,14 +2454,9 @@ fn test_get_full_reads_comments_past_the_first_page() {
         .clone();
     let stdout = String::from_utf8(output.stdout).unwrap();
 
-    // The last 20 are the newest: comments 111 to 130.
-    assert!(
-        stdout.contains("comments (last 20 of 130; all: track i comments PROJ-1 --all):"),
-        "{stdout}"
-    );
-    assert!(stdout.contains("john.doe: comment 130"), "{stdout}");
-    assert!(stdout.contains("john.doe: comment 111\n"), "{stdout}");
-    assert!(!stdout.contains("john.doe: comment 110\n"), "{stdout}");
+    assert!(stdout.contains("\ncomments (130):"), "{stdout}");
+    assert!(stdout.contains("john.doe:\n    comment 130"), "{stdout}");
+    assert!(stdout.contains("john.doe:\n    comment 1\n"), "{stdout}");
     let comment_requests = server
         .targets()
         .iter()

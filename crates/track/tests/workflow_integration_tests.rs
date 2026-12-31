@@ -37,7 +37,7 @@ fn combined_output(output: &Output) -> String {
 fn search_queries(scenario: &Path) -> Vec<String> {
     mock_calls(scenario)
         .iter()
-        .filter(|entry| entry["method"] == "search_issues")
+        .filter(|entry| entry["method"] == "search_items")
         .filter_map(|entry| entry["args"]["query"].as_str().map(str::to_string))
         .collect()
 }
@@ -56,35 +56,61 @@ fn json_mentions_name(value: &Value, name: &str) -> bool {
     }
 }
 
-/// Seed a local cache so built-in `-T unresolved` can resolve today.
-/// Requires `.track.toml` in `dir` so the cache is `./.tracker-cache/`.
-fn seed_youtrack_builtin_cache(dir: &Path) {
-    let cache = dir.join(".tracker-cache");
-    fs::create_dir_all(cache.join("backend")).unwrap();
-    fs::write(
-        cache.join("index.json"),
-        r#"{
-  "version": 2,
-  "updated_at": "2026-01-01T00:00:00Z",
-  "backend_metadata": {
-    "backend_type": "youtrack",
-    "base_url": "https://mock.test"
-  },
-  "default_project": "DEMO"
+fn parse_jsonl_stdout(output: &Output) -> Value {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let items: Vec<Value> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("line is not valid JSON ({e}): {line}"))
+        })
+        .collect();
+    Value::Array(items)
 }
-"#,
-    )
-    .unwrap();
+
+/// Seed a v4 `.tracker-cache/youtrack/snapshot.json` with a YouTrack server template.
+fn seed_youtrack_builtin_cache(dir: &Path) {
+    let cache = dir.join(".tracker-cache/youtrack");
+    fs::create_dir_all(&cache).unwrap();
     fs::write(
-        cache.join("backend/query_templates.json"),
-        r#"[
-  {
-    "name": "unresolved",
-    "description": "All unresolved issues in project",
-    "query": "project: {PROJECT} #Unresolved",
-    "backend": "youtrack"
-  }
-]
+        cache.join("snapshot.json"),
+        r#"{
+  "version": 4,
+  "updated_at": "2026-01-01T00:00:00Z",
+  "backend": "youtrack",
+  "base_url": "https://mock.test",
+  "scope": "|",
+  "default_project": "DEMO",
+  "current_user": null,
+  "projects": [{"id": "0-1", "key": "DEMO", "name": "Demo", "description": null}],
+  "schemas": {
+    "DEMO": {
+      "fetched_at": "2026-01-01T00:00:00Z",
+      "schema": {
+        "project_key": "DEMO",
+        "is_project_independent": false,
+        "exhaustive_fields": true,
+        "status_field_name": "State",
+        "states": [],
+        "priorities": [],
+        "kinds": [],
+        "fields": [],
+        "assignable_users": [],
+        "server_templates": [
+          {
+            "name": "yt_server_only",
+            "description": "YouTrack server template",
+            "query": { "mode": "native", "query": "project: DEMO #Unresolved" }
+          }
+        ]
+      }
+    }
+  },
+  "labels": [],
+  "link_types": [],
+  "docs": []
+}
 "#,
     )
     .unwrap();
@@ -138,7 +164,9 @@ fn pack_query_selected_by_template_flag() {
     let output = track_mock(&dir, &scenario)
         .args(["--config"])
         .arg(&pack)
-        .args(["issue", "search", "-T", "ready", "-p", "DEMO", "-o", "json"])
+        .args([
+            "issue", "search", "-T", "ready", "-p", "DEMO", "-o", "jsonl",
+        ])
         .output()
         .unwrap();
 
@@ -181,7 +209,7 @@ fn pack_wins_on_name_collision_and_validate_warns() {
             "-p",
             "DEMO",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
@@ -204,7 +232,7 @@ fn pack_wins_on_name_collision_and_validate_warns() {
     );
 
     let validate = track_in(&dir)
-        .args(["-o", "json", "workflow", "validate"])
+        .args(["-o", "jsonl", "workflow", "validate"])
         .output()
         .unwrap();
     assert!(
@@ -230,6 +258,19 @@ fn pack_wins_on_name_collision_and_validate_warns() {
         }),
         "expected shadows_builtin warning for unresolved, got {json}"
     );
+
+    let validate_text = track_in(&dir)
+        .args(["workflow", "validate"])
+        .output()
+        .unwrap();
+    assert!(validate_text.status.success());
+    let text_stdout = String::from_utf8(validate_text.stdout).unwrap();
+    assert!(text_stdout.contains("valid: true"), "{text_stdout}");
+    assert!(
+        text_stdout.contains("warning: shadows_builtin (unresolved)"),
+        "{text_stdout}"
+    );
+    assert!(!text_stdout.contains('\u{1b}'), "{text_stdout:?}");
 }
 
 // =============================================================================
@@ -261,7 +302,9 @@ query = "project: {PROJECT} Type: {Task}"
     );
 
     let output = track_mock(&dir, &scenario)
-        .args(["issue", "search", "-T", "ready", "-p", "DEMO", "-o", "json"])
+        .args([
+            "issue", "search", "-T", "ready", "-p", "DEMO", "-o", "jsonl",
+        ])
         .output()
         .unwrap();
 
@@ -323,7 +366,7 @@ query = "project: {PROJECT} #Unresolved State: {Ready}"
             "-p",
             "DEMO",
             "-o",
-            "json",
+            "jsonl",
         ])
         .output()
         .unwrap();
@@ -362,7 +405,7 @@ fn workflow_list_show_validate_work_offline_from_pack() {
     write_config(&pack, ready_pack_toml());
 
     let list = track_in(&dir)
-        .args(["-o", "json", "--config"])
+        .args(["-o", "jsonl", "--config"])
         .arg(&pack)
         .args(["workflow", "list"])
         .output()
@@ -372,14 +415,14 @@ fn workflow_list_show_validate_work_offline_from_pack() {
         "`workflow list` must work offline from --config, got: {}",
         combined_output(&list)
     );
-    let list_json = parse_json_stdout(&list);
+    let list_json = parse_jsonl_stdout(&list);
     assert!(
         json_mentions_name(&list_json, "ready") && json_mentions_name(&list_json, "blocked"),
         "workflow list must include pack query names, got {list_json}"
     );
 
     let show = track_in(&dir)
-        .args(["-o", "json", "--config"])
+        .args(["-o", "jsonl", "--config"])
         .arg(&pack)
         .args(["workflow", "show"])
         .output()
@@ -405,7 +448,7 @@ fn workflow_list_show_validate_work_offline_from_pack() {
     );
 
     let validate_ok = track_in(&dir)
-        .args(["-o", "json", "--config"])
+        .args(["-o", "jsonl", "--config"])
         .arg(&pack)
         .args(["workflow", "validate"])
         .output()
@@ -437,7 +480,7 @@ query = "project: {PROJECT} #Unresolved State: {Ready}"
 "#,
     );
     let validate_err = track_in(&dir)
-        .args(["-o", "json", "--config"])
+        .args(["-o", "jsonl", "--config"])
         .arg(&broken)
         .args(["workflow", "validate"])
         .output()
@@ -507,7 +550,7 @@ fn structural_pack_error_does_not_fail_ordinary_config_load() {
     let get = track_mock(&dir, &scenario)
         .args(["--config"])
         .arg(&pack)
-        .args(["issue", "get", "DEMO-1", "-o", "json"])
+        .args(["issue", "get", "DEMO-1", "-o", "jsonl"])
         .output()
         .unwrap();
     assert!(
@@ -516,7 +559,7 @@ fn structural_pack_error_does_not_fail_ordinary_config_load() {
         combined_output(&get)
     );
     assert_eq!(
-        parse_json_stdout(&get)["id_readable"],
+        parse_json_stdout(&get)["key"],
         "DEMO-1",
         "issue get must proceed past Config::load, got: {}",
         combined_output(&get)
@@ -535,7 +578,7 @@ fn structural_pack_error_does_not_fail_ordinary_config_load() {
     );
 
     let validate = track_in(&dir)
-        .args(["-o", "json", "--config"])
+        .args(["-o", "jsonl", "--config"])
         .arg(&pack)
         .args(["workflow", "validate"])
         .output()
@@ -618,10 +661,6 @@ fn config_set_preserves_unknown_or_invalid_pack_content() {
 // Offline behavior: workflow commands must not require credentials or config
 // =============================================================================
 
-/// `track workflow list` and `validate` are documented as offline commands.
-/// They must succeed with no config file, no credentials, and no cache —
-/// i.e. the workflow early-return in `main` fires before any credential
-/// validation could reject the invocation.
 #[test]
 fn workflow_commands_run_offline_without_credentials() {
     let dir = temp_dir();
@@ -637,38 +676,18 @@ fn workflow_commands_run_offline_without_credentials() {
             "`workflow {subcommand}` must succeed offline with no config; got:\n{}",
             combined_output(&output)
         );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains('\u{1b}') && !stdout.contains('✓') && !stdout.contains('⚠'),
+            "workflow {subcommand} text output must be plain uncolored text: {stdout:?}"
+        );
     }
 }
 
 // =============================================================================
-// Cache isolation: built-ins must be scoped to the selected backend
+// Cache isolation: server templates must be scoped to the selected backend
 // =============================================================================
 
-/// Seed a local cache whose backend metadata and templates can be scripted.
-fn seed_scripted_cache(dir: &Path, backend_type: &str, templates: &str) {
-    let cache = dir.join(".tracker-cache");
-    fs::create_dir_all(cache.join("backend")).unwrap();
-    fs::write(
-        cache.join("index.json"),
-        format!(
-            r#"{{
-  "version": 2,
-  "updated_at": "2026-01-01T00:00:00Z",
-  "backend_metadata": {{
-    "backend_type": "{backend_type}",
-    "base_url": "https://mock.test"
-  }},
-  "default_project": "DEMO"
-}}
-"#
-        ),
-    )
-    .unwrap();
-    fs::write(cache.join("backend/query_templates.json"), templates).unwrap();
-}
-
-/// A cache written by another backend must not leak its built-in templates
-/// into `workflow list` for the selected backend; pack queries still list.
 #[test]
 fn workflow_list_ignores_cache_from_other_backend() {
     let dir = temp_dir();
@@ -676,9 +695,8 @@ fn workflow_list_ignores_cache_from_other_backend() {
     write_config(&pack, ready_pack_toml());
     seed_youtrack_builtin_cache(&dir);
 
-    // Same backend as the cache: built-ins list alongside the pack.
     let same = track_in(&dir)
-        .args(["-o", "json"])
+        .args(["-o", "jsonl"])
         .args(["-b", "youtrack", "workflow", "list"])
         .output()
         .unwrap();
@@ -687,15 +705,14 @@ fn workflow_list_ignores_cache_from_other_backend() {
         "workflow list with matching cache backend must succeed, got: {}",
         combined_output(&same)
     );
-    let same_json = parse_json_stdout(&same);
+    let same_json = parse_jsonl_stdout(&same);
     assert!(
-        json_mentions_name(&same_json, "unresolved"),
-        "matching backend must list the cached built-in, got {same_json}"
+        json_mentions_name(&same_json, "yt_server_only"),
+        "matching backend must list its cached server template, got {same_json}"
     );
 
-    // Different backend: the youtrack cache must not leak built-ins.
     let other = track_in(&dir)
-        .args(["-o", "json"])
+        .args(["-o", "jsonl"])
         .args(["-b", "jira", "workflow", "list"])
         .output()
         .unwrap();
@@ -704,10 +721,10 @@ fn workflow_list_ignores_cache_from_other_backend() {
         "workflow list with a foreign cache must still succeed offline, got: {}",
         combined_output(&other)
     );
-    let other_json = parse_json_stdout(&other);
+    let other_json = parse_jsonl_stdout(&other);
     assert!(
-        !json_mentions_name(&other_json, "unresolved"),
-        "youtrack cache built-ins must not leak into -b jira workflow list, got {other_json}"
+        !json_mentions_name(&other_json, "yt_server_only"),
+        "youtrack cached server templates must not leak into -b jira workflow list, got {other_json}"
     );
     assert!(
         json_mentions_name(&other_json, "ready") && json_mentions_name(&other_json, "blocked"),
@@ -715,35 +732,15 @@ fn workflow_list_ignores_cache_from_other_backend() {
     );
 }
 
-/// Even when the cache index matches the selected backend, individual cached
-/// templates are filtered by their own backend field.
 #[test]
-fn workflow_list_filters_cached_templates_by_backend_field() {
+fn workflow_list_keeps_universal_builtins_and_pack_queries() {
     let dir = temp_dir();
     let pack = dir.join(".track.toml");
     write_config(&pack, ready_pack_toml());
-    seed_scripted_cache(
-        &dir,
-        "youtrack",
-        r#"[
-  {
-    "name": "unresolved",
-    "description": "All unresolved issues in project",
-    "query": "project: {PROJECT} #Unresolved",
-    "backend": "youtrack"
-  },
-  {
-    "name": "gitlab_only",
-    "description": "GitLab-specific query",
-    "query": "state=opened",
-    "backend": "gitlab"
-  }
-]
-"#,
-    );
+    seed_youtrack_builtin_cache(&dir);
 
     let output = track_in(&dir)
-        .args(["-o", "json"])
+        .args(["-o", "jsonl"])
         .args(["-b", "youtrack", "workflow", "list"])
         .output()
         .unwrap();
@@ -752,17 +749,265 @@ fn workflow_list_filters_cached_templates_by_backend_field() {
         "workflow list must succeed, got: {}",
         combined_output(&output)
     );
-    let json = parse_json_stdout(&output);
+    let json = parse_jsonl_stdout(&output);
     assert!(
         json_mentions_name(&json, "unresolved"),
-        "youtrack template from a youtrack cache must list, got {json}"
-    );
-    assert!(
-        !json_mentions_name(&json, "gitlab_only"),
-        "a gitlab-backend template must be filtered out of -b youtrack list, got {json}"
+        "universal built-ins must list, got {json}"
     );
     assert!(
         json_mentions_name(&json, "ready"),
-        "pack queries must still list, got {json}"
+        "pack queries must list, got {json}"
     );
+}
+
+#[test]
+fn gitlab_workflow_and_prime_share_defaults_without_credentials() {
+    check_forge_templates("gitlab", "high_priority", "priority::high");
+}
+
+#[test]
+fn github_workflow_and_prime_share_defaults_without_credentials() {
+    check_forge_templates("github", "enhancements", "enhancement");
+}
+
+fn check_forge_templates(backend: &str, label_template: &str, label: &str) {
+    let dir = temp_dir();
+    let run = |args: &[&str]| {
+        track_in(&dir)
+            .args(["-b", backend, "-o", "jsonl"])
+            .args(args)
+            .assert()
+            .success()
+    };
+    let listed = parse_jsonl_stdout(run(&["workflow", "list"]).get_output());
+    let prime = parse_json_stdout(run(&["prime"]).get_output());
+    for (name, field, expected) in [
+        ("recent", "sort", serde_json::json!("updated_desc")),
+        (label_template, "labels_all", serde_json::json!([label])),
+        ("no_assignee", "assignee", serde_json::json!("unassigned")),
+    ] {
+        let entry = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap();
+        assert_eq!(entry["source"], "builtin");
+        assert_eq!(entry["query"][field], expected);
+        assert!(entry["query"].get("updated_since").is_none());
+        let primed = prime["templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap();
+        assert_eq!(primed["query"], entry["query"]);
+    }
+
+    write_config(
+        &dir.join(".track.toml"),
+        r#"[workflow_pack]
+name = "Team"
+[[workflow_pack.queries]]
+name = "no_assignee"
+description = "Override the adapter's additional template"
+query = "state=closed"
+"#,
+    );
+    let listed = parse_jsonl_stdout(run(&["workflow", "list"]).get_output());
+    assert_eq!(listed[0]["name"], "no_assignee");
+    assert_eq!(listed[0]["source"], "repo");
+    assert_eq!(listed[0]["shadows_builtin"], true);
+    let report = parse_json_stdout(run(&["workflow", "validate"]).get_output());
+    assert_eq!(report["warnings"][0]["query"], "no_assignee");
+    // Automatic hooks remain silent without a configured account.
+    run(&["prime", "--hook"]).stdout("{}\n");
+}
+
+#[test]
+fn github_search_preserves_v2_template_filters_and_recent_scope() {
+    use common::http::{MockHttp, Response};
+    let cases = [
+        (
+            "enhancements",
+            "repo:o/r is:issue is:open label:enhancement",
+        ),
+        ("no_assignee", "repo:o/r is:issue is:open no:assignee"),
+        ("recent", "repo:o/r is:issue"),
+    ];
+    let dir = temp_dir();
+    let server = MockHttp::start(cases.len(), |_| {
+        Response::ok(r#"{"total_count":0,"incomplete_results":false,"items":[]}"#)
+    });
+    for (name, expected) in cases {
+        track_in(&dir)
+            .env("GITHUB_API_URL", server.url())
+            .env("GITHUB_OWNER", "o")
+            .env("GITHUB_REPO", "r")
+            .env("GITHUB_TOKEN", "fixture")
+            .args(["-b", "github", "issue", "search", "-T", name])
+            .assert()
+            .success();
+        let request = server.requests().pop().unwrap();
+        assert_eq!(request.path(), "/search/issues");
+        assert_eq!(
+            urlencoding::decode(request.query_param("q").unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            request.query_param("sort"),
+            (name == "recent").then_some("updated")
+        );
+        assert_eq!(
+            request.query_param("order"),
+            (name == "recent").then_some("desc")
+        );
+    }
+    assert_eq!(server.join().len(), cases.len());
+}
+
+#[test]
+fn unconfigured_prime_reads_pack_and_defaults_without_opening_account_cache() {
+    let dir = temp_dir();
+    write_config(&dir.join(".track.toml"), collision_pack_toml());
+    seed_youtrack_builtin_cache(&dir);
+    let output = track_in(&dir)
+        .args(["-o", "jsonl", "prime"])
+        .assert()
+        .success();
+    let prime = parse_json_stdout(output.get_output());
+    assert_eq!(prime["cache_status"]["status"], "missing");
+    assert!(prime["projects"].as_array().unwrap().is_empty());
+    assert!(!json_mentions_name(&prime, "yt_server_only"));
+    assert_eq!(
+        prime["templates"][0]["description"],
+        "Repo-local unresolved view."
+    );
+    assert!(json_mentions_name(&prime, "high_priority"));
+}
+
+#[test]
+fn discovery_and_search_share_case_insensitive_pack_server_default_precedence() {
+    let dir = temp_dir();
+    let scenario = copy_scenario(&dir, "basic-workflow");
+    write_config(&dir.join(".track.toml"), collision_pack_toml());
+    seed_youtrack_builtin_cache(&dir);
+    let path = dir.join(".tracker-cache/youtrack/snapshot.json");
+    let mut snapshot: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    snapshot["scope"] = format!("mock:{}", scenario.canonicalize().unwrap().display()).into();
+    snapshot["schemas"]["DEMO"]["schema"]["server_templates"] = serde_json::json!(
+        ["UNRESOLVED", "RECENT", "recent", "Équipe", "éQUIPE"].map(|name| serde_json::json!({
+            "name": name, "description": name,
+            "query": { "mode": "native", "query": format!("server:{name}:{{PROJECT}}") }
+        }))
+    );
+    fs::write(&path, snapshot.to_string()).unwrap();
+    let run = |args: &[&str]| {
+        track_mock(&dir, &scenario)
+            .args(["-o", "jsonl"])
+            .args(args)
+            .assert()
+            .success()
+    };
+    let list = parse_jsonl_stdout(run(&["workflow", "list"]).get_output());
+    let prime = parse_json_stdout(run(&["prime"]).get_output());
+    let context = parse_json_stdout(run(&["context"]).get_output());
+    for rows in [&list, &prime["templates"], &context["query_templates"]] {
+        let names: Vec<_> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "unresolved",
+                "RECENT",
+                "Équipe",
+                "in_progress",
+                "my_issues",
+                "high_priority",
+                "bugs"
+            ]
+        );
+    }
+    assert_eq!(list[0]["source"], "repo");
+    assert_eq!(list[0]["shadows_builtin"], true);
+    assert_eq!(list[1]["source"], "server");
+    assert_eq!(list[3]["source"], "builtin");
+
+    run(&["issue", "search", "-T", "équipe"]);
+    run(&["issue", "search", "-T", "recent", "-p", "0-1"]);
+    assert_eq!(
+        search_queries(&scenario),
+        ["server:Équipe:DEMO", "server:RECENT:0-1"]
+    );
+}
+
+#[test]
+fn apply_preflight_and_execution_respect_priority_sort_capability() {
+    let plan = serde_json::json!({
+        "version": 3,
+        "defaults": {"project": "DEMO"},
+        "operations": [{
+            "op": "create_item",
+            "title": "Example",
+            "dedupe": {
+                "query": {"text":"example","sort":"priority_desc"},
+                "on_match":"reuse"
+            }
+        }]
+    });
+    for supported in [false, true] {
+        let dir = temp_dir();
+        let scenario = copy_scenario(&dir, "basic-workflow");
+        if !supported {
+            let path = scenario.join("manifest.toml");
+            let manifest = fs::read_to_string(&path).unwrap();
+            fs::write(
+                &path,
+                format!("{manifest}\n[capabilities.filter]\npriority_sort = false\n"),
+            )
+            .unwrap();
+        }
+        // One matching item exercises the real dedupe path without creating a record.
+        let responses = scenario.join("responses");
+        let item = fs::read_to_string(responses.join("get_issue_DEMO-1.json")).unwrap();
+        fs::write(
+            responses.join("search_issues_DEMO.json"),
+            format!("[{item}]"),
+        )
+        .unwrap();
+        for dry_run in [true, false] {
+            let mut cmd = track_mock(&dir, &scenario);
+            cmd.args(["-o", "jsonl", "apply", "-"]);
+            if dry_run {
+                cmd.arg("--dry-run");
+            }
+            let output = cmd.write_stdin(plan.to_string()).output().unwrap();
+            let report = parse_json_stdout(&output);
+            assert_eq!(report["dry_run"], dry_run);
+            assert_eq!(report["success"], supported, "{report}");
+            assert_eq!(output.status.success(), supported, "{report}");
+            if !supported {
+                assert!(
+                    report["results"][0]["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("priority sorting"),
+                    "{report}"
+                );
+            }
+            let queries = search_queries(&scenario);
+            if supported && !dry_run {
+                assert_eq!(queries.len(), 1);
+                let filter: Value = serde_json::from_str(&queries[0]).unwrap();
+                assert_eq!(filter["sort"], "priority_desc");
+                assert_eq!(filter["text"], "example");
+            } else {
+                assert!(queries.is_empty());
+            }
+        }
+    }
 }

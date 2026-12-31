@@ -1,29 +1,27 @@
-use crate::cache::{CachedQueryTemplate, TrackerCache};
-use crate::cli::{Backend, OutputFormat, WorkflowCommands};
-use crate::config::{
-    LoadedWorkflowPack, WorkflowPack, WorkflowPackState, load_workflow_pack, pack_query_named,
-    require_valid_workflow_pack,
-};
-use crate::output::output_json;
-use anyhow::{Result, anyhow};
-use serde::Serialize;
+//! Offline `track workflow` handlers over `[workflow_pack]`, cached server
+//! templates, and backend `FilterSpec` built-ins.
+
 use std::path::Path;
-use tracker_core::unicode_eq_ignore_case;
+
+use anyhow::Result;
+use serde::Serialize;
+
+use crate::app::search::{TemplateSource, TemplateSources};
+use crate::cli::{Backend, WorkflowCommands};
+use crate::config::{
+    LoadedWorkflowPack, WorkflowPackState, load_workflow_pack, require_valid_workflow_pack,
+};
+use crate::domain::{QueryInput, WorkflowQueryDef};
+use crate::output::Presenter;
+use crate::ports::{MetadataCachePort, SnapshotLoad};
 
 #[derive(Serialize)]
 struct WorkflowListItem {
     name: String,
     description: String,
-    query: String,
-    source: String,
+    query: QueryInput,
+    source: &'static str,
     shadows_builtin: bool,
-}
-
-#[derive(Serialize)]
-struct WorkflowShowQuery {
-    name: String,
-    description: String,
-    query: String,
 }
 
 #[derive(Serialize)]
@@ -34,7 +32,7 @@ struct WorkflowShowPack {
     description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     default_project: Option<String>,
-    queries: Vec<WorkflowShowQuery>,
+    queries: Vec<WorkflowQueryDef>,
 }
 
 #[derive(Serialize)]
@@ -54,96 +52,142 @@ struct WorkflowValidateReport {
 
 pub fn handle_workflow(
     action: &WorkflowCommands,
-    format: OutputFormat,
-    explicit_config: Option<&Path>,
+    cache: &dyn MetadataCachePort,
     backend: Backend,
+    default_project: Option<&str>,
+    explicit_config: Option<&Path>,
+    presenter: &Presenter<'_>,
 ) -> Result<()> {
     match action {
-        WorkflowCommands::List => handle_list(format, explicit_config, backend),
-        WorkflowCommands::Show => handle_show(format, explicit_config),
-        WorkflowCommands::Validate => handle_validate(format, explicit_config, backend),
+        WorkflowCommands::List => {
+            handle_list(cache, backend, default_project, explicit_config, presenter)
+        }
+        WorkflowCommands::Show => handle_show(explicit_config, presenter),
+        WorkflowCommands::Validate => handle_validate(backend, explicit_config, presenter),
     }
 }
 
 fn handle_list(
-    format: OutputFormat,
-    explicit_config: Option<&Path>,
+    cache: &dyn MetadataCachePort,
     backend: Backend,
+    default_project: Option<&str>,
+    explicit_config: Option<&Path>,
+    presenter: &Presenter<'_>,
 ) -> Result<()> {
     let loaded = require_valid_workflow_pack(explicit_config)?;
-    let compiled = TrackerCache::get_query_templates(&backend.to_string());
-    let cached = load_cached_templates(&backend.to_string());
-    let items = list_items(loaded.as_ref(), cached.as_deref(), &compiled);
-
-    match format {
-        OutputFormat::Json => output_json(&items)?,
-        OutputFormat::Text => {
-            if items.is_empty() {
-                println!("No workflow pack queries or cached built-in templates.");
-            } else {
-                println!("Workflow queries:");
-                for item in &items {
-                    let shadow = if item.shadows_builtin {
-                        " (shadows built-in)"
-                    } else {
-                        ""
-                    };
-                    println!("  {}  [{}]{}", item.name, item.source, shadow);
-                    if !item.description.is_empty() {
-                        println!("    {}", item.description);
-                    }
-                    println!("    {}", item.query);
-                }
-            }
-            if cached.is_none() {
-                println!(
-                    "Built-in templates are not listed because the local cache is missing. Run 'track cache refresh'."
-                );
-            }
-        }
+    let pack = loaded.as_ref().map(|l| l.pack.to_query_defs());
+    let pack_source = loaded.as_ref().map_or("pack", |l| l.source.as_str());
+    let project = default_project.or_else(|| loaded.as_ref()?.pack.default_project.as_deref());
+    let snapshot = match cache.load_snapshot() {
+        Ok(SnapshotLoad::Usable(snap)) => Some(snap),
+        _ => None,
+    };
+    let items: Vec<_> = TemplateSources {
+        pack: pack.as_deref(),
+        overrides: super::template_overrides(backend),
     }
-    Ok(())
+    .entries(snapshot.as_ref(), project)
+    .into_iter()
+    .map(|(def, source)| {
+        let (source, shadows_builtin) = match source {
+            TemplateSource::Pack { shadows_builtin } => (pack_source, shadows_builtin),
+            TemplateSource::Server => ("server", false),
+            TemplateSource::Builtin => ("builtin", false),
+        };
+        WorkflowListItem {
+            name: def.name,
+            description: def.description,
+            query: def.query,
+            source,
+            shadows_builtin,
+        }
+    })
+    .collect();
+
+    if presenter.is_json() {
+        presenter.render_json(&items)
+    } else if items.is_empty() {
+        presenter.render_text("No workflow queries available.\n")
+    } else {
+        let mut out = String::from("Workflow queries:\n");
+        for item in &items {
+            let shadow = if item.shadows_builtin {
+                " (shadows built-in)"
+            } else {
+                ""
+            };
+            out.push_str(&format!("  {}  [{}]{}\n", item.name, item.source, shadow));
+            if !item.description.is_empty() {
+                out.push_str(&format!("    {}\n", item.description));
+            }
+            out.push_str(&format!("    {}\n", format_query(&item.query)));
+        }
+        presenter.render_text(&out)
+    }
 }
 
-fn handle_show(format: OutputFormat, explicit_config: Option<&Path>) -> Result<()> {
+fn handle_show(explicit_config: Option<&Path>, presenter: &Presenter<'_>) -> Result<()> {
     let loaded = require_valid_workflow_pack(explicit_config)?;
-    match format {
-        OutputFormat::Json => match loaded {
-            Some(loaded) => output_json(&show_pack(&loaded))?,
-            None => output_json(&serde_json::Value::Null)?,
-        },
-        OutputFormat::Text => match loaded {
-            Some(loaded) => {
-                println!("Workflow pack: {} [{}]", loaded.pack.name, loaded.source);
-                if let Some(description) = &loaded.pack.description {
-                    println!("  {}", description);
+    if presenter.is_json() {
+        match loaded {
+            Some(l) => presenter.render_json(&show_pack(&l)),
+            None => presenter.render_json(&serde_json::Value::Null),
+        }
+    } else {
+        match loaded {
+            Some(l) => {
+                let mut out = format!("Workflow pack: {} [{}]\n", l.pack.name, l.source);
+                if let Some(desc) = &l.pack.description {
+                    out.push_str(&format!("  {desc}\n"));
                 }
-                if let Some(project) = &loaded.pack.default_project {
-                    println!("  default_project: {}", project);
+                if let Some(proj) = &l.pack.default_project {
+                    out.push_str(&format!("  default_project: {proj}\n"));
                 }
-                println!("  queries:");
-                for query in &loaded.pack.queries {
-                    println!("    {}: {}", query.name, query.description);
-                    println!("      {}", query.query);
+                out.push_str("  queries:\n");
+                for q in &l.pack.queries {
+                    out.push_str(&format!(
+                        "    {}: {}\n      {}\n",
+                        q.name,
+                        q.description,
+                        q.display_query()
+                    ));
                 }
+                presenter.render_text(&out)
             }
-            None => println!("No workflow pack is configured."),
-        },
+            None => presenter.render_text("No workflow pack is configured.\n"),
+        }
     }
-    Ok(())
 }
 
 fn handle_validate(
-    format: OutputFormat,
-    explicit_config: Option<&Path>,
     backend: Backend,
+    explicit_config: Option<&Path>,
+    presenter: &Presenter<'_>,
 ) -> Result<()> {
     let state = load_workflow_pack(explicit_config)?;
-    let compiled = TrackerCache::get_query_templates(&backend.to_string());
     let (valid, source, errors, warnings) = match state {
         WorkflowPackState::None => (true, None, Vec::new(), Vec::new()),
         WorkflowPackState::Valid(loaded) => {
-            let warnings = shadow_warnings(&loaded.pack, &compiled);
+            let warnings = TemplateSources {
+                pack: Some(&loaded.pack.to_query_defs()),
+                overrides: super::template_overrides(backend),
+            }
+            .entries(None, None)
+            .into_iter()
+            .filter(|(_, source)| {
+                matches!(
+                    source,
+                    TemplateSource::Pack {
+                        shadows_builtin: true
+                    }
+                )
+            })
+            .map(|(q, _)| WorkflowValidateWarning {
+                code: "shadows_builtin".to_string(),
+                query: q.name.clone(),
+                message: format!("Query '{}' shadows the built-in template.", q.name),
+            })
+            .collect();
             (true, Some(loaded.source), Vec::new(), warnings)
         }
         WorkflowPackState::Invalid { source, errors } => (false, Some(source), errors, Vec::new()),
@@ -156,34 +200,38 @@ fn handle_validate(
         warnings,
     };
 
-    match format {
-        OutputFormat::Json => output_json(&report)?,
-        OutputFormat::Text => {
-            println!(
-                "valid: {}{}",
-                report.valid,
-                report
-                    .source
-                    .as_deref()
-                    .map(|s| format!("  source: {s}"))
-                    .unwrap_or_default()
-            );
-            for error in &report.errors {
-                println!("error: {error}");
-            }
-            for warning in &report.warnings {
-                println!(
-                    "warning: {} ({}) {}",
-                    warning.code, warning.query, warning.message
-                );
-            }
+    if presenter.is_json() {
+        presenter.render_json(&report)?;
+    } else {
+        let mut out = format!(
+            "valid: {}{}\n",
+            report.valid,
+            report
+                .source
+                .as_deref()
+                .map(|s| format!("  source: {s}"))
+                .unwrap_or_default()
+        );
+        for err in &report.errors {
+            out.push_str(&format!("error: {err}\n"));
         }
+        for warn in &report.warnings {
+            out.push_str(&format!(
+                "warning: {} ({}) {}\n",
+                warn.code, warn.query, warn.message
+            ));
+        }
+        presenter.render_text(&out)?;
     }
 
     if report.valid {
         Ok(())
     } else {
-        Err(anyhow!("{}", report.errors.join("\n")))
+        Err(crate::errors::CliError::new(
+            crate::errors::CliCode::InvalidInput,
+            report.errors.join("\n"),
+        )
+        .into())
     }
 }
 
@@ -193,148 +241,15 @@ fn show_pack(loaded: &LoadedWorkflowPack) -> WorkflowShowPack {
         name: loaded.pack.name.clone(),
         description: loaded.pack.description.clone(),
         default_project: loaded.pack.default_project.clone(),
-        queries: loaded
-            .pack
-            .queries
-            .iter()
-            .map(|query| WorkflowShowQuery {
-                name: query.name.clone(),
-                description: query.description.clone(),
-                query: query.query.clone(),
-            })
-            .collect(),
+        queries: loaded.pack.to_query_defs(),
     }
 }
 
-fn list_items(
-    loaded: Option<&LoadedWorkflowPack>,
-    cached: Option<&[CachedQueryTemplate]>,
-    compiled: &[CachedQueryTemplate],
-) -> Vec<WorkflowListItem> {
-    let mut items = Vec::new();
-    if let Some(loaded) = loaded {
-        let source = loaded.source.as_str().to_string();
-        for query in &loaded.pack.queries {
-            items.push(WorkflowListItem {
-                name: query.name.clone(),
-                description: query.description.clone(),
-                query: query.query.clone(),
-                source: source.clone(),
-                shadows_builtin: compiled
-                    .iter()
-                    .any(|builtin| unicode_eq_ignore_case(&builtin.name, &query.name)),
-            });
+fn format_query(query: &QueryInput) -> String {
+    match query {
+        QueryInput::Native { query, .. } => query.clone(),
+        QueryInput::Filter(spec) => {
+            serde_json::to_string(spec).unwrap_or_else(|_| "<filter>".to_string())
         }
     }
-
-    if let Some(cached) = cached {
-        for template in cached {
-            if loaded.is_some_and(|loaded| pack_query_named(&loaded.pack, &template.name).is_some())
-            {
-                continue;
-            }
-            items.push(WorkflowListItem {
-                name: template.name.clone(),
-                description: template.description.clone(),
-                query: template.query.clone(),
-                source: "builtin".to_string(),
-                shadows_builtin: false,
-            });
-        }
-    }
-
-    items
-}
-
-/// Load cached built-in templates that belong to `backend`.
-///
-/// The cache is shared across backends (one directory per project/global
-/// root), so templates must be isolated before display: the cache index's
-/// backend metadata must match the selected backend, and each cached
-/// template's `backend` field must match as well. A cache written for another
-/// backend is ignored rather than leaking foreign queries into `workflow
-/// list`.
-fn load_cached_templates(backend: &str) -> Option<Vec<CachedQueryTemplate>> {
-    let mut cache = TrackerCache::load(None).ok()?;
-    if let Some(metadata) = &cache.backend_metadata
-        && !metadata.backend_type.eq_ignore_ascii_case(backend)
-    {
-        return None;
-    }
-    // The default project's fitted templates are what `-T` resolves to
-    // without `-p`, so they are what the list shows.
-    let default_project = cache.default_project.clone();
-    let templates: Vec<CachedQueryTemplate> = cache
-        .templates_for_project(default_project.as_deref())
-        .iter()
-        .filter(|template| template.backend.eq_ignore_ascii_case(backend))
-        .cloned()
-        .collect();
-    if templates.is_empty() {
-        None
-    } else {
-        Some(templates)
-    }
-}
-
-fn shadow_warnings(
-    pack: &WorkflowPack,
-    compiled: &[CachedQueryTemplate],
-) -> Vec<WorkflowValidateWarning> {
-    pack.queries
-        .iter()
-        .filter(|query| {
-            compiled
-                .iter()
-                .any(|builtin| unicode_eq_ignore_case(&builtin.name, &query.name))
-        })
-        .map(|query| WorkflowValidateWarning {
-            code: "shadows_builtin".to_string(),
-            query: query.name.clone(),
-            message: format!("Query '{}' shadows the built-in template.", query.name),
-        })
-        .collect()
-}
-
-/// Pack queries first, then cached built-ins whose names are not shadowed.
-pub(crate) fn overlay_query_templates(
-    pack: Option<&WorkflowPack>,
-    builtins: &[CachedQueryTemplate],
-    backend: &str,
-) -> Vec<CachedQueryTemplate> {
-    let mut templates = Vec::new();
-    if let Some(pack) = pack {
-        for query in &pack.queries {
-            templates.push(CachedQueryTemplate {
-                name: query.name.clone(),
-                description: query.description.clone(),
-                query: query.query.clone(),
-                backend: backend.to_string(),
-            });
-        }
-    }
-    for builtin in builtins {
-        if pack.is_some_and(|pack| pack_query_named(pack, &builtin.name).is_some()) {
-            continue;
-        }
-        templates.push(builtin.clone());
-    }
-    templates
-}
-
-/// JSON view of the selected pack for `track context`.
-pub(crate) fn context_pack_json(loaded: &LoadedWorkflowPack) -> serde_json::Value {
-    serde_json::json!({
-        "source": loaded.source.as_str(),
-        "name": loaded.pack.name,
-        "description": loaded.pack.description,
-        "default_project": loaded.pack.default_project,
-        "queries": loaded.pack.queries.iter().map(|query| {
-            serde_json::json!({
-                "name": query.name,
-                "description": query.description,
-                "query": query.query,
-            })
-        }).collect::<Vec<_>>(),
-    })
 }

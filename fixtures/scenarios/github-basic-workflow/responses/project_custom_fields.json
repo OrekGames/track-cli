@@ -1,34 +1,33 @@
-[
-  {
-    "id": "status",
-    "name": "Status",
-    "field_type": "state[1]",
-    "required": true,
-    "values": ["Open", "Closed"],
-    "state_values": [
-      {"name": "Open", "is_resolved": false, "ordinal": 0},
-      {"name": "Closed", "is_resolved": true, "ordinal": 1}
-    ]
-  },
-  {
-    "id": "assignee",
-    "name": "Assignee",
-    "field_type": "user[1]",
-    "required": false,
-    "values": []
-  },
-  {
-    "id": "labels",
-    "name": "Labels",
-    "field_type": "enum[*]",
-    "required": false,
-    "values": ["bug", "enhancement", "good first issue", "documentation"]
-  },
-  {
-    "id": "milestone",
-    "name": "Milestone",
-    "field_type": "enum[1]",
-    "required": false,
-    "values": ["v1.0", "v2.0"]
-  }
-]
+{
+  "project_key": "octocat/hello-world",
+  "is_project_independent": true,
+  "exhaustive_fields": true,
+  "status_field_name": "Status",
+  "states": [
+    {
+      "name": "Open",
+      "stage": "todo",
+      "ordinal": 0,
+      "is_default_for_stage": true
+    },
+    {
+      "name": "Closed",
+      "stage": "done",
+      "ordinal": 1,
+      "is_default_for_stage": true
+    }
+  ],
+  "fields": [
+    {
+      "id": "milestone",
+      "name": "Milestone",
+      "value_type": "single_enum",
+      "required_on_create": false,
+      "allowed_values": [
+        "v1.0",
+        "v2.0"
+      ],
+      "values_exhaustive": true
+    }
+  ]
+}

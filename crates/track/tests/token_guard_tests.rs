@@ -55,7 +55,7 @@ impl Workspace {
     fn json(&self, args: &[&str]) -> serde_json::Value {
         let output = self
             .track()
-            .args(["-o", "json"])
+            .args(["-o", "jsonl"])
             .args(args)
             .output()
             .unwrap();
@@ -260,7 +260,7 @@ fn doctor_reports_the_refusal_without_connecting() {
 
     let output = workspace
         .track()
-        .args(["-o", "json", "doctor"])
+        .args(["-o", "jsonl", "doctor"])
         .output()
         .unwrap();
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();

@@ -1,35 +1,58 @@
-[
-  {
-    "id": "field-1",
-    "name": "State",
-    "field_type": "state",
-    "required": true,
-    "values": ["Open", "In Progress", "Done"],
-    "state_values": [
-      { "name": "Open", "is_resolved": false, "ordinal": 0 },
-      { "name": "In Progress", "is_resolved": false, "ordinal": 1 },
-      { "name": "Done", "is_resolved": true, "ordinal": 2 }
-    ]
-  },
-  {
-    "id": "field-2",
-    "name": "Priority",
-    "field_type": "enum",
-    "required": true,
-    "values": ["Low", "Normal", "High", "Critical"]
-  },
-  {
-    "id": "field-3",
-    "name": "Type",
-    "field_type": "enum",
-    "required": true,
-    "values": ["Bug", "Task", "Feature", "Improvement"]
-  },
-  {
-    "id": "field-4",
-    "name": "Assignee",
-    "field_type": "user",
-    "required": false,
-    "values": []
-  }
-]
+{
+  "project_key": "DEMO",
+  "is_project_independent": false,
+  "exhaustive_fields": false,
+  "status_field_name": "State",
+  "states": [
+    {
+      "name": "Open",
+      "stage": "todo",
+      "ordinal": 0,
+      "is_default_for_stage": true
+    },
+    {
+      "name": "In Progress",
+      "stage": "in_progress",
+      "ordinal": 1,
+      "is_default_for_stage": true
+    },
+    {
+      "name": "Done",
+      "stage": "done",
+      "ordinal": 2,
+      "is_default_for_stage": true
+    }
+  ],
+  "priorities": [
+    {
+      "name": "Low",
+      "level": "low"
+    },
+    {
+      "name": "Normal",
+      "level": "normal"
+    },
+    {
+      "name": "High",
+      "level": "high"
+    },
+    {
+      "name": "Critical",
+      "level": "urgent"
+    }
+  ],
+  "kinds": [
+    {
+      "name": "Bug"
+    },
+    {
+      "name": "Task"
+    },
+    {
+      "name": "Feature"
+    },
+    {
+      "name": "Improvement"
+    }
+  ]
+}

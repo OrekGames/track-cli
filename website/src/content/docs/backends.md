@@ -75,7 +75,7 @@ matter before you automate a workflow.
     <div class="backend-feature-head">
       <h3>Search and batch reads</h3>
       <p>Fetch large result sets for reports, cleanup, triage, scripting, and aggregated context.</p>
-      <div class="backend-feature-command"><code>track i s "..." --all</code><code>track -o json</code></div>
+      <div class="backend-feature-command"><code>track i s "..." --all</code><code>track -o jsonl</code></div>
     </div>
     <div class="backend-feature-cells">
       <div class="backend-feature-cell" data-status="full"><span>YouTrack</span><strong>Full</strong><em>query language</em></div>
@@ -194,15 +194,15 @@ matter before you automate a workflow.
   <article class="backend-feature-row">
     <div class="backend-feature-head">
       <h3>Automation & scripting</h3>
-      <p>Get structured (JSON) output, cache project details locally, and preview changes from a file before applying them.</p>
-      <div class="backend-feature-command"><code>track -o json</code><code>track cache refresh</code><code>track apply --dry-run</code></div>
+      <p>Get structured JSONL output, cache project details locally, and preview changes from a file before applying them.</p>
+      <div class="backend-feature-command"><code>track -o jsonl</code><code>track cache refresh</code><code>track apply --dry-run</code></div>
     </div>
     <div class="backend-feature-cells">
-      <div class="backend-feature-cell" data-status="full"><span>YouTrack</span><strong>Full</strong><em>JSON + cache</em></div>
-      <div class="backend-feature-cell" data-status="full"><span>Jira</span><strong>Full</strong><em>JSON + cache</em></div>
-      <div class="backend-feature-cell" data-status="full"><span>GitHub</span><strong>Full</strong><em>JSON + cache</em></div>
-      <div class="backend-feature-cell" data-status="full"><span>GitLab</span><strong>Full</strong><em>JSON + cache</em></div>
-      <div class="backend-feature-cell" data-status="full"><span>Linear</span><strong>Full</strong><em>JSON + cache</em></div>
+      <div class="backend-feature-cell" data-status="full"><span>YouTrack</span><strong>Full</strong><em>JSONL + cache</em></div>
+      <div class="backend-feature-cell" data-status="full"><span>Jira</span><strong>Full</strong><em>JSONL + cache</em></div>
+      <div class="backend-feature-cell" data-status="full"><span>GitHub</span><strong>Full</strong><em>JSONL + cache</em></div>
+      <div class="backend-feature-cell" data-status="full"><span>GitLab</span><strong>Full</strong><em>JSONL + cache</em></div>
+      <div class="backend-feature-cell" data-status="full"><span>Linear</span><strong>Full</strong><em>JSONL + cache</em></div>
     </div>
   </article>
 </section>
@@ -215,6 +215,8 @@ matter before you automate a workflow.
       YouTrack has the most complete support in <code>track</code>. Issues,
       comments, links, tags, custom fields, field administration, projects, and
       Knowledge Base articles all work through YouTrack's own APIs.
+      For links, <code>depends</code> means <code>blocked_by</code>.
+      Both <code>required</code> and <code>required-for</code> mean <code>blocks</code>.
     </p>
     <div class="backend-fact-grid">
       <div>
@@ -270,11 +272,11 @@ track -b yt field list</code></pre>
       </div>
       <div>
         <h3>Rich text</h3>
-        <p>Issue descriptions and comments use Atlassian Document Format. Rich-text custom fields are surfaced as rendered plain text.</p>
+        <p>Issue descriptions and comments use Atlassian Document Format. Projected Markdown sets <code>body_lossy: true</code>; prefer <code>--append-body</code> on updates.</p>
       </div>
       <div>
         <h3>Fields and labels</h3>
-        <p>System and custom fields are preserved in <code>custom_fields</code>. Jira labels appear as <code>track</code> tags.</p>
+        <p>Non-core system and custom fields live in <code>attributes</code> (<code>{"kind", "value"}</code>). Jira labels appear in <code>labels</code>.</p>
       </div>
     </div>
   </div>
@@ -292,7 +294,7 @@ track -b j wiki update 123456 --body-file ./runbook.md</code></pre>
   <p><strong>Confluence path:</strong> for Jira, the <code>track wiki</code> commands use Confluence on the same Atlassian domain, under the <code>/wiki</code> path. Moving Confluence pages with <code>track wiki move</code> is not supported.</p>
   <p><strong>Components:</strong> surfaced as a <code>Components</code> multi-value custom field. Filter by area with JQL such as <code>component = "Rendering"</code>.</p>
   <p><strong>Project creation:</strong> <code>track p c</code> does not work for Jira, because creating a Jira project needs administrator workflows; set up projects in the Jira web interface.</p>
-  <p><strong>Subtasks:</strong> create new subtasks with <code>--parent</code>, or link existing issues with <code>issue link -t subtask</code>.</p>
+  <p>Create subtasks with <code>--parent</code> or use <code>issue link CHILD PARENT -t child_of</code> for existing issues. Jira maps <code>depends</code> to <code>blocks</code> and both <code>required</code> and <code>required-for</code> to <code>blocked_by</code>.</p>
 </div>
 
 ## GitHub
@@ -363,14 +365,14 @@ track -b gh i link 42 43 -t subtask</code></pre>
       </div>
       <div>
         <h3>Links</h3>
-        <p>Supports <code>relates_to</code>, <code>blocks</code>, and <code>is_blocked_by</code>, plus parent-child hierarchy through GraphQL.</p>
+        <p>Use <code>relates_to</code>, <code>blocks</code> or <code>blocked_by</code>. Track sends <code>is_blocked_by</code> to GitLab for <code>blocked_by</code>. The legacy names <code>required</code> and <code>required-for</code> select this direction, while <code>depends</code> means <code>blocks</code>. Use <code>parent_of</code> or <code>child_of</code> for hierarchy.</p>
       </div>
     </div>
   </div>
   <aside class="backend-command-panel" aria-label="GitLab examples">
     <pre><code>track -b gl i g 42 --full
 track -b gl i s "state=opened" --all
-track -b gl i link 42 43 -t depends</code></pre>
+track -b gl i link 42 43 -t blocks</code></pre>
   </aside>
 </section>
 
@@ -406,7 +408,7 @@ track -b gl i link 42 43 -t depends</code></pre>
       </div>
       <div>
         <h3>Links</h3>
-        <p>Parent-child uses Linear parent IDs. Relation links support <code>related</code>, <code>blocks</code>, <code>duplicate</code>, and <code>similar</code>.</p>
+        <p>Use <code>parent_of</code> or <code>child_of</code> for the hierarchy. For dependencies, Linear's legacy <code>depends</code> means <code>blocked_by</code>, and both <code>required</code> and <code>required-for</code> mean <code>blocks</code>. Use the canonical directions in scripts and plans.</p>
       </div>
     </div>
   </div>

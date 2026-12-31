@@ -1,8 +1,8 @@
 [
   {
     "id": "0-1",
+    "key": "DEMO",
     "name": "Demo Project",
-    "short_name": "DEMO",
     "description": "A demo project for testing"
   }
 ]

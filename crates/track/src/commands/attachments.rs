@@ -1,6 +1,6 @@
+use crate::domain::doc::{AttachmentUpload, AttachmentUploadFile};
 use anyhow::{Result, anyhow};
 use std::path::{Path, PathBuf};
-use tracker_core::{AttachmentUpload, AttachmentUploadFile};
 
 pub(crate) fn build_attachment_upload(
     paths: &[PathBuf],

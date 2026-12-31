@@ -1,36 +1,68 @@
 [
   {
     "id": "1",
-    "id_readable": "octocat/hello-world#1",
-    "summary": "Found a bug in the greeting module",
-    "description": "The greeting module returns 'Hello World' instead of 'Hello, World!'",
+    "key": "octocat/hello-world#1",
     "project": {
       "id": "octocat/hello-world",
-      "name": "hello-world",
-      "short_name": "octocat/hello-world"
+      "key": "octocat/hello-world",
+      "name": "hello-world"
     },
-    "custom_fields": [
-      {"State": {"name": "Status", "value": "Open", "is_resolved": false}}
+    "kind": null,
+    "milestone": null,
+    "title": "Found a bug in the greeting module",
+    "body": "The greeting module returns 'Hello World' instead of 'Hello, World!'",
+    "body_lossy": false,
+    "status": {
+      "name": "Open",
+      "stage": "todo"
+    },
+    "priority": null,
+    "assignees": [],
+    "labels": [
+      {
+        "id": "bug",
+        "name": "bug"
+      }
     ],
-    "tags": [{"id": "bug", "name": "bug"}],
-    "created": "2024-01-10T09:00:00Z",
-    "updated": "2024-01-15T14:30:00Z"
+    "parent_key": null,
+    "attributes": {},
+    "url": null,
+    "version": null,
+    "created_at": "2024-01-10T09:00:00Z",
+    "updated_at": "2024-01-15T14:30:00Z",
+    "resolved_at": null
   },
   {
     "id": "2",
-    "id_readable": "octocat/hello-world#2",
-    "summary": "Add multilingual support",
-    "description": "Support greetings in multiple languages",
+    "key": "octocat/hello-world#2",
     "project": {
       "id": "octocat/hello-world",
-      "name": "hello-world",
-      "short_name": "octocat/hello-world"
+      "key": "octocat/hello-world",
+      "name": "hello-world"
     },
-    "custom_fields": [
-      {"State": {"name": "Status", "value": "Open", "is_resolved": false}}
+    "kind": null,
+    "milestone": null,
+    "title": "Add multilingual support",
+    "body": "Support greetings in multiple languages",
+    "body_lossy": false,
+    "status": {
+      "name": "Open",
+      "stage": "todo"
+    },
+    "priority": null,
+    "assignees": [],
+    "labels": [
+      {
+        "id": "enhancement",
+        "name": "enhancement"
+      }
     ],
-    "tags": [{"id": "enhancement", "name": "enhancement"}],
-    "created": "2024-01-12T10:00:00Z",
-    "updated": "2024-01-14T11:00:00Z"
+    "parent_key": null,
+    "attributes": {},
+    "url": null,
+    "version": null,
+    "created_at": "2024-01-12T10:00:00Z",
+    "updated_at": "2024-01-14T11:00:00Z",
+    "resolved_at": null
   }
 ]

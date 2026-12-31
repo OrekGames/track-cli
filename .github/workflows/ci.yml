@@ -27,6 +27,22 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+  core:
+    name: Portable core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test the core independently
+        run: cargo test --locked -p track-core
+      - name: Check for host dependencies in the core
+        run: |
+          cargo tree --locked -p track-core --edges normal --prefix none > "$RUNNER_TEMP/core-tree"
+          cat "$RUNNER_TEMP/core-tree"
+          if grep -Eq '^(track|agent-harness|clap|clap_builder|ureq|rustls|native-tls|reqwest|git2) v' "$RUNNER_TEMP/core-tree"; then
+            echo "::error::Keep CLI, transport and host dependencies in track."
+            exit 1
+          fi
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
@@ -44,7 +60,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
       - name: Run clippy
-        run: cargo clippy --workspace --all-features -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --package track --lib --bins --no-default-features -- -D warnings
 
   test:
     name: Test Suite (${{ matrix.os }})
@@ -66,27 +84,10 @@ jobs:
             ${{ runner.os }}-cargo-
       - name: Run tests
         run: cargo test --workspace --all-features
-
-  build:
-    name: Build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v7
-      - name: Cache cargo dependencies
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry/
-            ~/.cargo/git/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
-      - name: Build workspace
-        run: cargo build --workspace
+      - name: Check track bins without default features
+        run: cargo check --package track --bins --no-default-features
+      - name: Test track lib without default features
+        run: cargo test --package track --lib --no-default-features
 
   homebrew-script:
     name: Homebrew Script Tests

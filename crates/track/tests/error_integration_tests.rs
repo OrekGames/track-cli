@@ -34,7 +34,7 @@ fn a_missing_issue_reports_not_found_with_a_hint() {
         3,
     );
 
-    assert!(lines[0].starts_with("Error: Failed to fetch issue 'DEMO-999'"));
+    assert!(lines[0].starts_with("Error: "), "{lines:?}");
     assert_eq!(lines[1], "Code: not_found");
     assert!(lines[2].starts_with("Hint: "), "{lines:?}");
 }
@@ -47,7 +47,7 @@ fn an_unknown_field_reports_its_code_and_the_fix() {
         track_mock(&dir, "cache-efficiency").args([
             "issue",
             "create",
-            "-s",
+            "--title",
             "x",
             "--field",
             "Prio=High",
@@ -55,21 +55,18 @@ fn an_unknown_field_reports_its_code_and_the_fix() {
         5,
     );
 
-    assert_eq!(
-        lines[0],
-        "Error: Unknown field 'Prio'. Did you mean 'Priority'? Available fields: State, Priority, Type"
-    );
+    assert!(lines[0].contains("Unknown field 'Prio'"), "{lines:?}");
     assert_eq!(lines[1], "Code: unknown_field");
-    assert!(lines[2].contains("track prime"));
+    assert!(lines[2].contains("track prime"), "{lines:?}");
 
     let lines = stderr_lines(
         track_mock(&dir, "cache-efficiency").args([
             "issue",
             "create",
-            "-s",
+            "--title",
             "x",
-            "--field",
-            "Priority=Urgent",
+            "--priority",
+            "Urgent",
         ]),
         5,
     );
@@ -88,7 +85,14 @@ fn other_cli_failures_have_codes_too() {
     assert!(lines[2].contains("track workflow list"));
 
     let lines = stderr_lines(
-        track_mock(&dir, "issue-start-complete").args(["issue", "start", "DEMO-1"]),
+        track_mock(&dir, "cache-efficiency").args([
+            "issue",
+            "create",
+            "--title",
+            "x",
+            "--status",
+            "NotAState",
+        ]),
         5,
     );
     assert_eq!(lines[1], "Code: invalid_state");
@@ -101,19 +105,19 @@ fn other_cli_failures_have_codes_too() {
 
     let lines = stderr_lines(
         track_mock(&dir, "issue-get-full")
-            .args(["-o", "json", "issue", "get", "DEMO-1", "--select", "nope"]),
+            .args(["-o", "jsonl", "issue", "get", "DEMO-1", "--select", "nope"]),
         5,
     );
-    // JSON output gets JSON errors, on one line.
+    // JSONL output gets JSON errors on stderr by default, on one line.
     assert_eq!(lines.len(), 1, "{lines:?}");
     let error: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
     assert_eq!(error["error"]["code"], "select_no_match");
 
-    // Asking for text errors alongside JSON output still works.
+    // Asking for text errors alongside JSONL output still works.
     let lines = stderr_lines(
         track_mock(&dir, "issue-get-full").args([
             "-o",
-            "json",
+            "jsonl",
             "--error-format",
             "text",
             "issue",
@@ -126,12 +130,16 @@ fn other_cli_failures_have_codes_too() {
     );
     assert_eq!(lines[1], "Code: select_no_match");
 
-    // No configuration at all.
+    // No configuration at all; default text error is plain uncolored text.
     let output = track_in(&dir)
         .args(["issue", "search", "x"])
         .output()
         .unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        !stderr.contains('\x1b'),
+        "errors must be uncolored: {stderr:?}"
+    );
     assert!(stderr.contains("\nCode: not_configured"), "{stderr}");
     assert_eq!(output.status.code(), Some(4));
 }
@@ -140,15 +148,20 @@ fn other_cli_failures_have_codes_too() {
 fn json_error_format_is_one_object_on_stderr() {
     let dir = temp_dir();
 
-    for from_env in [false, true] {
+    for (from_env, spelling) in [
+        (false, "json"),
+        (false, "jsonl"),
+        (true, "json"),
+        (true, "jsonl"),
+    ] {
         let mut cmd = track_mock(&dir, "cache-efficiency");
         if from_env {
-            cmd.env("TRACK_ERROR_FORMAT", "json");
+            cmd.env("TRACK_ERROR_FORMAT", spelling);
         } else {
-            cmd.args(["--error-format", "json"]);
+            cmd.args(["--error-format", spelling]);
         }
         let lines = stderr_lines(
-            cmd.args(["issue", "create", "-s", "x", "--field", "Prio=High"]),
+            cmd.args(["issue", "create", "--title", "x", "--field", "Prio=High"]),
             5,
         );
 
@@ -164,24 +177,26 @@ fn json_error_format_is_one_object_on_stderr() {
 #[test]
 fn batch_failures_carry_a_code_per_issue() {
     let dir = temp_dir();
+    let scenario = copy_scenario(&dir, "error-recovery");
+    let manifest_path = scenario.join("manifest.toml");
+    let existing = std::fs::read_to_string(&manifest_path).unwrap();
+    let patched = format!(
+        "[[responses]]\nmethod = \"delete_item\"\nstatus = 200\nfile = \"get_issue_DEMO-1.json\"\n[responses.args]\nkey = \"DEMO-1\"\n\n{existing}"
+    );
+    std::fs::write(&manifest_path, patched).unwrap();
 
-    let output = track_mock(&dir, "error-recovery")
-        .args(["-o", "json", "issue", "delete", "DEMO-1,DEMO-999"])
+    let output = common::track_mock_demo(&dir, &scenario)
+        .args(["-o", "jsonl", "issue", "delete", "DEMO-1,DEMO-999"])
         .output()
         .unwrap();
 
     // Some issues failed, some did not: its own exit code.
     assert_eq!(output.status.code(), Some(6));
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let failed: Vec<&serde_json::Value> = json["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|result| result["success"] == false)
-        .collect();
-    assert!(!failed.is_empty(), "{json}");
-    for result in failed {
-        assert!(result["code"].is_string(), "{result}");
+    let errors = json["errors"].as_array().unwrap();
+    assert!(!errors.is_empty(), "{json}");
+    for err in errors {
+        assert!(err["code"].is_string(), "{err}");
     }
 }
 

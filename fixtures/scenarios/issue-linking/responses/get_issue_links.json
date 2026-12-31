@@ -1,16 +1,11 @@
 [
   {
     "id": "link-1",
-    "direction": "OUTWARD",
-    "link_type": {
-      "id": "lt-relates",
-      "name": "Relates",
-      "source_to_target": "relates to",
-      "target_to_source": "relates to",
-      "directed": false
-    },
-    "issues": [
-      { "id": "2-2", "id_readable": "DEMO-2", "summary": "Related issue" }
-    ]
+    "kind": "relates_to",
+    "direction": "outward",
+    "target_key": "DEMO-2",
+    "native_type": "Relates",
+    "target_id": "2-2",
+    "target_title": "Related issue"
   }
 ]

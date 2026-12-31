@@ -1,8 +1,8 @@
 [
   {
     "id": "42",
+    "key": "myproject",
     "name": "My Project",
-    "short_name": "myproject",
     "description": "Main development project"
   }
 ]

@@ -20,7 +20,7 @@ use std::time::Duration;
 
 mod common;
 use common::http::{MockHttp, Request, Response};
-use common::{attachment_file, live_config_path, temp_dir, track, track_in};
+use common::{attachment_file, live_config_path, parse_jsonl_bytes, temp_dir, track, track_in};
 
 // ============================================================================
 // Connection & Configuration Tests
@@ -38,7 +38,7 @@ fn test_jira_config_test_command() {
         .timeout(Duration::from_secs(30))
         .assert()
         .success()
-        .stdout(predicate::str::contains("Connected to"));
+        .stdout(predicate::str::contains("connected "));
 }
 
 #[test]
@@ -65,7 +65,7 @@ fn test_jira_project_list() {
     require_live_config!();
 
     let output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["project", "list"])
         .timeout(Duration::from_secs(30))
@@ -75,21 +75,14 @@ fn test_jira_project_list() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let json: Value = serde_json::from_str(&output_str).unwrap();
-
-    assert!(json.is_array(), "Project list should be an array");
-    let projects = json.as_array().unwrap();
+    let projects = parse_jsonl_bytes(&output);
     assert!(!projects.is_empty(), "Should have at least one project");
 
     // Verify project structure
     let project = &projects[0];
     assert!(project["id"].is_string(), "Project should have id");
     assert!(project["name"].is_string(), "Project should have name");
-    assert!(
-        project["short_name"].is_string(),
-        "Project should have short_name"
-    );
+    assert!(project["key"].is_string(), "Project should have key");
 }
 
 #[test]
@@ -113,7 +106,7 @@ fn test_jira_project_get() {
     require_live_config!();
 
     let output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["project", "get", "SMS"])
         .timeout(Duration::from_secs(30))
@@ -126,7 +119,7 @@ fn test_jira_project_get() {
     let output_str = String::from_utf8(output).unwrap();
     let json: Value = serde_json::from_str(&output_str).unwrap();
 
-    assert_eq!(json["short_name"], "SMS");
+    assert_eq!(json["key"], "SMS");
     assert!(json["name"].is_string());
 }
 
@@ -140,7 +133,7 @@ fn test_jira_issue_search_jql() {
     require_live_config!();
 
     let output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["issue", "search", "project = SMS", "--limit", "5"])
         .timeout(Duration::from_secs(30))
@@ -150,10 +143,11 @@ fn test_jira_issue_search_jql() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let json: Value = serde_json::from_str(&output_str).unwrap();
-
-    assert!(json.is_array(), "Search results should be an array");
+    let results = parse_jsonl_bytes(&output);
+    assert!(
+        results.len() <= 5,
+        "Search results should respect --limit 5"
+    );
 }
 
 #[test]
@@ -163,7 +157,7 @@ fn test_jira_issue_search_with_status() {
 
     // Test JQL with status filter
     track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -184,7 +178,7 @@ fn test_jira_issue_search_unresolved() {
 
     // Test JQL for unresolved issues
     track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -205,7 +199,7 @@ fn test_jira_issue_search_pagination() {
 
     // Test pagination with skip
     track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -232,7 +226,7 @@ fn test_jira_issue_create_and_delete() {
 
     // Create an issue
     let create_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -254,7 +248,7 @@ fn test_jira_issue_create_and_delete() {
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
 
-    let issue_key = created["id_readable"].as_str().unwrap();
+    let issue_key = created["key"].as_str().unwrap();
     assert!(
         issue_key.starts_with("SMS-"),
         "Issue key should start with SMS-"
@@ -262,7 +256,7 @@ fn test_jira_issue_create_and_delete() {
 
     // Get the issue we just created
     let get_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["issue", "get", issue_key])
         .timeout(Duration::from_secs(30))
@@ -274,7 +268,7 @@ fn test_jira_issue_create_and_delete() {
 
     let get_str = String::from_utf8(get_output).unwrap();
     let fetched: Value = serde_json::from_str(&get_str).unwrap();
-    assert_eq!(fetched["summary"], "Integration Test Issue - DELETE ME");
+    assert_eq!(fetched["title"], "Integration Test Issue - DELETE ME");
 
     // Delete the issue
     track()
@@ -303,7 +297,7 @@ fn test_jira_issue_attachment_upload_and_list() {
     let file = attachment_file("jira", "issue");
 
     let create_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -322,10 +316,10 @@ fn test_jira_issue_attachment_upload_and_list() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_key = created["id_readable"].as_str().unwrap();
+    let issue_key = created["key"].as_str().unwrap();
 
     let upload_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["issue", "attach", issue_key])
         .arg(&file)
@@ -337,12 +331,11 @@ fn test_jira_issue_attachment_upload_and_list() {
         .stdout
         .clone();
 
-    let upload_str = String::from_utf8(upload_output).unwrap();
-    let uploaded: Value = serde_json::from_str(&upload_str).unwrap();
+    let uploaded = parse_jsonl_bytes(&upload_output);
     assert_eq!(uploaded[0]["name"], "track-live-jira-attachment.txt");
 
     let list_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["issue", "attachments", issue_key])
         .timeout(Duration::from_secs(30))
@@ -351,12 +344,9 @@ fn test_jira_issue_attachment_upload_and_list() {
         .get_output()
         .stdout
         .clone();
-    let list_str = String::from_utf8(list_output).unwrap();
-    let listed: Value = serde_json::from_str(&list_str).unwrap();
+    let listed = parse_jsonl_bytes(&list_output);
     assert!(
         listed
-            .as_array()
-            .unwrap()
             .iter()
             .any(|att| att["name"] == "track-live-jira-attachment.txt")
     );
@@ -377,7 +367,7 @@ fn test_jira_issue_update() {
 
     // Create an issue
     let create_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -396,7 +386,7 @@ fn test_jira_issue_update() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_key = created["id_readable"].as_str().unwrap().to_string();
+    let issue_key = created["key"].as_str().unwrap().to_string();
 
     // Update the issue
     track()
@@ -417,7 +407,7 @@ fn test_jira_issue_update() {
 
     // Verify update
     let get_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["issue", "get", &issue_key])
         .timeout(Duration::from_secs(30))
@@ -429,7 +419,7 @@ fn test_jira_issue_update() {
 
     let get_str = String::from_utf8(get_output).unwrap();
     let fetched: Value = serde_json::from_str(&get_str).unwrap();
-    assert_eq!(fetched["summary"], "Updated Test Issue Summary");
+    assert_eq!(fetched["title"], "Updated Test Issue Summary");
 
     // Clean up
     track()
@@ -452,7 +442,7 @@ fn test_jira_issue_get_shortcut() {
 
     // First create an issue to have something to get
     let create_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["issue", "create", "-p", "SMS", "-s", "Test Shortcut Access"])
         .timeout(Duration::from_secs(30))
@@ -464,7 +454,7 @@ fn test_jira_issue_get_shortcut() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_key = created["id_readable"].as_str().unwrap().to_string();
+    let issue_key = created["key"].as_str().unwrap().to_string();
 
     // Test direct access shortcut (track SMS-123 instead of track issue get SMS-123)
     track()
@@ -498,10 +488,9 @@ fn test_jira_issue_get_not_found() {
         .args(["issue", "get", "SMS-99999"])
         .timeout(Duration::from_secs(30))
         .assert()
-        .failure()
-        .stderr(
-            predicate::str::contains("Not found").or(predicate::str::contains("does not exist")),
-        );
+        .code(3)
+        .stderr(predicate::str::contains("item_not_found"))
+        .stderr(predicate::str::contains("SMS-99999"));
 }
 
 // ============================================================================
@@ -515,7 +504,7 @@ fn test_jira_issue_comments() {
 
     // Create an issue
     let create_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -534,7 +523,7 @@ fn test_jira_issue_comments() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_key = created["id_readable"].as_str().unwrap().to_string();
+    let issue_key = created["key"].as_str().unwrap().to_string();
 
     // Add a comment
     track()
@@ -553,7 +542,7 @@ fn test_jira_issue_comments() {
 
     // Get comments
     let comments_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["issue", "comments", &issue_key])
         .timeout(Duration::from_secs(30))
@@ -563,15 +552,12 @@ fn test_jira_issue_comments() {
         .stdout
         .clone();
 
-    let comments_str = String::from_utf8(comments_output).unwrap();
-    let comments: Value = serde_json::from_str(&comments_str).unwrap();
-    assert!(comments.is_array());
-    let comments_arr = comments.as_array().unwrap();
+    let comments_arr = parse_jsonl_bytes(&comments_output);
     assert!(!comments_arr.is_empty(), "Should have at least one comment");
 
     // Verify comment text
     let found = comments_arr.iter().any(|c| {
-        c["text"]
+        c["body"]
             .as_str()
             .is_some_and(|t| t.contains("test comment"))
     });
@@ -598,7 +584,7 @@ fn test_jira_issue_link() {
 
     // Create two issues
     let create1 = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["issue", "create", "-p", "SMS", "-s", "Link Test Issue 1"])
         .timeout(Duration::from_secs(30))
@@ -609,7 +595,7 @@ fn test_jira_issue_link() {
         .clone();
 
     let create2 = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["issue", "create", "-p", "SMS", "-s", "Link Test Issue 2"])
         .timeout(Duration::from_secs(30))
@@ -621,8 +607,8 @@ fn test_jira_issue_link() {
 
     let issue1: Value = serde_json::from_str(&String::from_utf8(create1).unwrap()).unwrap();
     let issue2: Value = serde_json::from_str(&String::from_utf8(create2).unwrap()).unwrap();
-    let key1 = issue1["id_readable"].as_str().unwrap().to_string();
-    let key2 = issue2["id_readable"].as_str().unwrap().to_string();
+    let key1 = issue1["key"].as_str().unwrap().to_string();
+    let key2 = issue2["key"].as_str().unwrap().to_string();
 
     // Link the issues
     track()
@@ -652,7 +638,7 @@ fn test_jira_issue_link_subtask() {
 
     // Create parent as Epic (Jira requires parent to be Epic/Story for subtask hierarchy)
     let create_parent = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -661,8 +647,8 @@ fn test_jira_issue_link_subtask() {
             "SMS",
             "-s",
             "Subtask Link Parent",
-            "-f",
-            "Type=Epic",
+            "--kind",
+            "Epic",
         ])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -672,7 +658,7 @@ fn test_jira_issue_link_subtask() {
         .clone();
 
     let create_child = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["issue", "create", "-p", "SMS", "-s", "Subtask Link Child"])
         .timeout(Duration::from_secs(30))
@@ -684,8 +670,8 @@ fn test_jira_issue_link_subtask() {
 
     let parent: Value = serde_json::from_str(&String::from_utf8(create_parent).unwrap()).unwrap();
     let child: Value = serde_json::from_str(&String::from_utf8(create_child).unwrap()).unwrap();
-    let parent_key = parent["id_readable"].as_str().unwrap().to_string();
-    let child_key = child["id_readable"].as_str().unwrap().to_string();
+    let parent_key = parent["key"].as_str().unwrap().to_string();
+    let child_key = child["key"].as_str().unwrap().to_string();
 
     // Link child as subtask of parent: issue link CHILD PARENT -t subtask
     track()
@@ -715,7 +701,7 @@ fn test_jira_issue_link_parent() {
 
     // Create parent as Epic (Jira requires parent to be Epic/Story for subtask hierarchy)
     let create_parent = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -724,8 +710,8 @@ fn test_jira_issue_link_parent() {
             "SMS",
             "-s",
             "Parent Link Parent",
-            "-f",
-            "Type=Epic",
+            "--kind",
+            "Epic",
         ])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -735,7 +721,7 @@ fn test_jira_issue_link_parent() {
         .clone();
 
     let create_child = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["issue", "create", "-p", "SMS", "-s", "Parent Link Child"])
         .timeout(Duration::from_secs(30))
@@ -747,8 +733,8 @@ fn test_jira_issue_link_parent() {
 
     let parent: Value = serde_json::from_str(&String::from_utf8(create_parent).unwrap()).unwrap();
     let child: Value = serde_json::from_str(&String::from_utf8(create_child).unwrap()).unwrap();
-    let parent_key = parent["id_readable"].as_str().unwrap().to_string();
-    let child_key = child["id_readable"].as_str().unwrap().to_string();
+    let parent_key = parent["key"].as_str().unwrap().to_string();
+    let child_key = child["key"].as_str().unwrap().to_string();
 
     // Link parent as parent of child: issue link PARENT CHILD -t parent
     track()
@@ -782,7 +768,7 @@ fn test_feature_parity_project_structure() {
     require_live_config!();
 
     let output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["project", "list"])
         .timeout(Duration::from_secs(30))
@@ -792,17 +778,13 @@ fn test_feature_parity_project_structure() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let projects: Value = serde_json::from_str(&output_str).unwrap();
+    let projects = parse_jsonl_bytes(&output);
 
-    // Verify the structure matches tracker-core Project
-    if let Some(project) = projects.as_array().and_then(|p| p.first()) {
+    // Verify the structure matches v3 Project
+    if let Some(project) = projects.first() {
         assert!(project.get("id").is_some(), "Project should have 'id'");
         assert!(project.get("name").is_some(), "Project should have 'name'");
-        assert!(
-            project.get("short_name").is_some(),
-            "Project should have 'short_name'"
-        );
+        assert!(project.get("key").is_some(), "Project should have 'key'");
     }
 }
 
@@ -814,7 +796,7 @@ fn test_feature_parity_issue_structure() {
 
     // Create an issue
     let create_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -836,30 +818,24 @@ fn test_feature_parity_issue_structure() {
     let create_str = String::from_utf8(create_output).unwrap();
     let issue: Value = serde_json::from_str(&create_str).unwrap();
 
-    // Verify the structure matches tracker-core Issue
+    // Verify the structure matches v3 WorkItem
     assert!(issue.get("id").is_some(), "Issue should have 'id'");
-    assert!(
-        issue.get("id_readable").is_some(),
-        "Issue should have 'id_readable'"
-    );
-    assert!(
-        issue.get("summary").is_some(),
-        "Issue should have 'summary'"
-    );
+    assert!(issue.get("key").is_some(), "Issue should have 'key'");
+    assert!(issue.get("title").is_some(), "Issue should have 'title'");
     assert!(
         issue.get("project").is_some(),
         "Issue should have 'project'"
     );
     assert!(
-        issue.get("created").is_some(),
-        "Issue should have 'created'"
+        issue.get("created_at").is_some(),
+        "Issue should have 'created_at'"
     );
     assert!(
-        issue.get("updated").is_some(),
-        "Issue should have 'updated'"
+        issue.get("updated_at").is_some(),
+        "Issue should have 'updated_at'"
     );
 
-    let issue_key = issue["id_readable"].as_str().unwrap();
+    let issue_key = issue["key"].as_str().unwrap();
 
     // Clean up
     track()
@@ -879,7 +855,7 @@ fn test_feature_parity_comment_structure() {
 
     // Create an issue and add a comment
     let create_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["issue", "create", "-p", "SMS", "-s", "Comment Parity Test"])
         .timeout(Duration::from_secs(30))
@@ -891,11 +867,11 @@ fn test_feature_parity_comment_structure() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let issue: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_key = issue["id_readable"].as_str().unwrap().to_string();
+    let issue_key = issue["key"].as_str().unwrap().to_string();
 
     // Add comment
     let comment_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -914,16 +890,16 @@ fn test_feature_parity_comment_structure() {
     let comment_str = String::from_utf8(comment_output).unwrap();
     let comment: Value = serde_json::from_str(&comment_str).unwrap();
 
-    // Verify the structure matches tracker-core Comment
+    // Verify the structure matches v3 Comment
     assert!(comment.get("id").is_some(), "Comment should have 'id'");
-    assert!(comment.get("text").is_some(), "Comment should have 'text'");
+    assert!(comment.get("body").is_some(), "Comment should have 'body'");
     assert!(
         comment.get("author").is_some(),
         "Comment should have 'author'"
     );
     assert!(
-        comment.get("created").is_some(),
-        "Comment should have 'created'"
+        comment.get("created_at").is_some(),
+        "Comment should have 'created_at'"
     );
 
     // Clean up
@@ -979,7 +955,7 @@ fn test_jira_issue_create_with_parent() {
 
     // Create a parent issue as an Epic (Jira hierarchy: Epic → Task → Subtask)
     let parent_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -988,8 +964,8 @@ fn test_jira_issue_create_with_parent() {
             "SMS",
             "-s",
             "Parent Epic for Test",
-            "-f",
-            "Type=Epic",
+            "--kind",
+            "Epic",
         ])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -999,11 +975,11 @@ fn test_jira_issue_create_with_parent() {
         .clone();
 
     let parent: Value = serde_json::from_str(&String::from_utf8(parent_output).unwrap()).unwrap();
-    let parent_key = parent["id_readable"].as_str().unwrap().to_string();
+    let parent_key = parent["key"].as_str().unwrap().to_string();
 
     // Create a child Task with --parent pointing to the Epic
     let child_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -1023,7 +999,7 @@ fn test_jira_issue_create_with_parent() {
         .clone();
 
     let child: Value = serde_json::from_str(&String::from_utf8(child_output).unwrap()).unwrap();
-    let child_key = child["id_readable"].as_str().unwrap().to_string();
+    let child_key = child["key"].as_str().unwrap().to_string();
     assert!(
         child_key.starts_with("SMS-"),
         "Child issue should be created successfully"
@@ -1048,7 +1024,7 @@ fn test_jira_issue_update_with_parent() {
 
     // Create a parent Epic
     let parent_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -1057,8 +1033,8 @@ fn test_jira_issue_update_with_parent() {
             "SMS",
             "-s",
             "Parent Epic for Update Test",
-            "-f",
-            "Type=Epic",
+            "--kind",
+            "Epic",
         ])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1068,11 +1044,11 @@ fn test_jira_issue_update_with_parent() {
         .clone();
 
     let parent: Value = serde_json::from_str(&String::from_utf8(parent_output).unwrap()).unwrap();
-    let parent_key = parent["id_readable"].as_str().unwrap().to_string();
+    let parent_key = parent["key"].as_str().unwrap().to_string();
 
     // Create a standalone Task (no parent)
     let child_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["issue", "create", "-p", "SMS", "-s", "Standalone Task"])
         .timeout(Duration::from_secs(30))
@@ -1083,7 +1059,7 @@ fn test_jira_issue_update_with_parent() {
         .clone();
 
     let child: Value = serde_json::from_str(&String::from_utf8(child_output).unwrap()).unwrap();
-    let child_key = child["id_readable"].as_str().unwrap().to_string();
+    let child_key = child["key"].as_str().unwrap().to_string();
 
     // Update the Task to set --parent to the Epic
     track()
@@ -1113,7 +1089,7 @@ fn test_jira_issue_create_with_parent_json() {
 
     // Create a parent Epic
     let parent_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -1122,8 +1098,8 @@ fn test_jira_issue_create_with_parent_json() {
             "SMS",
             "-s",
             "Parent Epic for JSON Test",
-            "-f",
-            "Type=Epic",
+            "--kind",
+            "Epic",
         ])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1133,16 +1109,16 @@ fn test_jira_issue_create_with_parent_json() {
         .clone();
 
     let parent: Value = serde_json::from_str(&String::from_utf8(parent_output).unwrap()).unwrap();
-    let parent_key = parent["id_readable"].as_str().unwrap().to_string();
+    let parent_key = parent["key"].as_str().unwrap().to_string();
 
-    // Create a child Task via --json payload with parent field
+    // Create a child Task via v3 CreateWorkItem --json payload with parent_key field
     let json_payload = format!(
-        r#"{{"project": "SMS", "summary": "JSON Child Task", "parent": "{}"}}"#,
+        r#"{{"project_key": "SMS", "title": "JSON Child Task", "parent_key": "{}"}}"#,
         parent_key
     );
 
     let child_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["issue", "create", "--json", &json_payload])
         .timeout(Duration::from_secs(30))
@@ -1153,7 +1129,7 @@ fn test_jira_issue_create_with_parent_json() {
         .clone();
 
     let child: Value = serde_json::from_str(&String::from_utf8(child_output).unwrap()).unwrap();
-    let child_key = child["id_readable"].as_str().unwrap().to_string();
+    let child_key = child["key"].as_str().unwrap().to_string();
     assert!(
         child_key.starts_with("SMS-"),
         "JSON-created child issue should succeed"
@@ -1178,7 +1154,7 @@ fn test_jira_issue_update_with_parent_json() {
 
     // Create a parent Epic
     let parent_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -1187,8 +1163,8 @@ fn test_jira_issue_update_with_parent_json() {
             "SMS",
             "-s",
             "Parent Epic for JSON Update Test",
-            "-f",
-            "Type=Epic",
+            "--kind",
+            "Epic",
         ])
         .timeout(Duration::from_secs(30))
         .assert()
@@ -1198,11 +1174,11 @@ fn test_jira_issue_update_with_parent_json() {
         .clone();
 
     let parent: Value = serde_json::from_str(&String::from_utf8(parent_output).unwrap()).unwrap();
-    let parent_key = parent["id_readable"].as_str().unwrap().to_string();
+    let parent_key = parent["key"].as_str().unwrap().to_string();
 
     // Create a standalone Task
     let child_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -1220,10 +1196,10 @@ fn test_jira_issue_update_with_parent_json() {
         .clone();
 
     let child: Value = serde_json::from_str(&String::from_utf8(child_output).unwrap()).unwrap();
-    let child_key = child["id_readable"].as_str().unwrap().to_string();
+    let child_key = child["key"].as_str().unwrap().to_string();
 
-    // Update the Task via --json to set parent to the Epic
-    let json_payload = format!(r#"{{"parent": "{}"}}"#, parent_key);
+    // Update the Task via v3 WorkItemPatch --json to set parent_key to the Epic
+    let json_payload = format!(r#"{{"parent_key": "{}"}}"#, parent_key);
 
     track()
         .args(["-b", "jira", "--config"])
@@ -1252,7 +1228,7 @@ fn test_jira_issue_create_subtask_with_parent() {
 
     // Create a parent Task (in Jira: Task → Subtask hierarchy)
     let parent_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -1270,11 +1246,11 @@ fn test_jira_issue_create_subtask_with_parent() {
         .clone();
 
     let parent: Value = serde_json::from_str(&String::from_utf8(parent_output).unwrap()).unwrap();
-    let parent_key = parent["id_readable"].as_str().unwrap().to_string();
+    let parent_key = parent["key"].as_str().unwrap().to_string();
 
     // Create a Subtask with --parent pointing to the Task
     let child_output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -1283,8 +1259,8 @@ fn test_jira_issue_create_subtask_with_parent() {
             "SMS",
             "-s",
             "Subtask under Parent Task",
-            "-f",
-            "Type=Subtask",
+            "--kind",
+            "Subtask",
             "--parent",
             &parent_key,
         ])
@@ -1296,26 +1272,15 @@ fn test_jira_issue_create_subtask_with_parent() {
         .clone();
 
     let child: Value = serde_json::from_str(&String::from_utf8(child_output).unwrap()).unwrap();
-    let child_key = child["id_readable"].as_str().unwrap().to_string();
+    let child_key = child["key"].as_str().unwrap().to_string();
     assert!(
         child_key.starts_with("SMS-"),
         "Subtask should be created successfully under parent Task"
     );
 
-    // Verify the subtask's Type is Subtask
-    let type_field = child["custom_fields"].as_array().and_then(|fields| {
-        fields.iter().find(|f| {
-            f.get("SingleEnum")
-                .and_then(|e| e["name"].as_str())
-                .is_some_and(|n| n == "Type")
-        })
-    });
-    if let Some(field) = type_field {
-        assert_eq!(
-            field["SingleEnum"]["value"].as_str().unwrap(),
-            "Subtask",
-            "Child issue type should be Subtask"
-        );
+    // Verify the subtask's kind is Subtask
+    if let Some(kind) = child["kind"].as_str() {
+        assert_eq!(kind, "Subtask", "Child issue kind should be Subtask");
     }
 
     // Clean up both issues (child first, then parent)
@@ -1361,8 +1326,9 @@ fn test_jira_project_create_not_supported() {
         .args(["project", "create", "-n", "Test Project", "-s", "TEST"])
         .timeout(Duration::from_secs(30))
         .assert()
-        .failure()
-        .stderr(predicate::str::contains("not supported"));
+        .code(5)
+        .stderr(predicate::str::contains("unsupported"))
+        .stderr(predicate::str::contains("schema administration"));
 }
 
 // ============================================================================
@@ -1376,7 +1342,7 @@ fn test_jira_cli_aliases() {
 
     // Test -b j alias
     track()
-        .args(["-b", "j", "-o", "json", "--config"])
+        .args(["-b", "j", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["p", "ls"]) // project list aliases
         .timeout(Duration::from_secs(30))
@@ -1403,7 +1369,7 @@ fn test_jira_json_output_parseable() {
     require_live_config!();
 
     let output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["project", "list"])
         .timeout(Duration::from_secs(30))
@@ -1413,14 +1379,10 @@ fn test_jira_json_output_parseable() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-
-    // Should be valid JSON
-    let parsed: Result<Value, _> = serde_json::from_str(&output_str);
+    let projects = parse_jsonl_bytes(&output);
     assert!(
-        parsed.is_ok(),
-        "Output should be valid JSON: {}",
-        output_str
+        !projects.is_empty(),
+        "Expected at least one project line in JSONL output"
     );
 }
 
@@ -1436,8 +1398,8 @@ fn test_jira_text_output_readable() {
         .timeout(Duration::from_secs(30))
         .assert()
         .success()
-        .stdout(predicate::str::contains("(")) // Format: "Name (KEY) - Description"
-        .stdout(predicate::str::contains(")"));
+        .stdout(predicate::str::contains("# key\tname\tdescription"))
+        .stdout(predicate::str::contains("shown, complete"));
 }
 
 // ============================================================================
@@ -1520,7 +1482,7 @@ fn test_jira_pagination_hint_on_full_page() {
     let port = server.port();
 
     let cfg = write_jira_mock_config(&dir, port);
-    let output = track_in(&dir)
+    let default_output = track_in(&dir)
         .args(["-b", "jira", "--config"])
         .arg(&cfg)
         .args(["issue", "search", "project = TEST", "--limit", "2"])
@@ -1530,11 +1492,35 @@ fn test_jira_pagination_hint_on_full_page() {
         .get_output()
         .clone();
 
-    let stderr = String::from_utf8(output.stderr).unwrap();
+    let default_stdout = String::from_utf8(default_output.stdout).unwrap();
     assert!(
-        stderr.contains("results shown"),
-        "Should show pagination hint on full page, got stderr: {}",
-        stderr
+        default_stdout.contains("# key\tstage\tstatus\tpriority\tassignee\ttitle"),
+        "Default compact text output should include TSV header, got:\n{default_stdout}"
+    );
+    assert!(
+        default_stdout.contains("# 2 shown") && default_stdout.contains("more may exist:"),
+        "Default compact text output should include pagination footer on stdout, got:\n{default_stdout}"
+    );
+
+    let text_output = track_in(&dir)
+        .args(["-o", "text", "-b", "jira", "--config"])
+        .arg(&cfg)
+        .args(["issue", "search", "project = TEST", "--limit", "2"])
+        .timeout(Duration::from_secs(5))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let text_stdout = String::from_utf8(text_output.stdout).unwrap();
+    let stderr = String::from_utf8(text_output.stderr).unwrap();
+    assert_eq!(
+        text_stdout, default_stdout,
+        "Explicit -o text must match default compact text output"
+    );
+    assert!(
+        stderr.is_empty(),
+        "Pagination footer belongs on stdout in -o text mode, got stderr: {stderr}"
     );
 }
 
@@ -1606,11 +1592,19 @@ fn test_jira_no_hint_on_partial_page() {
         .get_output()
         .clone();
 
+    let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
-        !stderr.contains("results shown"),
-        "Should NOT show pagination hint on partial page, got stderr: {}",
-        stderr
+        stdout.contains("# 2 shown, complete"),
+        "Partial page should show complete footer on stdout, got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("more may exist"),
+        "Partial page should NOT show 'more may exist', got:\n{stdout}"
+    );
+    assert!(
+        stderr.is_empty(),
+        "Partial page should keep stderr empty, got: {stderr}"
     );
 }
 
@@ -1648,7 +1642,7 @@ fn test_jira_unlink_json_output() {
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(&cfg)
         .args(["issue", "unlink", "PROJ-123", "12345"])
         .timeout(Duration::from_secs(5))
@@ -1661,8 +1655,8 @@ fn test_jira_unlink_json_output() {
     let output_str = String::from_utf8(output).unwrap();
     let json: Value = serde_json::from_str(&output_str).unwrap();
     assert_eq!(json["success"], true);
-    assert_eq!(json["source"], "PROJ-123");
-    assert_eq!(json["linkId"], "12345");
+    assert_eq!(json["from"], "PROJ-123");
+    assert_eq!(json["relation_id"], "12345");
 }
 
 // ============================================================================
@@ -1686,7 +1680,7 @@ fn test_jira_link_depends_text_output() {
         .assert()
         .success()
         .stdout(predicate::str::contains("PROJ-1"))
-        .stdout(predicate::str::contains("depends on"))
+        .stdout(predicate::str::contains("blocks"))
         .stdout(predicate::str::contains("PROJ-2"));
 }
 
@@ -1699,7 +1693,7 @@ fn test_jira_link_depends_json_output() {
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(&cfg)
         .args(["issue", "link", "PROJ-1", "PROJ-2", "-t", "depends"])
         .timeout(Duration::from_secs(5))
@@ -1711,10 +1705,13 @@ fn test_jira_link_depends_json_output() {
 
     let json: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
     assert_eq!(json["success"], true);
-    assert_eq!(json["source"], "PROJ-1");
-    assert_eq!(json["target"], "PROJ-2");
-    assert_eq!(json["linkType"], "depends");
-    assert_eq!(json["description"], "depends on");
+    assert_eq!(json["from"], "PROJ-1");
+    assert_eq!(json["to"], "PROJ-2");
+    assert_eq!(json["kind"], "blocks");
+    let body = server.requests()[0].body_json();
+    assert_eq!(body["type"]["name"], "Blocks");
+    assert_eq!(body["outwardIssue"]["key"], "PROJ-2");
+    assert_eq!(body["inwardIssue"]["key"], "PROJ-1");
 }
 
 #[test]
@@ -1732,7 +1729,7 @@ fn test_jira_link_relates_text_output() {
         .timeout(Duration::from_secs(5))
         .assert()
         .success()
-        .stdout(predicate::str::contains("relates to"));
+        .stdout(predicate::str::contains("relates_to"));
 }
 
 #[test]
@@ -1744,7 +1741,7 @@ fn test_jira_link_duplicates_json_output() {
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(&cfg)
         .args(["issue", "link", "PROJ-1", "PROJ-2", "-t", "duplicates"])
         .timeout(Duration::from_secs(5))
@@ -1755,8 +1752,8 @@ fn test_jira_link_duplicates_json_output() {
         .clone();
 
     let json: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
-    assert_eq!(json["linkType"], "duplicates");
-    assert_eq!(json["description"], "duplicates");
+    assert_eq!(json["success"], true);
+    assert_eq!(json["kind"], "duplicates");
 }
 
 #[test]
@@ -1769,7 +1766,7 @@ fn test_jira_link_custom_type_passthrough() {
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(&cfg)
         .args(["issue", "link", "PROJ-1", "PROJ-2", "-t", "clones"])
         .timeout(Duration::from_secs(5))
@@ -1781,7 +1778,7 @@ fn test_jira_link_custom_type_passthrough() {
 
     let json: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
     assert_eq!(json["success"], true);
-    assert_eq!(json["linkType"], "clones");
+    assert_eq!(json["kind"], "clones");
 }
 
 /// Write a Jira mock config with custom link_mappings section.
@@ -1814,7 +1811,7 @@ fn test_jira_link_with_config_mappings() {
 
     let cfg = write_jira_mock_config_with_mappings(&dir, port);
     let output = track_in(&dir)
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(&cfg)
         .args(["issue", "link", "PROJ-1", "PROJ-2", "-t", "depends"])
         .timeout(Duration::from_secs(5))
@@ -1826,8 +1823,8 @@ fn test_jira_link_with_config_mappings() {
 
     let json: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
     assert_eq!(json["success"], true);
-    assert_eq!(json["linkType"], "depends");
-    assert_eq!(json["description"], "depends on");
+    assert_eq!(json["kind"], "blocks");
+    assert_eq!(server.requests()[0].body_json()["type"]["name"], "Requires");
 }
 
 // ============================================================================
@@ -1841,7 +1838,7 @@ fn test_jira_live_link_depends() {
 
     // Create two issues
     let create1 = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["issue", "create", "-p", "SMS", "-s", "Depends Link Test 1"])
         .timeout(Duration::from_secs(30))
@@ -1852,7 +1849,7 @@ fn test_jira_live_link_depends() {
         .clone();
 
     let create2 = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["issue", "create", "-p", "SMS", "-s", "Depends Link Test 2"])
         .timeout(Duration::from_secs(30))
@@ -1864,11 +1861,10 @@ fn test_jira_live_link_depends() {
 
     let issue1: Value = serde_json::from_str(&String::from_utf8(create1).unwrap()).unwrap();
     let issue2: Value = serde_json::from_str(&String::from_utf8(create2).unwrap()).unwrap();
-    let key1 = issue1["id_readable"].as_str().unwrap().to_string();
-    let key2 = issue2["id_readable"].as_str().unwrap().to_string();
+    let key1 = issue1["key"].as_str().unwrap().to_string();
+    let key2 = issue2["key"].as_str().unwrap().to_string();
 
-    // Link with "depends" — should create a "Blocks" link (via config or default mapping)
-    // The config has [jira.link_mappings] depends = "Blocks", confirming the mapping is used
+    // The canonical kind and the relation stored in Jira should agree.
     track()
         .args(["-b", "jira", "--config"])
         .arg(live_config_path())
@@ -1876,7 +1872,15 @@ fn test_jira_live_link_depends() {
         .timeout(Duration::from_secs(30))
         .assert()
         .success()
-        .stdout(predicate::str::contains("depends on"));
+        .stdout(predicate::str::contains("blocks"));
+
+    let fetched = track()
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
+        .arg(live_config_path())
+        .args(["issue", "get", &key1, "--full"])
+        .timeout(Duration::from_secs(30))
+        .output()
+        .unwrap();
 
     // Clean up
     for key in [&key1, &key2] {
@@ -1888,6 +1892,17 @@ fn test_jira_live_link_depends() {
             .assert()
             .success();
     }
+    assert!(fetched.status.success());
+    let full: Value = serde_json::from_slice(&fetched.stdout).unwrap();
+    assert!(
+        full["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["target_key"] == key2
+                && r["kind"] == "blocks"
+                && r["direction"] == "outward")
+    );
 }
 
 #[test]
@@ -1897,7 +1912,7 @@ fn test_jira_live_link_duplicates() {
 
     // Create two issues
     let create1 = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -1915,7 +1930,7 @@ fn test_jira_live_link_duplicates() {
         .clone();
 
     let create2 = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args([
             "issue",
@@ -1934,8 +1949,8 @@ fn test_jira_live_link_duplicates() {
 
     let issue1: Value = serde_json::from_str(&String::from_utf8(create1).unwrap()).unwrap();
     let issue2: Value = serde_json::from_str(&String::from_utf8(create2).unwrap()).unwrap();
-    let key1 = issue1["id_readable"].as_str().unwrap().to_string();
-    let key2 = issue2["id_readable"].as_str().unwrap().to_string();
+    let key1 = issue1["key"].as_str().unwrap().to_string();
+    let key2 = issue2["key"].as_str().unwrap().to_string();
 
     // Link with "duplicates" — should create a "Duplicate" link
     track()
@@ -1969,7 +1984,7 @@ fn test_jira_project_fields_includes_custom_fields() {
     require_live_config!();
 
     let output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["project", "fields", "SMS"])
         .timeout(Duration::from_secs(30))
@@ -1980,18 +1995,28 @@ fn test_jira_project_fields_includes_custom_fields() {
         .clone();
 
     let output_str = String::from_utf8(output).unwrap();
-    let fields: Vec<Value> = serde_json::from_str(&output_str).unwrap();
+    let schema: Value = serde_json::from_str(&output_str).unwrap();
+    assert_eq!(schema["status_field_name"], "Status");
+    assert!(
+        schema["states"].as_array().is_some_and(|s| !s.is_empty()),
+        "should contain workflow states"
+    );
+    assert!(
+        schema["priorities"]
+            .as_array()
+            .is_some_and(|p| !p.is_empty()),
+        "should contain priorities"
+    );
 
-    // Should have standard fields
+    let fields = schema["fields"].as_array().unwrap();
     let names: Vec<&str> = fields.iter().filter_map(|f| f["name"].as_str()).collect();
-    assert!(names.contains(&"Priority"), "should contain Priority");
-    assert!(names.contains(&"Status"), "should contain Status");
+    assert!(names.contains(&"Components"), "should contain Components");
 
     // Should also contain instance-level custom fields (from /rest/api/3/field)
-    // At minimum, there should be more than just the 5 hardcoded standard fields
+    // beyond the 4 built-in Jira extension fields
     assert!(
-        fields.len() > 5,
-        "expected more than 5 fields (got {}), instance-level custom fields should be included",
+        fields.len() > 4,
+        "expected more than 4 extension fields (got {}), instance-level custom fields should be included",
         fields.len()
     );
 }
@@ -2002,7 +2027,7 @@ fn test_jira_project_fields_shows_field_ids() {
     require_live_config!();
 
     let output = track()
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["project", "fields", "SMS"])
         .timeout(Duration::from_secs(30))
@@ -2013,7 +2038,8 @@ fn test_jira_project_fields_shows_field_ids() {
         .clone();
 
     let output_str = String::from_utf8(output).unwrap();
-    let fields: Vec<Value> = serde_json::from_str(&output_str).unwrap();
+    let schema: Value = serde_json::from_str(&output_str).unwrap();
+    let fields = schema["fields"].as_array().unwrap();
 
     // Custom fields should have customfield_ IDs
     let has_custom_ids = fields.iter().any(|f| {
@@ -2117,7 +2143,7 @@ fn test_jira_search_all_walks_token_chain() {
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(&cfg)
         .args(["issue", "search", "project = TEST", "--all"])
         .timeout(Duration::from_secs(5))
@@ -2126,12 +2152,8 @@ fn test_jira_search_all_walks_token_chain() {
         .get_output()
         .clone();
 
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let issues: Vec<Value> = serde_json::from_str(&stdout).unwrap();
-    let keys: Vec<&str> = issues
-        .iter()
-        .map(|i| i["id_readable"].as_str().unwrap())
-        .collect();
+    let issues = parse_jsonl_bytes(&output.stdout);
+    let keys: Vec<&str> = issues.iter().map(|i| i["key"].as_str().unwrap()).collect();
     assert_eq!(
         keys,
         vec!["TEST-1", "TEST-2", "TEST-3", "TEST-4", "TEST-5"],
@@ -2226,7 +2248,7 @@ fn test_jira_search_skip_shifts_window() {
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(&cfg)
         .args([
             "issue",
@@ -2243,12 +2265,8 @@ fn test_jira_search_skip_shifts_window() {
         .get_output()
         .clone();
 
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let issues: Vec<Value> = serde_json::from_str(&stdout).unwrap();
-    let keys: Vec<&str> = issues
-        .iter()
-        .map(|i| i["id_readable"].as_str().unwrap())
-        .collect();
+    let issues = parse_jsonl_bytes(&output.stdout);
+    let keys: Vec<&str> = issues.iter().map(|i| i["key"].as_str().unwrap()).collect();
     assert_eq!(
         keys,
         vec!["TEST-3", "TEST-4"],
@@ -2294,7 +2312,7 @@ fn test_jira_issue_history_json_envelope_orders_newest_first() {
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(&cfg)
         .args(["issue", "history", "TEST-1"])
         .timeout(Duration::from_secs(5))
@@ -2304,9 +2322,7 @@ fn test_jira_issue_history_json_envelope_orders_newest_first() {
         .stdout
         .clone();
 
-    let v: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
-    assert_eq!(v["issue"], "TEST-1", "envelope carries the issue id");
-    let changes = v["changes"].as_array().unwrap();
+    let changes = parse_jsonl_bytes(&output);
     // Two entries, one with two items => three events.
     assert_eq!(changes.len(), 3);
 
@@ -2314,7 +2330,7 @@ fn test_jira_issue_history_json_envelope_orders_newest_first() {
     assert_eq!(changes[0]["field"], "assignee");
     assert!(changes[0]["from"].is_null(), "null fromString -> JSON null");
     assert_eq!(changes[0]["to"], "Alice");
-    assert_eq!(changes[0]["author"]["login"], "acc-2");
+    assert_eq!(changes[0]["author"]["handle"], "acc-2");
     assert_eq!(changes[0]["author"]["name"], "Bob");
     assert_eq!(changes[1]["field"], "status");
     assert_eq!(changes[1]["to"], "Done");
@@ -2332,7 +2348,7 @@ fn test_jira_issue_history_field_filter() {
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(&cfg)
         .args(["issue", "history", "TEST-1", "--field", "status"])
         .timeout(Duration::from_secs(5))
@@ -2342,8 +2358,7 @@ fn test_jira_issue_history_field_filter() {
         .stdout
         .clone();
 
-    let v: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
-    let changes = v["changes"].as_array().unwrap();
+    let changes = parse_jsonl_bytes(&output);
     // Only the two status transitions survive the filter.
     assert_eq!(changes.len(), 2);
     assert!(changes.iter().all(|c| c["field"] == "status"));
@@ -2357,7 +2372,7 @@ fn test_jira_issue_history_since_filter_excludes_old() {
 
     let cfg = write_jira_mock_config(&dir, port);
     let output = track_in(&dir)
-        .args(["-b", "jira", "-o", "json", "--config"])
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
         .arg(&cfg)
         // The fixture's changes are from 2024; a 1-day window excludes them all.
         .args(["issue", "history", "TEST-1", "--since", "1d"])
@@ -2368,6 +2383,10 @@ fn test_jira_issue_history_since_filter_excludes_old() {
         .stdout
         .clone();
 
-    let v: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
-    assert_eq!(v["changes"].as_array().unwrap().len(), 0);
+    assert!(
+        output.is_empty(),
+        "0 items in JSONL mode should emit empty stdout"
+    );
+    let changes = parse_jsonl_bytes(&output);
+    assert_eq!(changes.len(), 0);
 }

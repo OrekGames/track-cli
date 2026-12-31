@@ -1,8 +1,4 @@
-# Request-to-Response Mapping for issue-get-full scenario
-
-# =============================================================================
-# Project Operations
-# =============================================================================
+# v3.0 MockBackend manifest
 
 [[responses]]
 method = "list_projects"
@@ -12,70 +8,70 @@ file = "list_projects.json"
 method = "get_project"
 file = "get_project_DEMO.json"
 [responses.args]
-id = "DEMO"
+key = "DEMO"
 
 [[responses]]
-method = "get_project_custom_fields"
+method = "project_schema"
 file = "project_custom_fields.json"
 [responses.args]
-project_id = "*"
-
-# =============================================================================
-# Issue Get Operations
-# =============================================================================
+project = "*"
 
 [[responses]]
-method = "get_issue"
+method = "get_item"
 file = "get_issue_DEMO-1.json"
 [responses.args]
-id = "DEMO-1"
+key = "DEMO-1"
 
 [[responses]]
-method = "get_issue"
+method = "get_item"
 file = "get_issue_DEMO-5_with_subtasks.json"
 [responses.args]
-id = "DEMO-5"
+key = "DEMO-5"
 
 [[responses]]
-method = "get_issue"
+method = "get_item"
 file = "get_issue_DEMO-8_with_links.json"
 [responses.args]
-id = "DEMO-8"
-
-# =============================================================================
-# Full Context Operations (for --full flag)
-# =============================================================================
+key = "DEMO-8"
 
 [[responses]]
-method = "get_comments"
+method = "list_comments"
 file = "get_comments_DEMO-1.json"
 [responses.args]
-issue_id = "DEMO-1"
+key = "DEMO-1"
 
 [[responses]]
-method = "get_issue_links"
+method = "list_relations"
 file = "get_issue_links_DEMO-1.json"
 [responses.args]
-issue_id = "DEMO-1"
+key = "DEMO-1"
 
 [[responses]]
-method = "get_comments"
+method = "list_comments"
 file = "get_comments_DEMO-5.json"
 [responses.args]
-issue_id = "DEMO-5"
+key = "DEMO-5"
 
 [[responses]]
-method = "get_issue_links"
+method = "list_relations"
+file = "get_issue_links_DEMO-5.json"
+[responses.args]
+key = "DEMO-5"
+
+[[responses]]
+method = "list_comments"
+file = "get_comments_DEMO-8.json"
+[responses.args]
+key = "DEMO-8"
+
+[[responses]]
+method = "list_relations"
 file = "get_issue_links_DEMO-8.json"
 [responses.args]
-issue_id = "DEMO-8"
-
-# =============================================================================
-# Supporting Operations
-# =============================================================================
+key = "DEMO-8"
 
 [[responses]]
-method = "list_tags"
+method = "list_labels"
 file = "list_tags.json"
 
 [[responses]]

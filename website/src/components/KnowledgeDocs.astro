@@ -53,24 +53,18 @@ const docFlows = [
       <pre><code><span class="c-muted"># Publish reviewed Markdown to Confluence space 65957</span>
 <span class="c-prompt">$</span> <span class="c-cmd">track</span> <span class="c-flag">-b</span> j wiki create <span class="c-flag">-p</span> 65957 \
   <span class="c-flag">-s</span> <span class="c-str">"Rollback runbook"</span> <span class="c-flag">--body-file</span> ./runbook.md
-<span class="c-key">123456</span> - Rollback runbook
-  <span class="c-muted">Project:</span> 65957
-  <span class="c-muted">Created:</span> 2026-11-30 10:12:44
-  <span class="c-muted">Updated:</span> 2026-11-30 10:12:44
+created <span class="c-key">123456</span>  Rollback runbook <span class="c-muted">| project:</span> 65957
 
 <span class="c-muted"># Update the page from the reviewed file</span>
 <span class="c-prompt">$</span> <span class="c-cmd">track</span> <span class="c-flag">-b</span> j wiki update 123456 <span class="c-flag">--body-file</span> ./runbook.md
-<span class="c-key">123456</span> - Rollback runbook
-  <span class="c-muted">Project:</span> 65957
-  <span class="c-muted">Created:</span> 2026-11-30 10:12:44
-  <span class="c-muted">Updated:</span> 2026-11-30 15:03:09
+updated <span class="c-key">123456</span>  Rollback runbook <span class="c-muted">| project:</span> 65957
 
 <span class="c-muted"># Audit docs at the same scale as issues</span>
-<span class="c-prompt">$</span> <span class="c-cmd">track</span> <span class="c-flag">-b</span> j <span class="c-flag">-o</span> jsonl <span class="c-flag">--select</span> id,summary \
+<span class="c-prompt">$</span> <span class="c-cmd">track</span> <span class="c-flag">-b</span> j <span class="c-flag">-o</span> jsonl <span class="c-flag">--select</span> key,title \
   wiki search <span class="c-str">"rollback"</span> <span class="c-flag">--all</span>
-<span class="c-muted">&#123;</span><span class="c-key">"id"</span><span class="c-muted">:</span><span class="c-str">"123456"</span><span class="c-muted">,</span><span class="c-key">"summary"</span><span class="c-muted">:</span><span class="c-str">"Rollback runbook"</span><span class="c-muted">&#125;</span>
-<span class="c-muted">&#123;</span><span class="c-key">"id"</span><span class="c-muted">:</span><span class="c-str">"123987"</span><span class="c-muted">,</span><span class="c-key">"summary"</span><span class="c-muted">:</span><span class="c-str">"Rollback checklist"</span><span class="c-muted">&#125;</span>
-<span class="c-muted">&#123;</span><span class="c-key">"id"</span><span class="c-muted">:</span><span class="c-str">"124018"</span><span class="c-muted">,</span><span class="c-key">"summary"</span><span class="c-muted">:</span><span class="c-str">"Rollback policy"</span><span class="c-muted">&#125;</span>
+<span class="c-muted">&#123;</span><span class="c-key">"key"</span><span class="c-muted">:</span><span class="c-str">"123456"</span><span class="c-muted">,</span><span class="c-key">"title"</span><span class="c-muted">:</span><span class="c-str">"Rollback runbook"</span><span class="c-muted">&#125;</span>
+<span class="c-muted">&#123;</span><span class="c-key">"key"</span><span class="c-muted">:</span><span class="c-str">"123987"</span><span class="c-muted">,</span><span class="c-key">"title"</span><span class="c-muted">:</span><span class="c-str">"Rollback checklist"</span><span class="c-muted">&#125;</span>
+<span class="c-muted">&#123;</span><span class="c-key">"key"</span><span class="c-muted">:</span><span class="c-str">"124018"</span><span class="c-muted">,</span><span class="c-key">"title"</span><span class="c-muted">:</span><span class="c-str">"Rollback policy"</span><span class="c-muted">&#125;</span>
 </code></pre>
     </div>
   </div>

@@ -48,7 +48,7 @@ fixtures/
     └── basic-workflow/    # A single test scenario
         ├── scenario.toml  # Metadata & evaluation criteria
         ├── manifest.toml  # Request → response mapping
-        ├── call_log.jsonl # Runtime log (written by MockClient)
+        ├── call_log.jsonl # Runtime log (written by MockBackend)
         └── responses/     # JSON response files
             ├── get_issue_DEMO-1.json
             ├── list_projects.json
@@ -87,7 +87,7 @@ issue_fetched = "DEMO-1"
 
 # Complex outcome with multiple checks
 comment_added = { method_called = "add_comment", issue = "DEMO-1", contains = "text" }
-state_updated = { method_called = "update_issue", issue = "DEMO-1" }
+state_updated = { method_called = "transition_item", issue = "DEMO-1" }
 
 [scoring]
 min_commands = 3        # Theoretical minimum
@@ -111,10 +111,10 @@ under_optimal = 5       # Per command under optimal
 # Map method calls to response files
 
 [[responses]]
-method = "get_issue"
+method = "get_item"
 file = "get_issue_DEMO-1.json"
 [responses.args]
-id = "DEMO-1"
+key = "DEMO-1"
 
 [[responses]]
 method = "list_projects"
@@ -122,85 +122,60 @@ file = "list_projects.json"
 
 # Wildcard matching
 [[responses]]
-method = "search_issues"
+method = "search_items"
 file = "search_results.json"
 [responses.args]
 query = "*"  # Matches any query
 
 # Error response
 [[responses]]
-method = "get_issue"
+method = "get_item"
 file = "error_404.json"
 status = 404
 [responses.args]
-id = "NOTFOUND-1"
+key = "NOTFOUND-1"
 
 # Sequence responses (different response each call)
 [[responses]]
-method = "get_issue"
+method = "get_item"
 sequence = ["issue_open.json", "issue_done.json"]
 [responses.args]
-id = "DEMO-2"
+key = "DEMO-2"
 ```
 
 ### 4. Create response files
 
-Each response file should contain valid JSON matching the `tracker-core` models.
+Each response file should contain valid JSON matching the [Track domain models](../docs/architecture.md#canonical-model).
 See `scenarios/basic-workflow/responses/` for examples.
 
 ## Programmatic Usage
 
-### Using MockClient in Tests
+### Using the mock adapter in tests
+
+With the default `mock` feature, `MockBackend` implements the same `CorePort` as a live adapter.
+Run this example from the workspace root with a fresh copy of the scenario to isolate its call log.
 
 ```rust
-use tracker_mock::MockClient;
-use tracker_core::IssueTracker;
+use track::mock::MockBackend;
+use track::ports::CorePort;
 
-let client = MockClient::new("./fixtures/scenarios/basic-workflow")?;
-
-// Use like a normal IssueTracker
-let issue = client.get_issue("DEMO-1")?;
-println!("Issue: {}", issue.summary);
-
-// Check call count
-println!("Total calls: {}", client.call_count());
-
-// Read call log for analysis
-let calls = client.read_call_log()?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let backend = MockBackend::new("fixtures/scenarios/basic-workflow")?;
+    let item = backend.get_item("DEMO-1")?;
+    assert_eq!(item.key, "DEMO-1");
+    println!("{}", item.title);
+    assert_eq!(backend.read_call_log()?.last().unwrap().method, "get_item");
+    Ok(())
+}
 ```
 
-### Evaluating Results
+### Evaluating results
 
-```rust
-use tracker_mock::{Evaluator, Scenario};
+The `agent-harness` crate owns evaluation. After completing the scenario, score the
+existing log without starting an agent.
 
-// Load scenario
-let scenario = Scenario::load_from_dir("./fixtures/scenarios/basic-workflow")?;
-let evaluator = Evaluator::new(scenario);
-
-// Load call log
-let client = MockClient::new("./fixtures/scenarios/basic-workflow")?;
-let calls = client.read_call_log()?;
-
-// Evaluate
-let result = evaluator.evaluate(&calls);
-
-println!("Success: {}", result.success);
-println!("Score: {}/{}", result.score, result.max_score);
-println!("Efficiency: {:?}", result.efficiency);
-
-for outcome in &result.outcomes {
-    println!("  {}: {} (expected: {}, actual: {})",
-        outcome.name,
-        if outcome.achieved { "✓" } else { "✗" },
-        outcome.expected,
-        outcome.actual
-    );
-}
-
-for suggestion in &result.suggestions {
-    println!("  Tip: {}", suggestion);
-}
+```bash
+cargo run --package agent-harness -- evaluate ./fixtures/scenarios/basic-workflow -o json
 ```
 
 ## Evaluation Metrics
@@ -270,29 +245,25 @@ The evaluation system integrates with CI pipelines via exit codes and batch comm
 
 ```bash
 # Run with minimum score threshold (exit 1 if below)
-track eval run ./fixtures/scenarios/basic-workflow --min-score 80
+track-agent evaluate ./fixtures/scenarios/basic-workflow --min-score 80
 
 # Strict mode: require all expected outcomes
-track eval run ./fixtures/scenarios/basic-workflow --strict
+track-agent evaluate ./fixtures/scenarios/basic-workflow --strict
 
 # Run all scenarios at once
-track eval run-all --path ./fixtures/scenarios --min-score 70
+track-agent evaluate-all --path ./fixtures/scenarios --min-score 70
 
 # Fail fast on first failure
-track eval run-all --path ./fixtures/scenarios --fail-fast
+track-agent evaluate-all --path ./fixtures/scenarios --fail-fast
 
 # JSON output for parsing
-track eval run ./fixtures/scenarios/basic-workflow -o json
+track-agent evaluate ./fixtures/scenarios/basic-workflow -o json
 ```
 
 ### Integration Tests
 
-The project includes integration tests in `crates/track/tests/eval_integration.rs` that:
-- Verify mock mode works correctly
-- Test all eval commands
-- Validate scenario evaluation
-
-Run with: `cargo test --package track --test eval_integration`
+Run the [harness integration tests](../crates/agent-harness/tests/eval_integration.rs)
+with `cargo test --package agent-harness --test eval_integration`.
 
 ## Agent Harness
 
@@ -322,7 +293,7 @@ See `crates/agent-harness/README.md` for full documentation.
 ## Best Practices
 
 1. **Keep scenarios focused** - Test one workflow at a time
-2. **Use realistic data** - Response files should mirror real API responses
+2. **Use realistic data** - Use canonical port responses for mock scenarios and native payloads for adapter HTTP tests
 3. **Document expected behavior** - Make the prompt clear about what success looks like
 4. **Set reasonable bounds** - `min_commands` and `max_commands` should reflect reality
 5. **Test error handling** - Include 404 and other error scenarios

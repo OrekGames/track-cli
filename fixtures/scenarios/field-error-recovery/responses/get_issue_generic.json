@@ -1,22 +1,28 @@
 {
   "id": "2-1",
-  "id_readable": "DEMO-1",
-  "summary": "Generic issue",
+  "key": "DEMO-1",
   "project": {
     "id": "0-1",
-    "short_name": "DEMO"
+    "key": "DEMO",
+    "name": null
   },
-  "custom_fields": [
-    {
-      "State": {
-        "name": "State",
-        "value": "Open",
-        "is_resolved": false
-      }
-    }
-  ],
-  "created": "2024-01-10T09:00:00Z",
-  "tags": [],
-  "updated": "2024-01-10T09:00:00Z",
-  "description": null
+  "kind": null,
+  "milestone": null,
+  "title": "Generic issue",
+  "body": null,
+  "body_lossy": false,
+  "status": {
+    "name": "Open",
+    "stage": "todo"
+  },
+  "priority": null,
+  "assignees": [],
+  "labels": [],
+  "parent_key": null,
+  "attributes": {},
+  "url": null,
+  "version": null,
+  "created_at": "2024-01-10T09:00:00Z",
+  "updated_at": "2024-01-10T09:00:00Z",
+  "resolved_at": null
 }

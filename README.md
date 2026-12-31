@@ -18,7 +18,7 @@ A command-line interface for issue tracking systems, built with Rust. Supports *
 - **Comments & Links**: Add comments and link issues together
 - **Knowledge Base**: Manage articles (YouTrack and Jira/Confluence)
 - **AI-Optimized**: Context aggregation, query templates, workflow hints
-- **Output Formats**: Text (human-readable), pretty JSON, and compact JSON Lines (machine-readable)
+- **Output Formats**: Compact plain text (`-o text`, default) and compact JSON Lines (`-o jsonl`, 1 JSON object per line with `--select`)
 - **Flexible Config**: CLI flags, environment variables, or config file
 
 ## Installation
@@ -230,7 +230,8 @@ token = "your-api-token"
 
 # Optional: override link type name mappings per backend
 # [jira.link_mappings]
-# depends = "Requires"
+# blocks = "Requires"
+# blocked_by = "Requires"
 ```
 
 With this setup, you can use the default backend (YouTrack) or switch to another backend:
@@ -410,28 +411,28 @@ track issue complete PROJ-123           # Done
 track i start PROJ-1,PROJ-2,PROJ-3      # Batch start
 track i done PROJ-1,PROJ-2 --state Done # Batch complete
 
-# Search (with query or template)
-track issue search "project: PROJ #Unresolved" --limit 20
-track i s "project: PROJ State: Open"
+# Search (structured filters, native query, or template)
+track issue search --stage todo,in_progress --limit 20
+track i s "project: PROJ #Unresolved" --limit 20
 track i s --template unresolved --project PROJ  # Use query template
 track i s "project: PROJ #Unresolved" --all     # Fetch all pages
-track i s "project: PROJ #Unresolved" -o json --select id_readable,summary  # Projected JSON
-track i s "project: PROJ #Unresolved" -o jsonl  # JSON Lines: one issue per line
-track i s "project: PROJ #Unresolved" -o jsonl --select id_readable,summary  # Projected JSON Lines
+track i s --stage in_progress -o jsonl          # JSON Lines: one work item per line
+track i s --stage in_progress -o jsonl --select key,title,status.stage,priority  # Projected JSONL
+track i s --stage in_progress -o jsonl --select key,title,attributes.Components.value
 
-`--select` (JSON/JSONL only) works with every command that prints JSON. It takes comma-separated
-dotted paths (e.g. `id_readable,project.short_name`, or `fields.Priority` for a custom field by
-name) and keeps only those fields. A field the issue has but with no value gives `null`, and a path
-missing from one record is left out of that record. A read that matches nothing at all exits 5
-(`select_no_match`). After a write the change is already made, so a miss is a warning on stderr and
-the command prints its full JSON output and exits 0. Text output (including `-o agent`) rejects
-the flag.
+`--select` (`-o jsonl` only) works with every command that prints JSONL. It takes comma-separated
+dotted paths (e.g. `key,project.key,status.stage,priority`, or `attributes.Components.value` for a
+custom attribute by name, matched case-insensitively) and keeps only those fields. Core nullable
+properties serialize as `null`, and a path missing from one record is left out of that record. A
+read that matches nothing at all exits 5 (`select_no_match`). After a write the change is already
+made, so a miss is a warning on stderr and the command prints its full JSONL output and exits 0.
+Text output (`-o text`) rejects the flag.
 
 # Inspect many issues at once (per-issue success/failure, opt-in context)
-track issue inspect PROJ-1,PROJ-2,PROJ-3 -o json
-track i ix --ids ids.txt --include comments,links -o json   # IDs from file ("-" for stdin)
-track i ix --query "project: PROJ #Unresolved" --all --include all -o json
-track i ix --template unresolved --project PROJ --limit 50 --jsonl  # One JSON object per line
+track issue inspect PROJ-1,PROJ-2,PROJ-3
+track i ix --ids ids.txt --include comments,links -o jsonl   # IDs from file ("-" for stdin)
+track i ix --query "project: PROJ #Unresolved" --all --include all -o jsonl
+track i ix --template unresolved --project PROJ --limit 50 -o jsonl  # Streams 1 JSON object per line
 track i ix PROJ-1,PROJ-404 --strict     # Exit non-zero if any issue fails (after full report)
 
 # Delete (single or batch)
@@ -469,12 +470,17 @@ checks, reports, and writes nothing. A dry run always reads the schema, and asks
 the issue it would update, so when either cannot be had it fails instead of reporting fields it
 did not check.
 
-`issue start` and `issue complete` check the state before they write. When the project's state
-field has no state with the backend's default name, the command fails without touching the
-issue and lists the states the project does have (`Invalid value 'Develop' for field 'State'.
-Valid values: Open, In Progress, Done. Pass --state <NAME> to choose one.`). `issue complete`
-without `--state` uses the project's only resolved state when there is exactly one. An explicit
-`--field` skips the check and every lookup.
+On YouTrack, `issue start` and `issue complete` use the project's primary state field.
+Use `--state <NAME>` to choose a specific status. The shortcuts also accept `--field Stage`.
+For a secondary state field, supply both its name and a value with `--field TestBugStatus --state Open`.
+On create and update, `--field Priority=Major` and `--field Stage=Review` use the same
+validation and workflow operations as `--priority Major` and `--status Review`.
+
+A required YouTrack field with a server default can be omitted on create. Project workflows
+can change that value or reject the next transition. If the issue was created and a follow-up
+step failed, the CLI exits with code `6`. Check the returned key before taking any further action.
+With `-o jsonl`, a direct create reports `error.key`, `error.step` and `retryable: false`
+on stderr. Update the existing issue to finish the work.
 
 ### Comments
 
@@ -494,7 +500,7 @@ on all backends.
 track issue history PROJ-123                       # Full timeline, newest first
 track i hist PROJ-123 --field status               # Only status transitions
 track i history PROJ-123 --since 7d                 # Last 7 days (s/m/h/d/w)
-track -o json i history PROJ-123                    # {"issue": id, "changes": [...]}
+track -o jsonl i history PROJ-123                   # 1 HistoryEvent JSON object per line
 track -b gh i history 42                            # GitHub (numeric id)
 ```
 
@@ -507,10 +513,10 @@ label-change history is not yet included.)
 ### Links
 
 ```bash
-track issue link PROJ-1 PROJ-2              # Relates (default)
-track issue link PROJ-1 PROJ-2 -t depends   # Depends on
-track issue link PROJ-1 PROJ-2 -t subtask   # Subtask
-track issue link PROJ-1 PROJ-2 -t clones    # Custom/admin-defined type
+track issue link PROJ-1 PROJ-2                # Relates (default)
+track issue link PROJ-1 PROJ-2 -t blocked_by  # PROJ-2 blocks PROJ-1
+track issue link PROJ-1 PROJ-2 -t child_of    # PROJ-2 is the parent
+track issue link PROJ-1 PROJ-2 -t clones      # Custom/admin-defined type
 
 # Unlink (remove a link by its ID — get link IDs from `track i g PROJ-1 --full`)
 track issue unlink PROJ-1 "142-3t/PROJ-2"   # YouTrack (composite ID)
@@ -519,35 +525,32 @@ track -b gl issue unlink 42 789              # GitLab (numeric link ID)
 track -b lin issue unlink ORE-1 <link-id>    # Linear (relation ID or linear-parent/child ID)
 ```
 
-**Built-in link types**: `relates`, `depends`, `required`, `duplicates`, `duplicated-by`, `subtask`, `parent`
+Read the relation from the first item to the second. Use `blocks` when the first
+item blocks the second and `blocked_by` when the second blocks the first. Other
+canonical kinds are `relates_to` (default), `duplicates`, `duplicated_by`,
+`parent_of` and `child_of`. GitHub supports only the two hierarchy kinds.
 
-Unrecognized type names are passed through to the backend as-is, so admin-defined link types (e.g., `clones`, `causes`) work without CLI changes.
+Use canonical kinds in scripts and `track apply` plans. To migrate legacy
+links, keep the same source and target and choose the kind for your service.
+
+| Track 2 input | YouTrack and Linear | Jira and GitLab |
+| --- | --- | --- |
+| `depends` | `blocked_by` | `blocks` |
+| `required`, `required-for` | `blocks` | `blocked_by` |
+
+On all five services, `subtask` and `subtask-of` mean `child_of`.
+The aliases `parent` and `parent-of` mean `parent_of`.
 
 #### Custom Link Type Mappings
 
-Each backend maps canonical link type names (like `depends`) to its native name (e.g., `"Blocks"` on Jira, `"Depend"` on YouTrack). You can override these mappings in your config file:
+Use `link_mappings` in your config file to map a custom name to a native link
+type where the service supports it. For example, this lets a Linear user pass
+`-t design-related` for a `similar` link.
 
 ```toml
-# Override Jira's default mapping for "depends" (default: "Blocks")
-[jira.link_mappings]
-depends = "Requires"
-duplicates = "Cloners"
-
-# Override YouTrack's default mapping
-[youtrack.link_mappings]
-depends = "Is required for"
-
-# Override GitLab's default mapping
-[gitlab.link_mappings]
-depends = "is_blocked_by"
-
-# Override Linear's default mapping
 [linear.link_mappings]
-relates = "similar"
+design-related = "similar"
 ```
-
-This is useful when your instance has custom or renamed link types.
-
 
 ### Projects
 
@@ -577,20 +580,20 @@ track field list
 track field create "Priority" -t enum
 
 # Create field with values and attach to project (convenience command)
-track field new "Sprint Phase" -t enum -p PROJ -v "Planning,Development,Testing,Done"
+track field new "Sprint Phase" -t enum -p PROJ --values "Planning,Development,Testing,Done"
 
 # For state fields with resolved markers
-track field new "Bug Status" -t state -p PROJ -v "Open,In Progress,Fixed,Closed" --resolved "Fixed,Closed"
+track field new "Bug Status" -t state -p PROJ --values "Open,In Progress,Fixed,Closed" --resolved "Fixed,Closed"
 
 # List bundles by type
 track bundle list -t enum
 track bundle list -t state
 
 # Create a bundle with values
-track bundle create "Priority Levels" -t enum -v "Low,Medium,High,Critical"
+track bundle create "Priority Levels" -t enum --values "Low,Medium,High,Critical"
 
 # Add value to existing bundle
-track bundle add-value <bundle-id> -t enum -v "Urgent"
+track bundle add-value <bundle-id> -t enum --value "Urgent"
 
 # Attach a field to a project
 track project attach-field PROJ -f <field-id> --bundle <bundle-id>
@@ -642,7 +645,7 @@ track doctor --all-backends        # Audit every configured backend
 track -b gitlab doctor             # Audit a specific backend
 track doctor --project PROJ       # Use a specific project for scoped checks
 track doctor --write-check         # Also validate write payloads locally (no remote writes)
-track doctor --all-backends --strict -o json  # CI-friendly: non-zero exit if any check or backend failed
+track doctor --all-backends --strict -o jsonl  # CI-friendly: non-zero exit if any check or backend failed
 ```
 
 **`config test` vs `doctor`:** `config test` runs a single connectivity probe
@@ -703,16 +706,16 @@ only trust a cache written for the same instance (API endpoint, plus the reposit
 for GitHub and GitLab): `prime` says to refresh any other, `context` fetches afresh, and
 `--if-stale` refreshes it however recent it is.
 
-Built-in templates are fitted to each project whose schema is cached (YouTrack and Jira): they
-use the project's own state field name, and `high_priority`, `in_progress` and `bugs` are built
-from the values the project really has. A template with no fitting value is left out for that
-project, and `-T` says so instead of running a query that matches nothing.
+Run `track workflow list` to see the selected backend's templates offline. A workflow pack
+in `.track.toml` takes precedence over cached server templates, which take precedence over
+the built-ins. Track never writes pack queries into the cache. Each backend keeps its own
+cache directory, so run `track cache refresh` once per backend.
 
-Cached built-in templates are backend-scoped: the cache records which backend wrote it, and
-`workflow list` / template resolution only expose templates whose backend matches the selected
-one. A repository workflow pack (`[workflow_pack]` in `.track.toml`) takes precedence over
-cache-built-ins on name collision (shadowing); pack queries are never written into the cache.
-Each backend keeps its own cache directory, so run `track cache refresh` once per backend.
+The portable `recent` template selects issues updated in the last seven days. GitHub
+sorts all issues by last update, and GitLab sorts open issues, both without a date cutoff.
+Both provide `no_assignee`. GitHub also provides `enhancements` for open issues labeled
+`enhancement`. If a template requires an unsupported filter, such as native priority on
+GitHub, the search fails explicitly.
 
 ### Workflow Packs
 
@@ -752,7 +755,7 @@ track i s -T ready -p PROJ
 track prime                # Compact briefing: states, required fields, values, users, templates
 track prime -p PROJ        # Brief on another cached project
 track prime --max-values 5 # Tighter cap per field (default 12)
-track -o json prime        # The same facts as JSON
+track -o jsonl prime       # The same facts as 1-line JSONL
 track prime --hook=claude  # For session hooks (claude, codex, cursor, antigravity, gemini, orek)
 ```
 
@@ -776,7 +779,7 @@ track context                    # Aggregated context for AI sessions
 track context --project PROJ     # Filter to specific project
 track context --refresh          # Force refresh from API
 track context --include-issues   # Include unresolved issues
-track -o json context            # JSON output for parsing
+track -o jsonl context           # 1-line JSONL output for parsing
 ```
 
 Single command to get all relevant data: projects, fields, users, query templates, workflow hints, issue counts, and recent issues.
@@ -864,85 +867,78 @@ Linear exposes teams as `track` projects. The `Project` field on issues maps to 
 
 ## Output Formats
 
+`track` v3.0 has strictly two output formats (`-o, --format <text|jsonl>`, or `TRACK_OUTPUT=text|jsonl`; an explicit `-o` always wins):
+
 ```bash
-track PROJ-123              # Text (default)
-track -o json PROJ-123      # JSON
-track --format json p ls    # JSON
-track -o jsonl p ls         # JSON Lines: one project per line
-track -o agent PROJ-123     # Compact text for AI agents
+track PROJ-123                # Compact plain text (default, -o text)
+track -o text PROJ-123        # Explicit compact plain text (TRACK_OUTPUT=text)
+track -o jsonl PROJ-123       # JSON Lines: 1 compact JSON object on 1 line
+track --format jsonl p ls     # JSON Lines: 1 project JSON object per line
 ```
 
-`-o jsonl` prints the same document as `-o json`, compacted for line-based tools: when the
-document is an array (a list command such as `p ls` or `i s`), each element is one line, and an
-empty list prints nothing; anything else (an object such as `track PROJ-123` or a batch summary)
-is a single line. Nested arrays stay inside their line. Every command that prints JSON accepts
-it; `completions` rejects it. In both modes stdout holds only JSON; warnings, progress and
-errors go to stderr.
+`-o jsonl` (`TRACK_OUTPUT=jsonl`) emits compact JSON Lines for line-based tools (`jq`, pipelines, and programmatic parsers): list commands (`p ls`, `t ls`, `i s`, `i comments`, `i history`, `a ls`, `a s`) and `issue inspect` stream one JSON object per line (and 0 lines when empty), while single-object commands (`track PROJ-123`, `p f`, `context`, `doctor`, `apply`, single writes, batch mutation summaries) emit one compact JSON line. Nested arrays stay inside their line. Every command except `completions` accepts `-o jsonl`. In `-o jsonl` stdout holds only JSONL; warnings and errors go to stderr.
 
-### Agent output
+### Compact text output (default, `-o text`)
 
-`-o agent` is text written for an AI agent to read: no colour, no decoration, and nothing cut
-without saying so. Set `TRACK_OUTPUT=agent` to make it the default (an explicit `-o` still
-wins; an empty or unknown value is ignored).
+`text` (`-o text` or `TRACK_OUTPUT=text`) is the default output format: compact plain text with zero ANSI colors, zero decoration, and explicit completeness footers.
 
 ```
-$ track -o agent i s "project: DEMO #Unresolved" --limit 2
-# id	state	priority	assignee	summary
-DEMO-1	Open	Normal	jdoe	Implement user authentication
-DEMO-2	In Progress	High	-	Fix login timeout
+$ track i s --stage todo,in_progress --limit 2
+# key	stage	status	priority	assignee	title
+DEMO-1	todo	Open	Normal	jdoe	Implement user authentication
+DEMO-2	in_progress	In Progress	High	-	Fix login timeout
 # 2 shown of 57; more may exist: --skip 2, or --all for everything
 ```
 
-| Command | Agent output |
-|---------|--------------|
-| `issue search` | One tab-separated line per issue, then a last line that says `complete` or how to get the rest |
-| `issue get` | Summary, every set field on one line, then the full description |
-| `issue get --full` | The same, plus every link (with its link id) and the last 20 comments in full; more are named with the command that lists them |
-| `issue create` / `update` | One line: what was done and the field values the issue ended up with |
-| `issue comments`, `project fields`, batch results | One line per item; `project fields` includes the values |
-| `article list` / `search` | One line per article, without its content (`article get` prints it whole), then the same last line as `issue search` |
-| `context` | The `track prime` briefing |
-| everything else | The usual text, uncoloured |
+| Command | Compact text output (`-o text`) |
+|---------|---------------------------------|
+| `issue search` | TSV rows (`# key\tstage\tstatus\tpriority\tassignee\ttitle`), then a `# N shown, ...` footer |
+| `issue get` | Key and title, `status:` line, optional `fields:` line, `meta:` line, then 2-space indented `body:` |
+| `issue get --full` | Same, plus `relations (N):` (`[kind] id -> target_key`), `subtasks (N):`, and `comments (N):` (indented) |
+| `issue inspect` | `---`-separated item detail blocks, ending with `# inspected N (S ok, F failed)` |
+| `issue create` / `update` / `start` / `done` | 1-line `<verb> <key> ...` receipt showing final status/stage and set fields |
+| `issue comments`, `project fields`, `project list`, `tags list` | TSV rows or indented comment blocks with `# N shown, ...` completeness footer |
+| `article list` / `search` | TSV rows without body (`article get` prints full 2-space indented `body:`), then completeness footer |
+| `context` | The `track prime` briefing (plus unresolved items TSV when `--include-issues`) |
 
-It is typically a third to a fifth of the size of the JSON for the same data.
+It is typically a third to a fifth of the size of JSONL for the same data.
 
 ### Selecting fields
 
-`--select` keeps only the listed fields of whatever JSON a command prints: comma-separated
-dotted paths, on any command, with `-o json` or `-o jsonl`. Paths walk into nested arrays, so
-they work on the `--full` and `inspect` envelopes too.
+`--select` keeps only the listed fields of whatever JSONL a command prints: comma-separated
+dotted paths, on any command, with `-o jsonl`. Paths walk into nested arrays, so they work on
+the `--full` envelope and streaming `inspect` lines too.
 
 ```bash
-track -o json i s "project: PROJ #Unresolved" --select id_readable,summary,fields.Priority
-track -o json PROJ-1 --full --select issue.id_readable,issue.fields.Stage,comments.text
-track -o jsonl p ls --select short_name
+track -o jsonl i s --stage in_progress --select key,title,status.stage,status.name,priority,assignees.handle,attributes.Components.value
+track -o jsonl PROJ-1 --full --select item.key,item.status.stage,comments.items.body
+track -o jsonl p ls --select key,name
 ```
 
-- `fields.<Name>` is an issue's custom field by name, as a plain value
-  (`{"fields": {"Priority": "Major"}}`); a field the issue has but with no value is `null`. It
-  exists only under `--select`; the default JSON is unchanged. Quote a name that holds `.` or
-  `,`: `fields."Est. time"`.
+- `attributes.<Name>.value` reads a custom attribute by name (matched **case-insensitively**,
+  emitting the canonical key). Quote a name that holds `.` or `,`:
+  `attributes."Story Points".value`.
+- Selecting a child on a nullable object field (`priority.name`, `parent.key`, `author.handle`)
+  projects `null` when that object is `null`.
 - A path missing from one record is omitted from that record.
 - A selection that matches nothing at all is an error (`select_no_match`, exit 5), not `{}`.
   After a write (create, update, delete, comment, ...) it is a warning on stderr instead: the
-  write is done, so the command prints its whole JSON output and exits 0.
-- Text output (including `-o agent`) rejects the flag.
+  write is done, so the command prints its whole JSONL output and exits 0.
+- Text output (`-o text`) rejects the flag.
 
 ### Pagination and write results
 
-When a search or list fills its limit, a one-line hint with the next `--skip` value (and a
-total when one is known) goes to stderr, in JSON and JSONL mode too: a full page of JSON
-otherwise looks exactly like a complete result. `-o agent` puts the verdict on the last line of
-stdout instead, `complete` or how to get the rest, for `issue search`, `article list` and
-`article search` alike.
+In `-o text`, search and list commands put a `# ...` completeness or pagination footer on the last
+line of stdout (`complete`, how to fetch the next page with `--cursor` / `--skip`, or `cut at
+TRACK_MAX_RESULTS=...`). In `-o jsonl`, stdout stays pure JSONL (one JSON object per line), and a
+`warning:` line goes to stderr when `--all` stops at `TRACK_MAX_RESULTS`.
 
-`issue start` / `issue complete` JSON reports what the tracker did, not only what was asked:
-`state` is the requested state, `actual_state` the one the issue is in afterwards, `verified`
-whether they agree, and `warnings` why not. `id_readable` is the issue id.
+`issue start` / `issue complete` JSONL reports:
+`{"success": true, "id": "10234", "key": "PROJ-123", "action": "completed", "requested": {"stage": "done"}, "status": {"name": "Done", "stage": "done"}}`.
 
 Subcommand help lists that command's own options. The global options (`-o`, `--select`, `-v`,
-`--color`, `-b`, `--config`, `--url`, `--token`, `--no-cache`, `--error-format`) are documented
-once, in `track --help`, and accepted everywhere.
+`-b`, `--config`, `--url`, `--token`, `--no-cache`, `--error-format`) are documented once, in
+`track --help`, and accepted everywhere.
 
 ## Errors
 
@@ -955,22 +951,22 @@ Hint: `track prime` lists this project's fields and their values; --no-validate 
 ```
 
 `Code:` is a short, stable name to branch on; `Hint:` is the next step, when one is known.
-With `-o json` or `-o jsonl` the error is one JSON object on one line of stderr instead:
-`{"error": {"code", "message", "hint", "retryable"}}`. `--error-format text|json` (or
-`TRACK_ERROR_FORMAT`) chooses explicitly. `retryable` is true when the same command may work
+With `-o jsonl` the error defaults to one JSON object on one line of stderr instead:
+`{"error": {"code", "message", "hint", "retryable"}}`. `--error-format text|json` (alias `jsonl`,
+or `TRACK_ERROR_FORMAT`) chooses explicitly. `retryable` is true when the same command may work
 if run again later.
 
 The exit code says what kind of failure it was:
 
 | Exit | Meaning | Codes |
 |------|---------|-------|
-| 0 | Success (a write the tracker only partly applied still exits 0, with a warning on stderr) | |
+| 0 | Success (check stderr for post-write verification warnings) | |
 | 1 | Any other failure | `api`, `parse`, `io`, `pagination_stalled`, `error` |
 | 2 | The command line did not parse | (clap's own message) |
-| 3 | Not found | `issue_not_found`, `project_not_found`, `not_found`, `template_not_found`, `unknown_topic` |
+| 3 | Not found | `item_not_found`, `project_not_found`, `not_found`, `template_not_found`, `unknown_topic` |
 | 4 | Not allowed or not set up | `auth`, `permission`, `not_configured`, `token_refused` |
 | 5 | Refused as given: fix the command | `unknown_field`, `invalid_value`, `read_only_field`, `invalid_state`, `invalid_input`, `select_no_match`, `unsupported`, `conflict` |
-| 6 | Some items of a batch failed | `partial_failure` |
+| 6 | A batch partly failed or a YouTrack issue was created with an unfinished step | `partial_failure` |
 | 7 | Retryable: run it again later | `network`, `rate_limited`, `server` |
 
 
@@ -978,12 +974,12 @@ The exit code says what kind of failure it was:
 |------|---------|
 | `auth` | The token was rejected |
 | `permission` | The token is valid but may not do this |
-| `issue_not_found`, `project_not_found`, `not_found` | No such issue, project or other resource (or the token cannot see it). `project_not_found` names the closest cached project key |
+| `item_not_found`, `project_not_found`, `not_found` | No such issue, project or other resource (or the token cannot see it). `project_not_found` names the closest cached project key |
 | `unknown_field`, `invalid_value`, `read_only_field` | Field validation failed; the message lists what is valid |
 | `invalid_state` | `issue start` / `complete` asked for a state the project does not have |
 | `template_not_found` | No such `-T` template, or it does not apply to this project |
 | `unknown_topic` | `track guide` has no such topic; the message lists the topics |
-| `select_no_match` | `--select` paths are not in this command's JSON (a read; after a write it is a warning) |
+| `select_no_match` | `--select` paths are not in this command's JSONL (a read; after a write it is a warning) |
 | `not_configured`, `token_refused` | No usable config, or a repository config tried to redirect the token |
 | `invalid_input`, `unsupported`, `conflict`, `api` | The tracker refused the request |
 | `rate_limited`, `server`, `network` | Retryable: the tracker is limiting, failing or unreachable |
@@ -993,25 +989,93 @@ The exit code says what kind of failure it was:
 Per-issue failures in batch results (`issue update A,B`, `issue inspect`) carry the same
 `code` beside their `error` text.
 
-## Upgrading to 2.0
+## Upgrading to 3.0
 
-2.0 changes four contracts. Everything else added since 1.19 (`track prime`, `-o agent`,
-default validation, `track agent install`, error codes) arrived without breaking anything.
+**Check for unfinished `track apply` runs before upgrading.** Keep the v2 binary,
+plan and resume file until you have [reconciled any partial writes](#migrating-apply-plans).
 
-| Change | Before | Now | If you depended on it |
-|--------|--------|-----|-----------------------|
-| Exit codes | `1` for every failure | `1`-`7` by kind (see [Errors](#errors)) | Test for non-zero, or for the specific code |
-| Errors in JSON mode | Plain text on stderr | One JSON object on stderr | Pass `--error-format text`, or set `TRACK_ERROR_FORMAT=text` |
-| `workflow_hints[].state_fields[].transitions` in `context` and `cache show` JSON | A list of every state pair | Removed; `states` (in order, with `is_resolved`) remains | The list was computed from `states` and added no information |
-| `idReadable` in `issue start` / `complete` JSON | Present | Removed | Read `id_readable`, as in every other command |
+### Updating scripts
 
-Changed earlier in the 1.x line and worth knowing when coming from 1.19:
+Use `-o jsonl` or `TRACK_OUTPUT=jsonl` for scripts. Track 3 supports compact
+plain `text` (default) and `jsonl`. Remove `--color` and replace `agent` with
+`text`. If you used `-o json` for a search, read one object per line instead of
+a JSON array. An empty search produces zero lines.
 
-- Field validation is on by default (1.21). `--no-validate` restores the old behaviour.
-- `issue start` / `complete` fail before writing when the default state does not exist in the
-  project, and list the states that do (1.21).
-- The cache lives in `.tracker-cache/<backend>/`; an old cache is moved there on first use (1.21).
-- A full page of search results prints its pagination hint to stderr in JSON mode too (1.22).
+| Command with `-o jsonl` | Track 2 | Track 3 |
+| --- | --- | --- |
+| `issue get`, single `create` or `update` | One issue with `id_readable`, `summary`, `description` | One work item with `key`, `title`, `body` |
+| `issue get --full` | One object with `issue`, `links`, `comments` | One object with `item`, `relations`, `comments.items`, `comments.capped` |
+| `issue search` | One issue per line | One work item per line |
+| `issue inspect` | One summary with `issues` and `errors`. The separate `--jsonl` flag streamed results. | One line per item with `success` and either work item fields or `key`, `code`, `error`. Drop `--jsonl`. |
+| Batch `issue update` | One summary with `results` | One summary with `items` and `errors` |
+| `issue link` | One result with `source`, `linkType`, `target` | One result with `from`, `kind`, `to` |
+
+Update `--select` paths as well as your parser. Use `key` for subsequent
+commands and treat `id` as opaque. The first command reads a Linear issue
+with Track 2 and the second reads the same issue with Track 3.
+
+```console
+$ track -b lin -o jsonl issue get LAB-1 --select id_readable,summary,fields.Priority
+{"fields":{"Priority":"High"},"id_readable":"LAB-1","summary":"QA"}
+$ track -b lin -o jsonl issue get LAB-1 --select key,title,priority.name
+{"key":"LAB-1","priority":{"name":"High"},"title":"QA"}
+```
+
+For `--full`, select `item.key,item.title`. For non-core fields, use
+`attributes.<name>.value`. A read that matches no paths exits 5. After a
+successful write, a complete miss prints the full result and warns on stderr.
+Avoid retrying that write.
+
+Keep stderr separate. In JSONL mode command errors default to a JSON object on
+stderr with `error.code`. A missing Linear issue still exits 3, with
+`item_not_found` replacing `issue_not_found`. Inspect reports per-item errors
+on stdout. With `--strict`, a partial inspection now exits 6 (`partial_failure`)
+after all results. Track 2 exited 1. See [Errors](#errors) and `track guide json`.
+
+### Migrating apply plans
+
+When `apply` returns a plan result, check `success` and read the failed
+operation’s `results[].error_code` and `results[].error` on stdout. A stale
+version retains the `conflict` code even if earlier operations succeeded and the
+command exits 6 for a partial failure. Errors before a plan result is available,
+such as malformed JSON, go to stderr.
+
+Compare the recorded results and refs with the server, including the last
+attempted write. If safe, finish with Track 2, the unchanged plan and its
+original `--resume` file. Otherwise convert only the remaining operations.
+Replace references to completed creates with their actual keys.
+Replaying a create can duplicate an item.
+
+These two plans are alternatives for a fresh Linear run. Both create a
+prerequisite that blocks `LAB-1`. Track 2 accepts this version 1 plan.
+
+```json
+{"version":1,"operations":[
+  {"op":"create_issue","ref":"prep","project":"LAB","summary":"Prepare"},
+  {"op":"link","source":"LAB-1","type":"depends","target":"$prep"}
+]}
+```
+
+Track 3 requires version 3. Convert `depends` to `blocked_by` on Linear
+or YouTrack. For Jira and GitLab, convert it to `blocks`.
+
+```json
+{"version":3,"operations":[
+  {"op":"create_item","ref":"prep","project":"LAB","title":"Prepare"},
+  {"op":"link","from":"LAB-1","kind":"blocked_by","to":"$prep"}
+]}
+```
+
+Changing only `version` cannot migrate the operations or journal. Track 3
+rejects version 1 plans and resume files. Check the converted plan with
+`track -b lin apply plan.json --dry-run`, then use a **new** `--resume` path
+for its first run. See `track guide apply` for the operation and result fields.
+
+### Validation and cache
+
+Field validation stays on by default. If `issue start` or `issue complete` cannot
+resolve a default, specify the project status with `--status`. Track 3 stores
+cache version 4 in `.tracker-cache/<backend>/snapshot.json` and `runtime.json`.
 
 ## Backend-Specific Notes
 
@@ -1021,88 +1085,94 @@ Changed earlier in the 1.x line and worth knowing when coming from 1.19:
 - Rich query language for issue search
 
 ### Jira
-- **Knowledge Base**: Uses Confluence API (automatically at same domain with `/wiki` path)
+- **Knowledge Base**: Optional Confluence API configured under `[jira.confluence]` (`url`, `email`, `token`, `disabled`)
 - **Authentication**: Basic Auth with email and API token
-- **Rich Text**: Uses Atlassian Document Format (ADF) for descriptions. ADF rich-text *custom* fields (e.g. "Repro Steps", "Expected Results") are surfaced as rendered plain text, the same way descriptions and comments are.
+- **Rich Text**: Uses Atlassian Document Format (ADF). Projected Markdown sets `body_lossy: true`; prefer `--append-body` on `i u` or `{"append": "..."}` in `track apply`.
 - **Project Creation**: Requires admin permissions (use web interface)
-- **Subtasks**: Create as subtask with `--parent`, or link existing issues with `issue link -t subtask`
-- **Labels**: Map to tags
-- **System & custom fields**: `issue get`/`issue search` surface *all* populated fields Jira returns — standard system fields (`fixVersions`, `reporter`, `environment`, `duedate`, `resolution`, …) and every custom field — as `custom_fields` entries, not just a hardcoded subset. Single-issue reads (`track <KEY>`) fetch the full field set too. Anything that can't be mapped to a typed variant is preserved verbatim as `Unknown { value }`, so no data is lost. `--field <name>` write attempts flow straight to Jira; if a field isn't editable, Jira's error is surfaced.
-- **Components**: Jira's standard Components field is surfaced as a `Components` multi-value custom field. To filter by area, use server-side JQL such as `component = "Rendering"`.
+- **Subtasks**: Create as subtask with `--parent`, or link existing issues with `issue link -t parent_of`
+- **Labels**: Map to `labels` (read-only on Jira — `label_write: false`)
+- **System & custom attributes**: Non-core populated fields live in `attributes` as adjacent `{ "kind": "...", "value": ... }` entries (fallback `kind: "json"` preserves untyped values losslessly).
+- **Components**: Surfaced under `attributes.Components` (`multi_enum`). Filter server-side with JQL, e.g. `component = "Rendering"`.
 
 ### GitHub
 - **Scope**: Repository-scoped (requires owner and repo configuration)
-- **Issue IDs**: Uses numeric issue numbers (e.g., `42`), not project-prefixed keys
-- **Labels**: Map to tags with color support
+- **Issue Keys**: Numeric issue numbers (e.g., `42`) or `owner/repo#42`
+- **Labels**: Map to `labels` with color support
 - **No Issue Deletion**: GitHub does not support deleting issues (close them instead)
-- **Subtasks**: Supported via the sub-issues API (`--parent`, `issue link -t subtask/parent`)
-- **No General Issue Links**: GitHub has no formal link system for non-parent-child relationships (reference issues via `#number` in comments)
+- **Subtasks**: Supported via the sub-issues API (`--parent`, `issue link -t parent_of`)
+- **No General Issue Links**: GitHub supports `parent_of` and `child_of` for sub-issues. Reference other issues via `#number` in comments
+- **Wiki**: Synced via the system `git` binary with scoped header auth (`GIT_CONFIG_COUNT`)
 - **Pull Requests**: Automatically filtered out from issue lists
-- **Rate Limiting**: May encounter rate limits on public API; use authenticated requests
 
 ### GitLab
 - **Scope**: Project-scoped via `project_id` configuration
-- **Issue IDs**: Uses IID (project-scoped, e.g., `#42`), not global IDs
-- **Labels**: Map to tags with color support (includes `#` prefix)
+- **Issue Keys**: Numeric IID (e.g., `42` or `#42`)
+- **Labels**: Map to `labels` with color support (includes `#` prefix)
 - **Comments**: Called "notes" in GitLab API; system notes are filtered out
 - **API Version**: Uses GitLab REST API v4 (with GraphQL for parent-child)
-- **Subtasks**: Supported via the GraphQL API (`--parent`, `issue link -t subtask/parent`)
+- **Subtasks**: Supported via the GraphQL API (`--parent`, `issue link -t parent_of`)
 
 ### Linear
 - **Scope**: Team-scoped for CLI projects (`-p ORE` maps to a Linear team)
 - **API**: Uses Linear GraphQL with personal API keys (`Authorization: <API_KEY>`)
 - **Projects**: Linear projects are issue associations, set with `--field "Project=Track CLI"` or `linear.default_linear_project`
-- **Labels**: Map to tags; unknown labels on create/update are rejected
-- **Subtasks and Links**: Parent-child uses `parentId`; relation links support `related`, `blocks`, `duplicate`, and `similar`
-- **Knowledge Base**: Article commands are not supported
+- **Labels**: Map to `labels`; unknown labels on create/update are rejected
+- **Subtasks and Links**: Parent-child uses `parentId`; relation links support `relates_to`, `blocks`, `duplicates`
+- **Knowledge Base**: Article commands are not supported (`knowledge_base: false`)
 
 ## Architecture
 
-```
+Track defines what an issue, transition, or relationship means. Each adapter translates
+between that model and a tracker's API. The CLI parses input and presents the result.
+
+The [architecture guide](docs/architecture.md) describes where each decision belongs.
+The [implementation plan](docs/design/531-architecture-implementation.md) tracks
+the migration and its validation.
+
+```text
 crates/
-├── tracker-core/       # Core traits and models
-├── youtrack-backend/   # YouTrack API client
-├── jira-backend/       # Jira API client
-├── github-backend/     # GitHub API client
-├── gitlab-backend/     # GitLab API client
-├── linear-backend/     # Linear GraphQL client
-├── tracker-mock/       # Mock system for testing
-├── agent-harness/      # AI agent evaluation harness
-└── track/              # CLI binary
+├── track-core/     # Domain, ports and application services
+├── track/          # CLI, configuration, presentation and adapters
+└── agent-harness/  # Offline scenario evaluation and the track-agent binary
 ```
 
-- **tracker-core**: `IssueTracker` trait, common models, errors
-- **youtrack-backend**: YouTrack REST API with Bearer auth
-- **jira-backend**: Jira Cloud REST API v3 with Basic Auth
-- **github-backend**: GitHub REST API with token auth
-- **gitlab-backend**: GitLab REST API v4 with Private-Token auth
-- **linear-backend**: Linear GraphQL API with personal API key auth
-- **tracker-mock**: Mock backend for testing and evaluation
-- **agent-harness**: AI agent testing and evaluation tool
-- **track**: CLI with clap, figment config, text/JSON output
+- [Domain](crates/track-core/src/domain/) defines `WorkItem`, `ProjectSchema`,
+  `FilterSpec`, version 3 plans and errors.
+- [Ports](crates/track-core/src/ports/) define backend capabilities, issue policies
+  and the metadata and journal storage interfaces.
+- [Application services](crates/track-core/src/app/) prepare writes, validate queries,
+  resolve transitions and execute plans. Both direct commands and plans use them.
+- [Adapters](crates/track/src/adapters/) provide the five tracker integrations,
+  filesystem storage, HTTP and TLS, and the feature-gated mock backend.
+
+The `track` library re-exports `track_core::{app, domain, ports}` under the
+original `track::app`, `track::domain` and `track::ports` paths. The release
+binary builds without the mock backend.
 
 ## Development
 
 ```bash
-# Build
-cargo build
+# Build (release without mock backend)
+cargo build --release --no-default-features --package track
 
-# Test (unit + mock integration tests)
-cargo test
+# Test the core independently, then the complete workspace
+cargo test --locked -p track-core
+cargo test --locked --workspace --all-features
 
-# Test specific crate
-cargo test --package youtrack-backend
-cargo test --package jira-backend
-cargo test --package github-backend
-cargo test --package gitlab-backend
-cargo test --package linear-backend
+# Test track library with / without default mock feature
+cargo test --package track --lib
+cargo test --package track --lib --no-default-features
 
-# Run live integration tests (requires .track.toml with valid credentials)
-cargo test --package track --test youtrack_integration_tests -- --ignored
-cargo test --package track --test jira_integration_tests -- --ignored
-cargo test --package track --test github_integration_tests -- --ignored
-cargo test --package track --test gitlab_integration_tests -- --ignored
-cargo test --package track --test linear_integration_tests -- --ignored
+# Test agent-harness evaluator and CLI
+cargo test --package agent-harness
+
+# List live tests. Review the target and cleanup behavior before running a case.
+# Run one reviewed test with -- --ignored --exact TEST_NAME and an isolated config.
+cargo test --package track --test youtrack_integration_tests -- --ignored --list
+cargo test --package track --test jira_integration_tests -- --ignored --list
+cargo test --package track --test github_integration_tests -- --ignored --list
+cargo test --package track --test gitlab_integration_tests -- --ignored --list
+cargo test --package track --test linear_integration_tests -- --ignored --list
 
 # Run without installing
 cargo run -- PROJ-123
@@ -1110,15 +1180,25 @@ cargo run -- PROJ-123
 
 ## Adding a Backend
 
-1. Create `crates/<backend>-backend/`
-2. Implement `IssueTracker` trait from `tracker-core`
-3. Add model conversions to/from common `tracker-core` types
-4. Register in `crates/track/src/main.rs` backend selection
-5. Add config support in `crates/track/src/config.rs`
-6. Add unit tests with `wiremock` for HTTP mocking
-7. Update documentation
+1. Map native payloads to `WorkItem`, `ProjectSchema` and `DomainError` in
+   `crates/track/src/adapters/<backend>/`. Implement `CorePort` and `Backend`.
+   Keep the native workflow name alongside its portable stage.
+2. Declare supported filters, writes, relationships and optional ports. Supply
+   aliases and restrictions through `IssuePolicy` and adapter hooks. Keep native
+   field and relationship identifiers inside the adapter.
+3. Register production configuration in `adapters/mod.rs`, `cli.rs`, `config.rs`,
+   `commands/init.rs` and `commands/mod.rs` under `crates/track/src/`. Keep offline
+   defaults usable without credentials. A test-only fixture needs no registration here.
+4. Follow the [contract tests](docs/architecture.md#adding-a-backend). Exercise
+   both commands and plans. Include unsupported requests, failed writes, retries
+   and the native request body. Run the focused checks below.
+5. Document configuration, supported operations and limitations in the CLI guides,
+   `agent-skills/references/` and the website.
 
-See existing backend crates (`jira-backend/`, `github-backend/`, `gitlab-backend/`) for reference implementations.
+```sh
+cargo test --locked -p track --lib entrypoint::contracts
+cargo test --locked -p track --test backend_contracts
+```
 
 ## For AI Agents
 
@@ -1153,10 +1233,10 @@ Orek's user config folder is `$OREK_HOME/config/` when that is set, else
   `.track.toml` it hands the project briefing to the agent in that tool's hook format; anywhere
   else it adds nothing. It reads the session's folder from the hook input, so it briefs the
   project the agent opened.
-- **Agent output.** The Claude Code hook sets `TRACK_OUTPUT=agent` for the session's shell
-  commands, Cursor's hook returns it, and Codex gets it in `config.toml`
-  (`[shell_environment_policy] set`). Antigravity, Gemini CLI and Orek.ai have no setting for
-  it; the instructions tell the agent to add `-o agent`.
+- **Compact text by default.** Compact uncolored text (`-o text`) is `track`'s unconditional
+  default output format, so `track agent install` and session hooks manage only skills, hooks,
+  and instruction blocks — no `TRACK_OUTPUT` environment variable or Codex `config.toml` edits
+  are needed.
 - **Codex** runs a hook only after you trust it: open `/hooks` in Codex once.
 - **Cursor** also runs Claude Code's hooks. When both are installed, the Claude Code one stays
   quiet inside Cursor so the briefing arrives once.
@@ -1185,7 +1265,7 @@ See [Agent Guide](docs/agent_guide.md) for:
 - Field validation to prevent API errors
 - Query syntax comparison (YouTrack vs Jira JQL)
 - Session startup checklist
-- JSON output parsing examples
+- JSONL output parsing examples
 
 ## License
 

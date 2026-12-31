@@ -6,17 +6,14 @@ Read when the project uses GitLab Issues (`-b gitlab` / `-b gl`).
 |--------|-------|
 | **Flag** | `-b gitlab` / `-b gl` |
 | **Auth** | Private token |
-| **Query** | `state=opened&labels=bug` |
-| **Issue IDs** | numeric `42` (or `#42`) |
-| **Knowledge Base** | Yes via wiki (no article comments) |
-| **Project Creation** | No |
-| **Issue Delete** | Yes |
-| **Issue Links** | Yes |
-| **Subtasks** | Yes (GraphQL API) |
+| **Native Query** | `state=opened&labels=bug` |
+| **Item Keys** | Numeric `42` (or `#42`) |
+| **Knowledge Base** | Yes via git wiki (no article comments) |
+| **Delete / Links / Unlink** | Yes / Yes (`blocks`, `relates_to`, `duplicates`, `parent_of`) / Yes |
+| **Schema Admin** | No |
 
 ## Setup
 
-**GitLab**:
 ```toml
 backend = "gitlab"
 
@@ -31,43 +28,38 @@ project_id = "12345"
 track init --url https://gitlab.com/api/v4 --token glpat-TOKEN --backend gitlab --project 12345
 ```
 
-| Backend | Variables |
-|---------|-----------|
-| GitLab | `GITLAB_TOKEN`, `GITLAB_URL`, `GITLAB_PROJECT_ID`, `GITLAB_NAMESPACE` |
+Env vars: `GITLAB_TOKEN`, `GITLAB_URL`, `GITLAB_PROJECT_ID`, `GITLAB_NAMESPACE`.
 
-## Query syntax (filters)
-
-Honored `GET /projects/:id/issues` keys: `state`, `labels`, `search`, `assignee_username`, `order_by`, `sort`. Other keys warn on stderr and are ignored.
-
-`assignee_username=@me` or `me` becomes `scope=assigned_to_me`. Any other value is sent as `assignee_username[]` (GitLab's string-array form; CE accepts one username).
+## Queries
 
 ```bash
-track -b gl i s "state=opened" --limit 20
-track -b gl i s "labels=bug"
-track -b gl i s "state=opened&labels=bug,critical"
+track -b gl i s --stage todo --label bug --assignee me
+track -b gl i s "state=opened&labels=bug,critical" --limit 20
 track -b gl i s "state=opened&assignee_username=@me"
 track -b gl i s "state=opened&order_by=updated_at&sort=desc"
 track -b gl i s "search=memory leak"
 ```
 
-## GitLab write-side assignees
+Native queries support `state`, `labels`, `search`, `assignee_username`, `assignee_id=None`, `milestone`, `updated_after`, `order_by`, and `sort`. `assignee_username=@me` or `me` maps to `scope=assigned_to_me`.
 
-`issue create`/`update` `--assignee` (and the same fields in `apply` plans) accept:
+The `recent` template sorts open issues by last update. `high_priority` selects open issues labeled `priority::high`, and `no_assignee` selects unassigned open issues.
 
-- `@username` or `username` — resolved case-insensitively (project members, then `GET /users?username=`)
-- numeric user id — verified via `GET /users/:id`; an unknown id fails the operation (GitLab would otherwise silently drop it)
-- `""`, `"0"`, or `"@0"` — clear assignees (sent as an empty `assignee_ids` array)
+## Write-Side Assignees
+
+`--assignee` accepts:
+- `@username` or `username` (resolved case-insensitively)
+- numeric user ID (verified via `GET /users/:id`)
+- `""`, `"0"`, or `"@0"` to clear assignees
 
 ```bash
-track -b gl i new -p 123 -s "Title" --assignee @username
-track -b gl i u 42 --assignee 7
-track -b gl i u 42 --assignee ""            # clear
+track -b gl i new -p 12345 --title "Title" --assignee @username
+track -b gl i u 42 --assignee ""
 ```
 
 ## Notes
 
-- Use numeric issue IDs (`42`), never project-prefixed keys — `track -b gh i g PROJ-42` is a hard error. GitHub also accepts `owner/repo#42`; GitLab also accepts `#42`.
-- GitHub: no delete (close with `track -b gh i done 42` or `--state closed`), links only for subtask/parent (reference via `#42` in comments for other relationships)
-- Search/get/comment scope is implicit from config (`owner/repo` or `project_id`), but **`issue create` still requires `-p` or `default_project`** (which `track init` does not set for these backends)
-- **GitLab limitations**: No project creation; query filters limited to `state`/`labels`/`search`; articles work via wiki (no article comments)
-- Only the state and `Assignee` can be set with field flags; anything else is refused before the write. Use `--tag <label>` for labels.
+- Use numeric keys (`42`) or `#42`; use `track -b gl i g 42` instead of the bare-ID shortcut.
+- `issue create` requires `-p` or `default_project`.
+- Use `--status`, `--stage`, `--assignee`, `--label` (alias `--tag`), and `--milestone`. The v2 field names `Status`, `State`, `Stage`, and `Assignee` also work with `-f`.
+- Use `track -b gl i link CHILD PARENT -t subtask` to set a parent. To detach, pass the hierarchy ID from `i get KEY --full` to `i unlink KEY LINK_ID`.
+- Status values are `Open` (`todo`, `reopen`) and `Closed` (`done`, `close`); `canceled` stage also closes the issue.

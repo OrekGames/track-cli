@@ -3,6 +3,10 @@ title: Installation
 description: Install the track CLI with Homebrew, the native installer, Cargo, or a prebuilt binary.
 ---
 
+**Upgrading from Track 2?** Check [script changes](/track-cli/commands/#upgrading-scripts-from-track-2)
+and [unfinished plans](/track-cli/commands/#migrating-apply-plans) before replacing
+the binary. A version 1 resume file cannot resume a Track 3 plan.
+
 ## Homebrew (Package Manager)
 
 ```bash

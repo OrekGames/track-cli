@@ -20,7 +20,9 @@ use std::time::Duration;
 
 mod common;
 use common::http::MockHttp;
-use common::{attachment_file, live_config_path, temp_dir, track, track_in, track_live};
+use common::{
+    attachment_file, live_config_path, parse_jsonl_bytes, temp_dir, track, track_in, track_live,
+};
 
 /// The project identifier for issue creation (owner/repo from .track.toml)
 const GITHUB_PROJECT: &str = "OrekGames/track-cli";
@@ -30,7 +32,7 @@ fn track_github() -> assert_cmd::Command {
     track_live(Some("github"), false)
 }
 
-/// Helper to build a track command with GitHub backend, JSON output, and config
+/// Helper to build a track command with GitHub backend, JSONL output, and config
 fn track_github_json() -> assert_cmd::Command {
     track_live(Some("github"), true)
 }
@@ -58,7 +60,7 @@ fn has_write_access() -> bool {
             // Clean up probe issue
             if let Ok(s) = String::from_utf8(output.stdout)
                 && let Ok(v) = serde_json::from_str::<Value>(&s)
-                && let Some(id) = v["id_readable"].as_str()
+                && let Some(id) = v["key"].as_str()
             {
                 let number = id.split('#').next_back().unwrap_or("");
                 let _ = track_github()
@@ -92,7 +94,7 @@ fn test_github_config_test_command() {
         .args(["config", "test"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Connected to"));
+        .stdout(predicate::str::contains("connected "));
 }
 
 // ============================================================================
@@ -112,21 +114,14 @@ fn test_github_project_list() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let json: Value = serde_json::from_str(&output_str).unwrap();
-
-    assert!(json.is_array(), "Project list should be an array");
-    let projects = json.as_array().unwrap();
+    let projects = parse_jsonl_bytes(&output);
     assert!(!projects.is_empty(), "Should have at least one project");
 
     // Verify project structure
     let project = &projects[0];
     assert!(project["id"].is_string(), "Project should have id");
     assert!(project["name"].is_string(), "Project should have name");
-    assert!(
-        project["short_name"].is_string(),
-        "Project should have short_name"
-    );
+    assert!(project["key"].is_string(), "Project should have key");
 }
 
 #[test]
@@ -158,7 +153,7 @@ fn test_github_project_get() {
     let json: Value = serde_json::from_str(&output_str).unwrap();
 
     assert!(json["name"].is_string());
-    assert!(json["short_name"].is_string());
+    assert!(json["key"].is_string());
 }
 
 #[test]
@@ -186,7 +181,7 @@ fn test_github_project_get_repo_name_only() {
 fn test_github_project_custom_fields() {
     require_live_config!();
 
-    // GitHub returns standard custom fields (Status, Priority, Assignee)
+    // GitHub returns a v3 ProjectSchema object with workflow states
     let output = track_github_json()
         .args(["project", "fields", "OrekGames/track-cli"])
         .assert()
@@ -198,7 +193,11 @@ fn test_github_project_custom_fields() {
     let output_str = String::from_utf8(output).unwrap();
     let json: Value = serde_json::from_str(&output_str).unwrap();
 
-    assert!(json.is_array(), "Custom fields should be an array");
+    assert!(json.is_object(), "Project schema should be an object");
+    assert!(
+        json["states"].is_array(),
+        "Project schema should list states"
+    );
 }
 
 // ============================================================================
@@ -218,10 +217,11 @@ fn test_github_issue_search() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let json: Value = serde_json::from_str(&output_str).unwrap();
-
-    assert!(json.is_array(), "Search results should be an array");
+    let results = parse_jsonl_bytes(&output);
+    assert!(
+        results.len() <= 5,
+        "Search results should respect --limit 5"
+    );
 }
 
 #[test]
@@ -240,11 +240,28 @@ fn test_github_issue_search_closed() {
 fn test_github_issue_search_by_label() {
     require_live_config!();
 
-    // Search with label filter
-    track_github_json()
-        .args(["issue", "search", "is:issue is:open", "--limit", "5"])
-        .assert()
-        .success();
+    let search = |query: &str| {
+        let output = track_github_json()
+            .args(["issue", "search", query, "--limit", "5"])
+            .assert()
+            .success();
+        parse_jsonl_bytes(&output.get_output().stdout)
+    };
+    let native = search("label:bug");
+    let shorthand = search("#bug");
+    assert!(
+        native
+            .iter()
+            .map(|i| &i["key"])
+            .eq(shorthand.iter().map(|i| &i["key"]))
+    );
+    for item in shorthand {
+        assert!(item["labels"].as_array().unwrap().iter().any(|label| {
+            label["name"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("bug"))
+        }));
+    }
 }
 
 #[test]
@@ -252,11 +269,31 @@ fn test_github_issue_search_by_label() {
 fn test_github_issue_search_pagination() {
     require_live_config!();
 
-    // Test pagination with skip
-    track_github_json()
-        .args(["issue", "search", "is:open", "--limit", "2", "--skip", "0"])
+    let first = track_github_json()
+        .args(["issue", "search", "is:open", "--limit", "3"])
         .assert()
         .success();
+    let page = track_github_json()
+        .args([
+            "issue",
+            "search",
+            &format!("project: {GITHUB_PROJECT} #Unresolved"),
+            "--limit",
+            "2",
+            "--skip",
+            "1",
+        ])
+        .assert()
+        .success();
+    let expected = parse_jsonl_bytes(&first.get_output().stdout);
+    let actual = parse_jsonl_bytes(&page.get_output().stdout);
+    assert!(
+        expected
+            .iter()
+            .skip(1)
+            .map(|i| &i["key"])
+            .eq(actual.iter().map(|i| &i["key"]))
+    );
 }
 
 // ============================================================================
@@ -292,10 +329,10 @@ fn test_github_issue_create_get_and_close() {
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
 
-    let issue_id = created["id_readable"].as_str().unwrap();
+    let issue_id = created["key"].as_str().unwrap();
     assert!(
         issue_id.contains('#'),
-        "GitHub issue should have # in id_readable, got: {}",
+        "GitHub issue should have # in key, got: {}",
         issue_id
     );
 
@@ -313,16 +350,8 @@ fn test_github_issue_create_get_and_close() {
 
     let get_str = String::from_utf8(get_output).unwrap();
     let fetched: Value = serde_json::from_str(&get_str).unwrap();
-    assert_eq!(fetched["summary"], "Integration Test Issue - DELETE ME");
-
-    // Verify it's open (State custom field with is_resolved: false)
-    let state_field = fetched["custom_fields"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f.get("State").is_some())
-        .expect("Should have a State custom field");
-    assert_eq!(state_field["State"]["is_resolved"], false);
+    assert_eq!(fetched["title"], "Integration Test Issue - DELETE ME");
+    assert_eq!(fetched["status"]["stage"], "todo");
 
     // Close the issue (GitHub doesn't support delete)
     track_github()
@@ -341,13 +370,7 @@ fn test_github_issue_create_get_and_close() {
 
     let closed_str = String::from_utf8(closed_output).unwrap();
     let closed: Value = serde_json::from_str(&closed_str).unwrap();
-    let state_field = closed["custom_fields"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f.get("State").is_some())
-        .expect("Should have a State custom field");
-    assert_eq!(state_field["State"]["is_resolved"], true);
+    assert_eq!(closed["status"]["stage"], "done");
 }
 
 #[test]
@@ -376,7 +399,7 @@ fn test_github_issue_update() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_number = created["id_readable"]
+    let issue_number = created["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -409,7 +432,7 @@ fn test_github_issue_update() {
 
     let get_str = String::from_utf8(get_output).unwrap();
     let fetched: Value = serde_json::from_str(&get_str).unwrap();
-    assert_eq!(fetched["summary"], "Updated Test Issue Summary");
+    assert_eq!(fetched["title"], "Updated Test Issue Summary");
 
     // Clean up: close the issue
     track_github()
@@ -446,7 +469,7 @@ fn test_github_issue_create_with_labels() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_number = created["id_readable"]
+    let issue_number = created["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -455,7 +478,7 @@ fn test_github_issue_create_with_labels() {
         .to_string();
 
     // Verify tags were applied
-    let tags = created["tags"].as_array();
+    let tags = created["labels"].as_array();
     if let Some(tags) = tags {
         let has_bug = tags.iter().any(|t| t["name"].as_str() == Some("bug"));
         assert!(has_bug, "Issue should have 'bug' label");
@@ -498,7 +521,7 @@ fn test_github_issue_get_shortcut() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_number = created["id_readable"]
+    let issue_number = created["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -563,7 +586,7 @@ fn test_github_issue_get_with_full_flag() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_number = created["id_readable"]
+    let issue_number = created["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -614,7 +637,7 @@ fn test_github_issue_comments() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_number = created["id_readable"]
+    let issue_number = created["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -643,15 +666,12 @@ fn test_github_issue_comments() {
         .stdout
         .clone();
 
-    let comments_str = String::from_utf8(comments_output).unwrap();
-    let comments: Value = serde_json::from_str(&comments_str).unwrap();
-    assert!(comments.is_array());
-    let comments_arr = comments.as_array().unwrap();
+    let comments_arr = parse_jsonl_bytes(&comments_output);
     assert!(!comments_arr.is_empty(), "Should have at least one comment");
 
     // Verify comment text
     let found = comments_arr.iter().any(|c| {
-        c["text"]
+        c["body"]
             .as_str()
             .is_some_and(|t| t.contains("test comment"))
     });
@@ -660,14 +680,14 @@ fn test_github_issue_comments() {
     // Verify comment structure
     let comment = &comments_arr[0];
     assert!(comment.get("id").is_some(), "Comment should have 'id'");
-    assert!(comment.get("text").is_some(), "Comment should have 'text'");
+    assert!(comment.get("body").is_some(), "Comment should have 'body'");
     assert!(
         comment.get("author").is_some(),
         "Comment should have 'author'"
     );
     assert!(
-        comment.get("created").is_some(),
-        "Comment should have 'created'"
+        comment.get("created_at").is_some(),
+        "Comment should have 'created_at'"
     );
 
     // Clean up
@@ -727,7 +747,7 @@ fn test_github_tags_create_and_delete() {
         .stdout
         .clone();
 
-    let tags: Vec<Value> = serde_json::from_str(&String::from_utf8(list_output).unwrap()).unwrap();
+    let tags = parse_jsonl_bytes(&list_output);
     assert!(
         tags.iter().any(|t| t["name"].as_str() == Some(&tag_name)),
         "Created tag should appear in list"
@@ -748,8 +768,7 @@ fn test_github_tags_create_and_delete() {
         .stdout
         .clone();
 
-    let tags2: Vec<Value> =
-        serde_json::from_str(&String::from_utf8(list_output2).unwrap()).unwrap();
+    let tags2 = parse_jsonl_bytes(&list_output2);
     assert!(
         !tags2.iter().any(|t| t["name"].as_str() == Some(&tag_name)),
         "Deleted tag should not appear in list"
@@ -797,7 +816,11 @@ fn test_github_tags_update() {
         .clone();
 
     let updated: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
-    assert_eq!(updated["color"]["background"].as_str().unwrap(), "#00ff00");
+    assert!(
+        updated["color"]
+            .as_str()
+            .is_some_and(|c| c.eq_ignore_ascii_case("#00ff00"))
+    );
 
     // Clean up
     track_github()
@@ -819,15 +842,10 @@ fn test_github_tags_list() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let json: Value = serde_json::from_str(&output_str).unwrap();
-
-    assert!(json.is_array(), "Tags list should be an array");
+    let tags = parse_jsonl_bytes(&output);
 
     // Verify tag structure if we have tags
-    if let Some(tags) = json.as_array()
-        && let Some(tag) = tags.first()
-    {
+    if let Some(tag) = tags.first() {
         assert!(tag.get("name").is_some(), "Tag should have 'name'");
     }
 }
@@ -870,7 +888,7 @@ fn test_github_issue_links_returns_empty() {
 
     let create_str = String::from_utf8(create_output).unwrap();
     let created: Value = serde_json::from_str(&create_str).unwrap();
-    let issue_number = created["id_readable"]
+    let issue_number = created["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -953,14 +971,14 @@ fn test_github_issue_link_subtask() {
 
     let parent: Value = serde_json::from_str(&String::from_utf8(create_parent).unwrap()).unwrap();
     let child: Value = serde_json::from_str(&String::from_utf8(create_child).unwrap()).unwrap();
-    let parent_number = parent["id_readable"]
+    let parent_number = parent["key"]
         .as_str()
         .unwrap()
         .split('#')
         .next_back()
         .unwrap()
         .to_string();
-    let child_number = child["id_readable"]
+    let child_number = child["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -1031,14 +1049,14 @@ fn test_github_issue_link_parent() {
 
     let parent: Value = serde_json::from_str(&String::from_utf8(create_parent).unwrap()).unwrap();
     let child: Value = serde_json::from_str(&String::from_utf8(create_child).unwrap()).unwrap();
-    let parent_number = parent["id_readable"]
+    let parent_number = parent["key"]
         .as_str()
         .unwrap()
         .split('#')
         .next_back()
         .unwrap()
         .to_string();
-    let child_number = child["id_readable"]
+    let child_number = child["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -1123,7 +1141,7 @@ fn test_github_wiki_article_commands() {
     // slugify: lowercase, non-alphanumeric → '-', collapse hyphens
     let slug = format!("integration-test-wiki-page-{}", ts);
 
-    // article list should succeed (GitHub Wiki is now supported)
+    // article list should succeed (GitHub Wiki is now supported; emits 0+ JSONL lines)
     let list_output = track_github_json()
         .args(["article", "list"])
         .assert()
@@ -1131,9 +1149,7 @@ fn test_github_wiki_article_commands() {
         .get_output()
         .stdout
         .clone();
-    let list_json: serde_json::Value =
-        serde_json::from_slice(&list_output).expect("article list should return valid JSON");
-    assert!(list_json.is_array(), "article list should return an array");
+    let _list_items = parse_jsonl_bytes(&list_output);
 
     // article create should succeed via GitHub Wiki backend
     let create_output = track_github_json()
@@ -1210,7 +1226,7 @@ fn test_github_create_issue_with_parent() {
         .clone();
 
     let parent: Value = serde_json::from_str(&String::from_utf8(parent_output).unwrap()).unwrap();
-    let parent_number = parent["id_readable"]
+    let parent_number = parent["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -1237,7 +1253,7 @@ fn test_github_create_issue_with_parent() {
         .clone();
 
     let child: Value = serde_json::from_str(&String::from_utf8(child_output).unwrap()).unwrap();
-    let child_number = child["id_readable"]
+    let child_number = child["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -1295,14 +1311,14 @@ fn test_github_update_issue_with_parent() {
 
     let parent: Value = serde_json::from_str(&String::from_utf8(parent_output).unwrap()).unwrap();
     let child: Value = serde_json::from_str(&String::from_utf8(child_output).unwrap()).unwrap();
-    let parent_number = parent["id_readable"]
+    let parent_number = parent["key"]
         .as_str()
         .unwrap()
         .split('#')
         .next_back()
         .unwrap()
         .to_string();
-    let child_number = child["id_readable"]
+    let child_number = child["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -1358,30 +1374,24 @@ fn test_github_issue_structure() {
     let create_str = String::from_utf8(create_output).unwrap();
     let issue: Value = serde_json::from_str(&create_str).unwrap();
 
-    // Verify the structure matches tracker-core Issue
+    // Verify the structure matches v3 WorkItem
     assert!(issue.get("id").is_some(), "Issue should have 'id'");
-    assert!(
-        issue.get("id_readable").is_some(),
-        "Issue should have 'id_readable'"
-    );
-    assert!(
-        issue.get("summary").is_some(),
-        "Issue should have 'summary'"
-    );
+    assert!(issue.get("key").is_some(), "Issue should have 'key'");
+    assert!(issue.get("title").is_some(), "Issue should have 'title'");
     assert!(
         issue.get("project").is_some(),
         "Issue should have 'project'"
     );
     assert!(
-        issue.get("created").is_some(),
-        "Issue should have 'created'"
+        issue.get("created_at").is_some(),
+        "Issue should have 'created_at'"
     );
     assert!(
-        issue.get("updated").is_some(),
-        "Issue should have 'updated'"
+        issue.get("updated_at").is_some(),
+        "Issue should have 'updated_at'"
     );
 
-    let issue_number = issue["id_readable"]
+    let issue_number = issue["key"]
         .as_str()
         .unwrap()
         .split('#')
@@ -1409,17 +1419,13 @@ fn test_github_project_structure() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-    let projects: Value = serde_json::from_str(&output_str).unwrap();
+    let projects = parse_jsonl_bytes(&output);
 
-    // Verify the structure matches tracker-core Project
-    if let Some(project) = projects.as_array().and_then(|p| p.first()) {
+    // Verify the structure matches v3 Project
+    if let Some(project) = projects.first() {
         assert!(project.get("id").is_some(), "Project should have 'id'");
         assert!(project.get("name").is_some(), "Project should have 'name'");
-        assert!(
-            project.get("short_name").is_some(),
-            "Project should have 'short_name'"
-        );
+        assert!(project.get("key").is_some(), "Project should have 'key'");
     }
 }
 
@@ -1434,7 +1440,7 @@ fn test_github_cli_aliases() {
 
     // Test -b gh alias
     let mut cmd = track();
-    cmd.args(["-b", "gh", "-o", "json", "--config"])
+    cmd.args(["-b", "gh", "-o", "jsonl", "--config"])
         .arg(live_config_path())
         .args(["p", "ls"]) // project list aliases
         .timeout(Duration::from_secs(30))
@@ -1468,14 +1474,11 @@ fn test_github_json_output_parseable() {
         .stdout
         .clone();
 
-    let output_str = String::from_utf8(output).unwrap();
-
-    // Should be valid JSON
-    let parsed: Result<Value, _> = serde_json::from_str(&output_str);
+    // Should be valid JSONL (1 JSON object per line)
+    let projects = parse_jsonl_bytes(&output);
     assert!(
-        parsed.is_ok(),
-        "Output should be valid JSON: {}",
-        output_str
+        !projects.is_empty(),
+        "Expected at least one project line in JSONL output"
     );
 }
 
@@ -1578,7 +1581,7 @@ fn test_github_pagination_hint_on_full_page() {
 
     let dir = temp_dir();
     let cfg = write_github_mock_config(&dir, port);
-    let output = track_in(&dir)
+    let default_output = track_in(&dir)
         .args(["-b", "github", "--config"])
         .arg(&cfg)
         .args(["issue", "search", "is:open", "--limit", "2"])
@@ -1588,11 +1591,35 @@ fn test_github_pagination_hint_on_full_page() {
         .get_output()
         .clone();
 
-    let stderr = String::from_utf8(output.stderr).unwrap();
+    let default_stdout = String::from_utf8(default_output.stdout).unwrap();
     assert!(
-        stderr.contains("results shown"),
-        "Should show pagination hint on full page, got stderr: {}",
-        stderr
+        default_stdout.contains("# key\tstage\tstatus\tpriority\tassignee\ttitle"),
+        "Default compact text output should include TSV header, got:\n{default_stdout}"
+    );
+    assert!(
+        default_stdout.contains("# 2 shown of 10; more may exist:"),
+        "Default compact text output should include pagination footer on stdout, got:\n{default_stdout}"
+    );
+
+    let text_output = track_in(&dir)
+        .args(["-o", "text", "-b", "github", "--config"])
+        .arg(&cfg)
+        .args(["issue", "search", "is:open", "--limit", "2"])
+        .timeout(Duration::from_secs(5))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let text_stdout = String::from_utf8(text_output.stdout).unwrap();
+    let stderr = String::from_utf8(text_output.stderr).unwrap();
+    assert_eq!(
+        text_stdout, default_stdout,
+        "Explicit -o text must match default compact text output"
+    );
+    assert!(
+        stderr.is_empty(),
+        "Pagination footer belongs on stdout in -o text mode, got stderr: {stderr}"
     );
 }
 
@@ -1622,11 +1649,19 @@ fn test_github_no_hint_on_partial_page() {
         .get_output()
         .clone();
 
+    let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
-        !stderr.contains("results shown"),
-        "Should NOT show pagination hint on partial page, got stderr: {}",
-        stderr
+        stdout.contains("# 2 shown, complete"),
+        "Partial page should show complete footer on stdout, got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("more may exist"),
+        "Partial page should NOT show 'more may exist', got:\n{stdout}"
+    );
+    assert!(
+        stderr.is_empty(),
+        "Partial page should keep stderr empty, got: {stderr}"
     );
 }
 
@@ -1660,9 +1695,7 @@ fn test_github_strict_validation_refuses_what_github_would_drop() {
         ])
         .assert()
         .code(5)
-        .stderr(predicate::str::contains(
-            "Field 'Labels' cannot be set with --field on this backend",
-        ));
+        .stderr(predicate::str::contains("Use --tag"));
 }
 
 #[test]
@@ -1680,4 +1713,301 @@ fn test_github_strict_validation_takes_the_state_shorthand() {
         .success()
         .stderr(predicate::str::contains("Unknown field").not())
         .stderr(predicate::str::contains("Invalid value").not());
+}
+
+const TEST_REPO: &str = r#"{"id":1,"name":"repo","full_name":"test/repo"}"#;
+
+#[test]
+fn github_schema_keeps_v2_fields_and_explains_dedicated_options() {
+    let dir = temp_dir();
+    let server = MockHttp::json(TEST_REPO);
+    let result = track_github_at(&dir, server.port())
+        .args(["-o", "jsonl", "p", "f", "test/repo"])
+        .assert()
+        .success();
+    let schema: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    for (name, flag) in [
+        ("Assignee", "--assignee"),
+        ("Labels", "--tag"),
+        ("Milestone", "--milestone"),
+    ] {
+        let field = schema["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == name)
+            .unwrap();
+        assert!(field["read_only_hint"].as_str().unwrap().contains(flag));
+    }
+}
+
+#[test]
+fn github_fields_use_typed_create_and_combined_patch() {
+    use common::http::Response;
+    use serde_json::json;
+    let dir = temp_dir();
+    let server = MockHttp::start(8, |req| {
+        if req.path() == "/repos/test/repo" {
+            return Response::ok(TEST_REPO);
+        }
+        let mut item = mock_github_issue_json(42, "Test");
+        if req.method == "PATCH" {
+            item["state"] = json!("closed");
+            item["state_reason"] = json!("completed");
+        }
+        Response::ok(item.to_string())
+    });
+    track_github_at(&dir, server.port())
+        .args([
+            "i",
+            "new",
+            "-p",
+            "test/repo",
+            "-s",
+            "Test",
+            "-f",
+            "Stage=Develop",
+            "-f",
+            "Assignee=alice",
+            "--validate",
+        ])
+        .assert()
+        .success()
+        .stderr("");
+    track_github_at(&dir, server.port())
+        .args([
+            "i",
+            "u",
+            "42",
+            "-f",
+            "State=done",
+            "-f",
+            "Assignee=",
+            "--title",
+            "Test",
+            "--validate",
+        ])
+        .assert()
+        .success()
+        .stderr("");
+    let writes: Vec<_> = server
+        .requests()
+        .iter()
+        .filter(|r| r.method != "GET")
+        .map(|r| (r.method.clone(), r.body_json()))
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            (
+                "POST".to_string(),
+                json!({"title":"Test","assignees":["alice"]})
+            ),
+            (
+                "PATCH".to_string(),
+                json!({"title":"Test","state":"closed","state_reason":"completed","assignees":[]})
+            ),
+        ]
+    );
+}
+
+#[test]
+fn github_shortcuts_accept_explicit_workflow_fields_and_close_reasons() {
+    use common::http::Response;
+    let dir = temp_dir();
+    let server = MockHttp::start(10, |req| {
+        let mut issue = mock_github_issue_json(42, "Test");
+        if req.method == "PATCH" {
+            let input = req.body_json();
+            issue["state"] = input["state"].clone();
+            issue["state_reason"] = input["state_reason"].clone();
+        }
+        Response::ok(issue.to_string())
+    });
+    for (cmd, field, name) in [
+        ("start", "Status", "Develop"),
+        ("done", "Stage", "not planned"),
+        ("start", "State", "reopened"),
+    ] {
+        track_github_at(&dir, server.port())
+            .args(["i", cmd, "42", "--field", field, "--state", name])
+            .assert()
+            .success()
+            .stderr("");
+    }
+    let writes: Vec<_> = server
+        .requests()
+        .iter()
+        .filter(|r| r.method == "PATCH")
+        .map(|r| r.body_json())
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            serde_json::json!({"state":"open"}),
+            serde_json::json!({"state":"closed","state_reason":"not_planned"}),
+            serde_json::json!({"state":"open"}),
+        ]
+    );
+}
+
+#[test]
+fn github_rejected_combined_edits_never_close_the_issue() {
+    use common::http::Response;
+    let dir = temp_dir();
+    let server = MockHttp::start(12, |req| {
+        if req.path().ends_with("/milestones") {
+            return Response::ok("[]");
+        }
+        Response::ok(mock_github_issue_json(42, "Test").to_string())
+    });
+    for extra in [
+        ["--milestone", "missing"],
+        ["--expected-version", "stale"],
+        ["--parent", "another/repo#42"],
+    ] {
+        track_github_at(&dir, server.port())
+            .args(["i", "u", "42", "--state", "closed", "--title", "Test"])
+            .args(extra)
+            .assert()
+            .code(5);
+    }
+    assert!(server.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn github_rejects_ignored_or_conflicting_fields_before_writes() {
+    let dir = temp_dir();
+    let server = MockHttp::json(TEST_REPO);
+    for flags in [
+        &["--priority", "High"][..],
+        &["--kind", "Bug"],
+        &["-f", "Status=Done", "--state", "Open"],
+        &["-f", "Assignee=alice", "--assignee", "bob"],
+        &["--assignee", "", "--assignee", "bob"],
+        &["-f", "Assignee=alice", "-f", "Assignee=0"],
+        &["-f", "Milestone=next"],
+    ] {
+        track_github_at(&dir, server.port())
+            .args([
+                "i",
+                "new",
+                "-p",
+                "test/repo",
+                "-s",
+                "Test",
+                "--dry-run",
+                "--validate",
+            ])
+            .args(flags)
+            .assert()
+            .code(5);
+    }
+}
+
+#[test]
+fn github_checks_parent_and_initial_state_before_creating() {
+    let dir = temp_dir();
+    let server = MockHttp::json(TEST_REPO);
+    for args in [["--parent", "other/repo#1"], ["--state", "unknown"]] {
+        track_github_at(&dir, server.port())
+            .args(["i", "new", "-p", "test/repo", "-s", "Test", "--no-validate"])
+            .args(args)
+            .assert()
+            .code(5);
+    }
+    assert!(server.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn github_resume_recovers_failed_close_and_parent_link_without_recreating() {
+    use common::http::Response;
+    use serde_json::json;
+    let dir = temp_dir();
+    let journal = dir.join("resume.json");
+    let path = journal.clone();
+    let mut closed = false;
+    let mut linked = false;
+    let server = MockHttp::start(20, move |req| {
+        if req.path() == "/repos/test/repo" {
+            return Response::ok(TEST_REPO);
+        }
+        let mut issue = mock_github_issue_json(42, "Test");
+        if req.method == "PATCH" {
+            let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["pending_create"], json!([0, "test/repo#42"]));
+            closed = true;
+            return Response::status(422, r#"{"message":"ambiguous close"}"#);
+        }
+        if req.path().ends_with("/sub_issues") {
+            assert_eq!(req.body_json()["sub_issue_id"], 1042);
+            linked = true;
+            return Response::status(422, r#"{"message":"ambiguous link"}"#);
+        }
+        if closed {
+            issue["state"] = json!("closed");
+            issue["state_reason"] = json!("completed");
+        }
+        if linked {
+            issue["parent_issue_url"] = json!("https://api.github.com/repos/test/repo/issues/7");
+        }
+        Response::ok(issue.to_string())
+    });
+    let plan = json!({"version":3,"operations":[{"op":"create_item","project":"test/repo","title":"Test","status":"closed","parent_key":"test/repo#7"}]});
+    for code in [6, 6, 0, 0] {
+        let output = track_github_at(&dir, server.port())
+            .args(["-o", "jsonl", "apply", "-", "--resume"])
+            .arg(&journal)
+            .write_stdin(plan.to_string())
+            .assert()
+            .code(code);
+        let result: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(result["results"][0]["key"], "test/repo#42");
+    }
+    let writes: Vec<_> = server
+        .requests()
+        .iter()
+        .filter(|r| r.method != "GET")
+        .map(|r| format!("{} {}", r.method, r.path()))
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            "POST /repos/test/repo/issues",
+            "PATCH /repos/test/repo/issues/42",
+            "POST /repos/test/repo/issues/7/sub_issues"
+        ]
+    );
+}
+
+#[test]
+fn github_repeated_named_assignees_keep_all_users_and_trim_values() {
+    use common::http::Response;
+    let dir = temp_dir();
+    let server = MockHttp::start(14, |req| {
+        if req.path() == "/repos/test/repo" {
+            return Response::ok(TEST_REPO);
+        }
+        Response::ok(mock_github_issue_json(42, "Test").to_string())
+    });
+    for flags in [
+        &["-f", "Assignee= alex ", "-f", "assignee=bob "][..],
+        &["--assignee", "alex", "--assignee", "bob"],
+    ] {
+        track_github_at(&dir, server.port())
+            .args(["i", "u", "42"])
+            .args(flags)
+            .assert()
+            .success();
+    }
+    let requests = server.requests();
+    let mutations: Vec<_> = requests
+        .iter()
+        .filter(|r| r.method == "PATCH")
+        .map(|r| r.body_json())
+        .collect();
+    assert_eq!(
+        mutations,
+        vec![serde_json::json!({"assignees":["alex","bob"]}); 2]
+    );
 }

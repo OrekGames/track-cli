@@ -6,10 +6,10 @@
 //! `docs/design/agent-integrations.md`). A tool without a documented
 //! mechanism gets nothing for it rather than a guess.
 
-use crate::cli::{AgentCommands, AgentScope, AgentTool, HookAgent, OutputFormat};
+use crate::cli::{AgentCommands, AgentScope, AgentTool, HookAgent};
 use crate::config::{env_path, home_dir};
 use crate::fsutil;
-use crate::output::{OUTPUT_ENV, OUTPUT_ENV_VALUE, output_json};
+use crate::output::Presenter;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
 use indexmap::IndexMap;
@@ -112,7 +112,7 @@ const PROJECT_INSTRUCTIONS: &str = "\
 This project's issues are managed with the `track` CLI.
 
 - Before reading or changing issues, run `track prime`. It prints this project's state names, required fields, valid values and users. Use those; do not guess them.
-- Add `-o agent` for compact output, or `-o json` to parse.
+- Output defaults to compact plain text (`-o text`); add `-o jsonl` (optionally with `--select`) for newline-delimited JSON.
 - A failed command prints `Code:` and often `Hint:`; follow the hint.
 - `track guide` lists reference topics, such as this backend's query syntax.";
 
@@ -123,7 +123,7 @@ const USER_INSTRUCTIONS: &str = "\
 In a project with a `.track.toml`, issues are managed with the `track` CLI.
 
 - Before reading or changing issues there, run `track prime`. It prints the project's state names, required fields, valid values and users. Use those; do not guess them.
-- Add `-o agent` for compact output, or `-o json` to parse.
+- Output defaults to compact plain text (`-o text`); add `-o jsonl` (optionally with `--select`) for newline-delimited JSON.
 - A failed command prints `Code:` and often `Hint:`; follow the hint.
 - `track guide` lists reference topics, such as the backend's query syntax.";
 
@@ -331,21 +331,6 @@ impl Roots {
             style,
             command: hook_command(agent),
         })
-    }
-
-    /// The config file that sets environment variables for the tool's
-    /// shell commands, where one exists (Codex only; Claude Code's hook sets
-    /// it itself and Cursor's hook returns it).
-    fn env_file(&self, tool: AgentTool) -> Option<PathBuf> {
-        match (tool, self.scope) {
-            (AgentTool::Codex, AgentScope::User) => {
-                Some(codex_home(&self.home).join("config.toml"))
-            }
-            (AgentTool::Codex, AgentScope::Project) => {
-                Some(under(&self.project, ".codex/config.toml"))
-            }
-            _ => None,
-        }
     }
 
     /// Files that carry the instructions block for this tool in this scope.
@@ -839,63 +824,6 @@ fn is_blank(text: &str) -> bool {
 }
 
 // ============================================================================
-// Codex config.toml
-// ============================================================================
-
-/// `text` with `[shell_environment_policy] set.TRACK_OUTPUT = "agent"`
-/// present (`install`) or absent. A value the user chose is theirs to keep.
-fn edit_codex_env(text: &str, install: bool) -> Result<String> {
-    use toml_edit::{DocumentMut, Item, Table, value};
-    if !install && !text.contains(OUTPUT_ENV) {
-        return Ok(text.to_string());
-    }
-    let mut doc: DocumentMut = text.parse().context("the file is not valid TOML")?;
-    if install {
-        if !doc.contains_key("shell_environment_policy") {
-            doc.insert("shell_environment_policy", Item::Table(Table::new()));
-        }
-        let policy = doc["shell_environment_policy"]
-            .as_table_like_mut()
-            .ok_or_else(|| anyhow!("`shell_environment_policy` is not a table"))?;
-        if !policy.contains_key("set") {
-            policy.insert("set", Item::Table(Table::new()));
-        }
-        let set = policy
-            .get_mut("set")
-            .and_then(Item::as_table_like_mut)
-            .ok_or_else(|| anyhow!("`shell_environment_policy.set` is not a table"))?;
-        if !set.contains_key(OUTPUT_ENV) {
-            set.insert(OUTPUT_ENV, value(OUTPUT_ENV_VALUE));
-        }
-    } else if let Some(policy) = doc
-        .get_mut("shell_environment_policy")
-        .and_then(Item::as_table_like_mut)
-    {
-        if let Some(set) = policy.get_mut("set").and_then(Item::as_table_like_mut)
-            && set.get(OUTPUT_ENV).and_then(Item::as_str) == Some(OUTPUT_ENV_VALUE)
-        {
-            set.remove(OUTPUT_ENV);
-            if set.is_empty() {
-                policy.remove("set");
-            }
-        }
-        if policy.is_empty() {
-            doc.remove("shell_environment_policy");
-        }
-    }
-    Ok(doc.to_string())
-}
-
-fn codex_env_is_set(text: &str) -> bool {
-    text.parse::<toml_edit::DocumentMut>().is_ok_and(|doc| {
-        doc.get("shell_environment_policy")
-            .and_then(|policy| policy.get("set"))
-            .and_then(|set| set.get(OUTPUT_ENV))
-            .is_some()
-    })
-}
-
-// ============================================================================
 // Instruction blocks (Markdown)
 // ============================================================================
 
@@ -954,7 +882,6 @@ fn edit_block_at(text: &str, existing: Option<(usize, usize)>, block: Option<Str
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Artifact {
     Hook,
-    Env,
     Instructions,
 }
 
@@ -963,7 +890,6 @@ impl Artifact {
     fn removed_label(self) -> &'static str {
         match self {
             Artifact::Hook => "session hook in",
-            Artifact::Env => "environment setting in",
             Artifact::Instructions => "instructions block in",
         }
     }
@@ -976,10 +902,10 @@ struct FileEdit {
     change: Result<Change>,
 }
 
-/// Add (`install`) or remove a tool's session hook, environment setting and
-/// instruction blocks. Each file is edited on its own, so one that cannot
-/// be (a settings file with comments, say) is left as it was and reported
-/// while the rest still go ahead. Files in `keep` are not touched.
+/// Add (`install`) or remove a tool's session hook and instruction blocks.
+/// Each file is edited on its own, so one that cannot be (a settings file with
+/// comments, say) is left as it was and reported while the rest still go ahead.
+/// Files in `keep` are not touched.
 fn sync_tool(roots: &Roots, tool: AgentTool, install: bool, keep: &[PathBuf]) -> Vec<FileEdit> {
     let mut edits = Vec::new();
     if let Some(target) = roots.hook_target(tool) {
@@ -992,19 +918,6 @@ fn sync_tool(roots: &Roots, tool: AgentTool, install: bool, keep: &[PathBuf]) ->
         edits.push(FileEdit {
             artifact: Artifact::Hook,
             path: target.path,
-            change,
-        });
-    }
-    if let Some(path) = roots.env_file(tool) {
-        let change = update_file(
-            &path,
-            install,
-            |text| edit_codex_env(text, install),
-            is_blank,
-        );
-        edits.push(FileEdit {
-            artifact: Artifact::Env,
-            path,
             change,
         });
     }
@@ -1065,8 +978,6 @@ struct ToolReport {
     skill: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_hook: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    environment: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     instructions: Vec<String>,
     /// What could not be set up for this tool, one entry per file.
@@ -1089,16 +1000,16 @@ fn scope_name(scope: AgentScope) -> &'static str {
     }
 }
 
-pub fn handle_agent(action: &AgentCommands, format: OutputFormat) -> Result<()> {
+pub fn handle_agent(action: &AgentCommands, presenter: &Presenter<'_>) -> Result<()> {
     match action {
         AgentCommands::Install {
             scope,
             tools,
             skills_only,
             hooks_only,
-        } => install(*scope, tools, !*hooks_only, !*skills_only, format),
-        AgentCommands::Uninstall { scope, tools } => uninstall(*scope, tools, format),
-        AgentCommands::Status => status(format),
+        } => install(*scope, tools, !*hooks_only, !*skills_only, presenter),
+        AgentCommands::Uninstall { scope, tools } => uninstall(*scope, tools, presenter),
+        AgentCommands::Status => status(presenter),
     }
 }
 
@@ -1107,7 +1018,7 @@ fn install(
     tools: &[AgentTool],
     skills: bool,
     hooks: bool,
-    format: OutputFormat,
+    presenter: &Presenter<'_>,
 ) -> Result<()> {
     let roots = Roots::new(scope)?;
     let tools = selected(tools);
@@ -1151,7 +1062,6 @@ fn install(
                 match (edit.artifact, edit.change) {
                     (_, Err(err)) => report.errors.push(format!("{err:#}")),
                     (Artifact::Hook, Ok(_)) => report.session_hook = Some(path),
-                    (Artifact::Env, Ok(_)) => report.environment = Some(path),
                     (Artifact::Instructions, Ok(Change::Absent)) => {}
                     (Artifact::Instructions, Ok(_)) => report.instructions.push(path),
                 }
@@ -1196,42 +1106,37 @@ fn install(
         tools: reports,
         notes,
     };
-    match format {
-        OutputFormat::Json => output_json(&report)?,
-        OutputFormat::Text => {
-            use colored::Colorize;
-            for tool in &report.tools {
-                let nothing = tool.skill.is_none()
-                    && tool.session_hook.is_none()
-                    && tool.environment.is_none()
-                    && tool.instructions.is_empty()
-                    && tool.errors.is_empty();
-                if nothing {
-                    continue;
-                }
-                println!("{}:", tool.tool.bold());
-                if let Some(path) = &tool.skill {
-                    println!("  {} skill: {path}", "Installed".green());
-                }
-                if let Some(path) = &tool.session_hook {
-                    println!("  {} session hook: {path}", "Installed".green());
-                }
-                if let Some(path) = &tool.environment {
-                    println!(
-                        "  {} {OUTPUT_ENV}={OUTPUT_ENV_VALUE}: {path}",
-                        "Set".green()
-                    );
-                }
-                for path in &tool.instructions {
-                    println!("  {} instructions: {path}", "Updated".green());
-                }
-                for error in &tool.errors {
-                    println!("  {} {error}", "Not set up:".red());
-                }
+    if presenter.is_json() {
+        presenter.render_json(&report)?;
+    } else {
+        let mut out = String::new();
+        for tool in &report.tools {
+            let nothing = tool.skill.is_none()
+                && tool.session_hook.is_none()
+                && tool.instructions.is_empty()
+                && tool.errors.is_empty();
+            if nothing {
+                continue;
             }
-            for note in &report.notes {
-                println!("{} {note}", "Note:".yellow());
+            out.push_str(&format!("{}:\n", tool.tool));
+            if let Some(path) = &tool.skill {
+                out.push_str(&format!("  Installed skill: {path}\n"));
             }
+            if let Some(path) = &tool.session_hook {
+                out.push_str(&format!("  Installed session hook: {path}\n"));
+            }
+            for path in &tool.instructions {
+                out.push_str(&format!("  Updated instructions: {path}\n"));
+            }
+            for error in &tool.errors {
+                out.push_str(&format!("  Not set up: {error}\n"));
+            }
+        }
+        for note in &report.notes {
+            out.push_str(&format!("Note: {note}\n"));
+        }
+        if !out.is_empty() {
+            presenter.render_text(&out)?;
         }
     }
     if !failed.is_empty() {
@@ -1240,7 +1145,7 @@ fn install(
     Ok(())
 }
 
-fn uninstall(scope: AgentScope, tools: &[AgentTool], format: OutputFormat) -> Result<()> {
+fn uninstall(scope: AgentScope, tools: &[AgentTool], presenter: &Presenter<'_>) -> Result<()> {
     let roots = Roots::new(scope)?;
     let tools = selected(tools);
     let mut removed: Vec<String> = Vec::new();
@@ -1347,34 +1252,38 @@ fn uninstall(scope: AgentScope, tools: &[AgentTool], format: OutputFormat) -> Re
         prune_empty_folders(&roots.project, &visited);
     }
 
-    match format {
-        OutputFormat::Json => output_json(&serde_json::json!({
+    if presenter.is_json() {
+        presenter.render_json(&serde_json::json!({
             "success": failed.is_empty(),
             "scope": scope_name(scope),
             "removed": removed,
             "kept": kept,
-        }))?,
-        OutputFormat::Text => {
-            if removed.is_empty() && kept.is_empty() {
-                println!("Nothing to remove for the {} scope.", scope_name(scope));
-            }
-            for item in &removed {
-                println!("Removed {item}");
-            }
-            for item in &kept {
-                println!("Kept {item}");
-            }
-            if !kept.is_empty() {
-                println!(
-                    "To remove what was kept, name those tools in --tools too, or run `track agent uninstall{}` without --tools.",
-                    if scope == AgentScope::Project {
-                        " --scope project"
-                    } else {
-                        ""
-                    }
-                );
-            }
+        }))?;
+    } else {
+        let mut out = String::new();
+        if removed.is_empty() && kept.is_empty() {
+            out.push_str(&format!(
+                "Nothing to remove for the {} scope.\n",
+                scope_name(scope)
+            ));
         }
+        for item in &removed {
+            out.push_str(&format!("Removed {item}\n"));
+        }
+        for item in &kept {
+            out.push_str(&format!("Kept {item}\n"));
+        }
+        if !kept.is_empty() {
+            out.push_str(&format!(
+                "To remove what was kept, name those tools in --tools too, or run `track agent uninstall{}` without --tools.\n",
+                if scope == AgentScope::Project {
+                    " --scope project"
+                } else {
+                    ""
+                }
+            ));
+        }
+        presenter.render_text(&out)?;
     }
     if !failed.is_empty() {
         return Err(not_every_tool("removed", &failed, tools.len()));
@@ -1407,8 +1316,6 @@ struct ToolStatus {
     session_hook: &'static str,
     /// `installed`, `missing`, or `not available`
     instructions: &'static str,
-    /// `set`, `missing`, `from hook`, or `not available`
-    environment: &'static str,
 }
 
 #[derive(Serialize)]
@@ -1436,23 +1343,11 @@ fn scope_status(scope: AgentScope) -> Result<ScopeStatus> {
                         .is_ok_and(|text| text.contains(BLOCK_START)),
                 ),
             };
-            let environment = match tool {
-                AgentTool::Codex => roots.env_file(tool).map_or("missing", |path| {
-                    if std::fs::read_to_string(path).is_ok_and(|text| codex_env_is_set(&text)) {
-                        "set"
-                    } else {
-                        "missing"
-                    }
-                }),
-                AgentTool::Claude | AgentTool::Cursor => "from hook",
-                _ => "not available",
-            };
             ToolStatus {
                 tool: tool_label(tool),
                 skill,
                 session_hook,
                 instructions,
-                environment,
             }
         })
         .collect();
@@ -1462,32 +1357,29 @@ fn scope_status(scope: AgentScope) -> Result<ScopeStatus> {
     })
 }
 
-fn status(format: OutputFormat) -> Result<()> {
+fn status(presenter: &Presenter<'_>) -> Result<()> {
     let scopes = vec![
         scope_status(AgentScope::User)?,
         scope_status(AgentScope::Project)?,
     ];
-    match format {
-        OutputFormat::Json => output_json(&serde_json::json!({ "scopes": scopes }))?,
-        OutputFormat::Text => {
-            for scope in &scopes {
-                println!("{} scope:", scope.scope);
-                println!(
-                    "  {:<13} {:<14} {:<14} {:<14} environment",
-                    "tool", "skill", "session hook", "instructions"
-                );
-                for tool in &scope.tools {
-                    println!(
-                        "  {:<13} {:<14} {:<14} {:<14} {}",
-                        tool.tool,
-                        tool.skill,
-                        tool.session_hook,
-                        tool.instructions,
-                        tool.environment
-                    );
-                }
+    if presenter.is_json() {
+        presenter.render_json(&serde_json::json!({ "scopes": scopes }))?;
+    } else {
+        let mut out = String::new();
+        for scope in &scopes {
+            out.push_str(&format!("{} scope:\n", scope.scope));
+            out.push_str(&format!(
+                "  {:<13} {:<14} {:<14} instructions\n",
+                "tool", "skill", "session hook"
+            ));
+            for tool in &scope.tools {
+                out.push_str(&format!(
+                    "  {:<13} {:<14} {:<14} {}\n",
+                    tool.tool, tool.skill, tool.session_hook, tool.instructions
+                ));
             }
         }
+        presenter.render_text(&out)?;
     }
     Ok(())
 }
@@ -1495,7 +1387,7 @@ fn status(format: OutputFormat) -> Result<()> {
 /// `track guide [topic]`: the references the skill points to, from the
 /// binary itself, so they match the version in use and reach agents whose
 /// tool does not load skills.
-pub fn handle_guide(topic: Option<&str>, format: OutputFormat) -> Result<()> {
+pub fn handle_guide(topic: Option<&str>, presenter: &Presenter<'_>) -> Result<()> {
     let topics: Vec<(&str, &str)> = SKILL_FILES
         .iter()
         .filter_map(|(path, content)| {
@@ -1513,21 +1405,21 @@ pub fn handle_guide(topic: Option<&str>, format: OutputFormat) -> Result<()> {
     };
 
     let Some(topic) = topic else {
-        match format {
-            OutputFormat::Json => output_json(
+        if presenter.is_json() {
+            presenter.render_json(
                 &topics
                     .iter()
                     .map(|(name, content)| {
                         serde_json::json!({"topic": name, "read_when": purpose(content)})
                     })
                     .collect::<Vec<_>>(),
-            )?,
-            OutputFormat::Text => {
-                println!("Topics (track guide <topic>):");
-                for (name, content) in &topics {
-                    println!("  {name}: {}", purpose(content));
-                }
+            )?;
+        } else {
+            let mut out = String::from("Topics (track guide <topic>):\n");
+            for (name, content) in &topics {
+                out.push_str(&format!("  {name}: {}\n", purpose(content)));
             }
+            presenter.render_text(&out)?;
         }
         return Ok(());
     };
@@ -1541,9 +1433,10 @@ pub fn handle_guide(topic: Option<&str>, format: OutputFormat) -> Result<()> {
         )
         .into());
     };
-    match format {
-        OutputFormat::Json => output_json(&serde_json::json!({"topic": name, "text": content}))?,
-        OutputFormat::Text => print!("{content}"),
+    if presenter.is_json() {
+        presenter.render_json(&serde_json::json!({"topic": name, "text": content}))?;
+    } else {
+        print!("{content}");
     }
     Ok(())
 }
@@ -1659,11 +1552,6 @@ mod tests {
                 .command,
             "track prime --hook=gemini"
         );
-        // The value the installers set is the one `-o` reads.
-        assert!(matches!(
-            <crate::cli::CliFormat as ValueEnum>::from_str(OUTPUT_ENV_VALUE, true),
-            Ok(crate::cli::CliFormat::Agent)
-        ));
     }
 
     #[test]
@@ -1675,7 +1563,6 @@ mod tests {
         assert_eq!(handler["type"], "command");
         assert_eq!(handler["timeout"], 10);
         assert!(json["hooks"]["SessionStart"][0].get("matcher").is_none());
-        // The hook sets the output format now; settings carry no env.
         assert!(json.get("env").is_none());
     }
 
@@ -1807,16 +1694,16 @@ mod tests {
         let t = roots(AgentScope::User)
             .hook_target(AgentTool::Claude)
             .unwrap();
-        let old = r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "track prime --hook", "timeout": 10}]}]}, "env": {"TRACK_OUTPUT": "agent"}}"#;
+        let old = r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "track prime --hook", "timeout": 10}]}]}, "env": {"CUSTOM_VAR": "keep"}}"#;
         let out = edit_hook_file(old, &t.style, &t.command, true).unwrap();
         let json: serde_json::Value = serde_json::from_str(&out).unwrap();
         let list = json["hooks"]["SessionStart"].as_array().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["hooks"][0]["command"], "track prime --hook=claude");
         // `env` is the user's: the installer never wrote it, so it stays.
-        assert_eq!(json["env"]["TRACK_OUTPUT"], "agent");
+        assert_eq!(json["env"]["CUSTOM_VAR"], "keep");
         let removed = edit_hook_file(&out, &t.style, &t.command, false).unwrap();
-        assert!(removed.contains("\"TRACK_OUTPUT\": \"agent\""), "{removed}");
+        assert!(removed.contains("\"CUSTOM_VAR\": \"keep\""), "{removed}");
     }
 
     #[test]
@@ -1844,7 +1731,6 @@ mod tests {
             edit_hook_file(commented, &t.style, &t.command, false).unwrap(),
             commented
         );
-        assert_eq!(edit_codex_env("not = [toml", false).unwrap(), "not = [toml");
     }
 
     #[test]
@@ -1953,28 +1839,6 @@ mod tests {
                 .other_readers(AgentTool::value_variants(), reads)
                 .is_empty()
         );
-    }
-
-    #[test]
-    fn codex_env_is_added_kept_and_removed() {
-        let before = "model = \"x\"\n";
-        let after = edit_codex_env(before, true).unwrap();
-        assert!(after.starts_with("model = \"x\"\n"));
-        assert!(codex_env_is_set(&after));
-        let doc: toml::Value = toml::from_str(&after).unwrap();
-        assert_eq!(
-            doc["shell_environment_policy"]["set"]["TRACK_OUTPUT"].as_str(),
-            Some("agent")
-        );
-        assert_eq!(edit_codex_env(&after, true).unwrap(), after);
-        assert_eq!(edit_codex_env(&after, false).unwrap(), before);
-
-        // A value the user set, and the user's other settings, stay.
-        let theirs =
-            "[shell_environment_policy]\ninherit = \"core\"\nset = { TRACK_OUTPUT = \"json\" }\n";
-        assert_eq!(edit_codex_env(theirs, true).unwrap(), theirs);
-        assert_eq!(edit_codex_env(theirs, false).unwrap(), theirs);
-        assert!(edit_codex_env("not = [toml", true).is_err());
     }
 
     #[test]

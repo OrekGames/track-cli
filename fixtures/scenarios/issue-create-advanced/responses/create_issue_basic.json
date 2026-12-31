@@ -1,15 +1,28 @@
 {
   "id": "2-100",
-  "id_readable": "DEMO-100",
-  "summary": "Implement feature X",
-  "description": "Detailed requirements for feature X",
+  "key": "DEMO-100",
   "project": {
     "id": "0-1",
-    "name": "Demo Project",
-    "short_name": "DEMO"
+    "key": "DEMO",
+    "name": "Demo Project"
   },
-  "custom_fields": [],
-  "tags": [],
-  "created": "2024-01-20T10:00:00Z",
-  "updated": "2024-01-20T10:00:00Z"
+  "kind": null,
+  "milestone": null,
+  "title": "Implement feature X",
+  "body": "Detailed requirements for feature X",
+  "body_lossy": false,
+  "status": {
+    "name": "Open",
+    "stage": "todo"
+  },
+  "priority": null,
+  "assignees": [],
+  "labels": [],
+  "parent_key": null,
+  "attributes": {},
+  "url": null,
+  "version": null,
+  "created_at": "2024-01-20T10:00:00Z",
+  "updated_at": "2024-01-20T10:00:00Z",
+  "resolved_at": null
 }

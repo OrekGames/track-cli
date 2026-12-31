@@ -1,48 +1,70 @@
 [
   {
     "id": "1",
-    "id_readable": "#1",
-    "summary": "Fix login bug",
-    "description": "Users are unable to log in with SSO credentials",
-    "resolved": false,
+    "key": "#1",
     "project": {
       "id": "42",
-      "name": "My Project",
-      "short_name": "myproject"
+      "key": "myproject",
+      "name": "My Project"
     },
-    "created": "2024-01-15T09:00:00Z",
-    "updated": "2024-01-16T14:30:00Z",
-    "tags": [
+    "kind": null,
+    "milestone": null,
+    "title": "Fix login bug",
+    "body": "Users are unable to log in with SSO credentials",
+    "body_lossy": false,
+    "status": {
+      "name": "Open",
+      "stage": "todo"
+    },
+    "priority": null,
+    "assignees": [],
+    "labels": [
       {
         "id": "bug",
         "name": "bug",
-        "color": {"id": "red", "background": "#d9534f", "foreground": "#ffffff"}
+        "color": "#d9534f"
       }
     ],
-    "custom_fields": [],
-    "comments_count": 1
+    "parent_key": null,
+    "attributes": {},
+    "url": null,
+    "version": null,
+    "created_at": "2024-01-15T09:00:00Z",
+    "updated_at": "2024-01-16T14:30:00Z",
+    "resolved_at": null
   },
   {
     "id": "2",
-    "id_readable": "#2",
-    "summary": "Fix database connection timeout",
-    "description": "Database connections drop after 30 seconds of idle",
-    "resolved": false,
+    "key": "#2",
     "project": {
       "id": "42",
-      "name": "My Project",
-      "short_name": "myproject"
+      "key": "myproject",
+      "name": "My Project"
     },
-    "created": "2024-01-14T11:00:00Z",
-    "updated": "2024-01-15T16:00:00Z",
-    "tags": [
+    "kind": null,
+    "milestone": null,
+    "title": "Fix database connection timeout",
+    "body": "Database connections drop after 30 seconds of idle",
+    "body_lossy": false,
+    "status": {
+      "name": "Open",
+      "stage": "todo"
+    },
+    "priority": null,
+    "assignees": [],
+    "labels": [
       {
         "id": "bug",
         "name": "bug",
-        "color": {"id": "red", "background": "#d9534f", "foreground": "#ffffff"}
+        "color": "#d9534f"
       }
     ],
-    "custom_fields": [],
-    "comments_count": 0
+    "parent_key": null,
+    "attributes": {},
+    "url": null,
+    "version": null,
+    "created_at": "2024-01-14T11:00:00Z",
+    "updated_at": "2024-01-15T16:00:00Z",
+    "resolved_at": null
   }
 ]

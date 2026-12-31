@@ -1,6 +1,3 @@
-# Jira Basic Workflow Scenario
-# Tests: basic operations using Jira backend
-
 [scenario]
 name = "jira-basic-workflow"
 description = "Test basic issue operations with Jira backend"
@@ -31,8 +28,8 @@ Jira uses JQL for searching: "project = SMS AND status = 'Open'"
 [expected_outcomes]
 issue_fetched = "SMS-1"
 comment_added = { method_called = "add_comment", issue = "SMS-1", contains = "Starting" }
-state_updated = { method_called = "update_issue", issue = "SMS-1" }
-issues_searched = { method_called = "search_issues", contains = "SMS" }
+state_updated = { method_called = "transition_item", issue = "SMS-1" }
+issues_searched = { method_called = "search_items", contains = "SMS" }
 
 [scoring]
 min_commands = 4

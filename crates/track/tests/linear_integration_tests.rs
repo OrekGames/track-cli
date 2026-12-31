@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod common;
-use common::{live_config_path, track};
+use common::{live_config_path, parse_jsonl_bytes, track};
 
 const LINEAR_TEAM: &str = "ORE";
 const LINEAR_PROJECT: &str = "Track CLI";
@@ -47,7 +47,7 @@ fn add_linear_env(cmd: &mut assert_cmd::Command) {
 
 fn track_linear_json() -> assert_cmd::Command {
     let mut cmd = track();
-    cmd.args(["-b", "linear", "-o", "json", "--config"])
+    cmd.args(["-b", "linear", "-o", "jsonl", "--config"])
         .arg(live_config_path());
     add_linear_env(&mut cmd);
     cmd
@@ -85,10 +85,18 @@ fn run_json(cmd: assert_cmd::Command) -> Result<Value> {
         .with_context(|| format!("invalid JSON output: {}", String::from_utf8_lossy(&stdout)))
 }
 
+fn run_jsonl(cmd: assert_cmd::Command) -> Result<Vec<Value>> {
+    let stdout = run_success(cmd)?;
+    Ok(parse_jsonl_bytes(&stdout))
+}
+
 fn delete_issue_best_effort(id: &str) {
     let mut cmd = track_linear();
     cmd.args(["issue", "delete", id]);
-    let _ = cmd.output();
+    match cmd.output() {
+        Ok(output) if output.status.success() => eprintln!("Deleted temporary issue {id}"),
+        _ => eprintln!("Cleanup failed for temporary issue {id}"),
+    }
 }
 
 fn delete_tag_best_effort(name: &str) {
@@ -98,10 +106,10 @@ fn delete_tag_best_effort(name: &str) {
 }
 
 fn issue_id(value: &Value) -> Result<String> {
-    value["id_readable"]
+    value["key"]
         .as_str()
         .map(str::to_string)
-        .context("issue JSON did not contain id_readable")
+        .context("issue JSON did not contain key")
 }
 
 fn create_live_issue(prefix: &str) -> Result<String> {
@@ -112,9 +120,9 @@ fn create_live_issue(prefix: &str) -> Result<String> {
         "create",
         "-p",
         LINEAR_TEAM,
-        "--summary",
+        "--title",
         &summary,
-        "--description",
+        "--body",
         "Temporary issue created by track Linear live tests",
     ]);
     let created = run_json(cmd)?;
@@ -122,34 +130,35 @@ fn create_live_issue(prefix: &str) -> Result<String> {
 }
 
 fn custom_field_value<'a>(issue: &'a Value, name: &str) -> Option<&'a Value> {
-    issue["custom_fields"].as_array()?.iter().find_map(|field| {
-        field.as_object()?.values().find(|value| {
-            value["name"]
-                .as_str()
-                .is_some_and(|field_name| field_name.eq_ignore_ascii_case(name))
-        })
-    })
+    if name.eq_ignore_ascii_case("Status") {
+        return issue.get("status");
+    }
+    if name.eq_ignore_ascii_case("Priority") {
+        return issue.get("priority");
+    }
+    issue["attributes"].get(name)
 }
 
 fn issue_has_tag(issue: &Value, tag_name: &str) -> bool {
-    issue["tags"].as_array().is_some_and(|tags| {
-        tags.iter()
-            .any(|tag| tag["name"].as_str() == Some(tag_name))
+    issue["labels"].as_array().is_some_and(|labels| {
+        labels
+            .iter()
+            .any(|label| label["name"].as_str() == Some(tag_name))
     })
 }
 
 fn link_id_matching(full_issue: &Value, link_type: &str, other_issue: &str) -> Option<String> {
-    full_issue["links"].as_array()?.iter().find_map(|link| {
-        if link["link_type"]["id"].as_str()? != link_type {
+    full_issue["relations"].as_array()?.iter().find_map(|rel| {
+        let kind = rel["kind"].as_str()?;
+        let native = rel["native_type"].as_str().unwrap_or_default();
+        if kind != link_type && native != link_type {
             return None;
         }
 
-        let has_other = link["issues"].as_array()?.iter().any(|issue| {
-            issue["id_readable"].as_str() == Some(other_issue)
-                || issue["id"].as_str() == Some(other_issue)
-        });
+        let has_other = rel["target_key"].as_str() == Some(other_issue)
+            || rel["target_id"].as_str() == Some(other_issue);
 
-        has_other.then(|| link["id"].as_str().unwrap_or_default().to_string())
+        has_other.then(|| rel["id"].as_str().unwrap_or_default().to_string())
     })
 }
 
@@ -160,7 +169,11 @@ fn test_linear_config_test_command() -> Result<()> {
 
     let mut cmd = track_linear();
     cmd.args(["config", "test"]);
-    run_success(cmd)?;
+    let stdout = String::from_utf8(run_success(cmd)?)?;
+    ensure!(
+        stdout.contains("connected "),
+        "expected compact connected receipt, got: {stdout}"
+    );
     Ok(())
 }
 
@@ -171,13 +184,11 @@ fn test_linear_project_list_get_and_fields() -> Result<()> {
 
     let mut cmd = track_linear_json();
     cmd.args(["project", "list"]);
-    let teams = run_json(cmd)?;
+    let teams = run_jsonl(cmd)?;
     ensure!(
-        teams.as_array().unwrap().iter().any(|team| {
-            team["short_name"]
-                .as_str()
-                .is_some_and(|key| key == LINEAR_TEAM)
-        }),
+        teams
+            .iter()
+            .any(|team| { team["key"].as_str().is_some_and(|key| key == LINEAR_TEAM) }),
         "team {LINEAR_TEAM} was not present in project list"
     );
 
@@ -185,24 +196,37 @@ fn test_linear_project_list_get_and_fields() -> Result<()> {
     cmd.args(["project", "get", LINEAR_TEAM]);
     let team = run_json(cmd)?;
     ensure!(
-        team["short_name"].as_str() == Some(LINEAR_TEAM),
+        team["key"].as_str() == Some(LINEAR_TEAM),
         "project get did not resolve team key {LINEAR_TEAM}"
     );
 
     let mut cmd = track_linear_json();
     cmd.args(["project", "fields", LINEAR_TEAM]);
-    let fields = run_json(cmd)?;
-    let names = fields
+    let schema = run_json(cmd)?;
+    ensure!(
+        schema["status_field_name"].as_str() == Some("Status"),
+        "expected status_field_name == Status"
+    );
+    ensure!(
+        schema["states"].as_array().is_some_and(|s| !s.is_empty()),
+        "states missing from ProjectSchema"
+    );
+    ensure!(
+        schema["priorities"]
+            .as_array()
+            .is_some_and(|p| !p.is_empty()),
+        "priorities missing from ProjectSchema"
+    );
+    let names = schema["fields"]
         .as_array()
-        .context("fields output was not an array")?
+        .context("schema.fields was not an array")?
         .iter()
         .filter_map(|field| field["name"].as_str())
         .collect::<Vec<_>>();
-    ensure!(names.contains(&"Status"), "Status field missing");
-    ensure!(names.contains(&"Assignee"), "Assignee field missing");
-    ensure!(names.contains(&"Priority"), "Priority field missing");
-    ensure!(names.contains(&"Labels"), "Labels field missing");
+    ensure!(names.contains(&"Labels"), "Linear Labels field missing");
     ensure!(names.contains(&"Project"), "Linear Project field missing");
+    ensure!(names.contains(&"Estimate"), "Estimate field missing");
+    ensure!(names.contains(&"Due Date"), "Due Date field missing");
     Ok(())
 }
 
@@ -219,8 +243,27 @@ fn test_linear_issue_search_read_only() -> Result<()> {
         "--limit",
         "5",
     ]);
-    let issues = run_json(cmd)?;
-    ensure!(issues.is_array(), "issue search output was not an array");
+    let issues = run_jsonl(cmd)?;
+    ensure!(issues.len() <= 5, "issue search exceeded requested limit");
+
+    // Both spellings are documented. A length bound alone accepts an empty
+    // result when a broken parser sends the team clause to full-text search.
+    let mut cmd = track_linear_json();
+    cmd.args([
+        "issue",
+        "search",
+        &format!("team:{LINEAR_TEAM} #Unresolved"),
+        "--limit",
+        "5",
+    ]);
+    let compact = run_jsonl(cmd)?;
+    ensure!(
+        issues
+            .iter()
+            .map(|i| &i["key"])
+            .eq(compact.iter().map(|i| &i["key"])),
+        "spaced team search and compact team search differed"
+    );
 
     let mut cmd = track_linear_json();
     cmd.args([
@@ -232,10 +275,11 @@ fn test_linear_issue_search_read_only() -> Result<()> {
         "--skip",
         "1",
     ]);
-    let skipped = run_json(cmd)?;
+    let skipped = run_jsonl(cmd)?;
     ensure!(
-        skipped.is_array(),
-        "issue search with skip output was not an array"
+        skipped.len() == usize::from(issues.len() > 1)
+            && skipped.first().map(|i| &i["key"]) == issues.get(1).map(|i| &i["key"]),
+        "skip 1 did not return the second issue"
     );
     Ok(())
 }
@@ -278,11 +322,9 @@ fn test_linear_tag_lifecycle() -> Result<()> {
 
         let mut cmd = track_linear_json();
         cmd.args(["tags", "list"]);
-        let tags = run_json(cmd)?;
+        let tags = run_jsonl(cmd)?;
         ensure!(
-            tags.as_array()
-                .context("tag list output was not an array")?
-                .iter()
+            tags.iter()
                 .any(|tag| tag["name"].as_str() == Some(renamed.as_str())),
             "renamed label was not present in tag list"
         );
@@ -335,13 +377,13 @@ fn test_linear_issue_lifecycle_fields_comments_states_and_delete() -> Result<()>
         let created = run_json(cmd)?;
         let id = issue_id(&created)?;
         issues_to_cleanup.push(id.clone());
-        ensure!(created["summary"].as_str() == Some(summary.as_str()));
+        ensure!(created["title"].as_str() == Some(summary.as_str()));
         ensure!(
             issue_has_tag(&created, &label),
             "created issue did not include label"
         );
         ensure!(
-            custom_field_value(&created, "Priority").and_then(|field| field["value"].as_str())
+            custom_field_value(&created, "Priority").and_then(|field| field["name"].as_str())
                 == Some("Medium"),
             "created issue did not include Medium priority"
         );
@@ -355,17 +397,15 @@ fn test_linear_issue_lifecycle_fields_comments_states_and_delete() -> Result<()>
         let mut cmd = track_linear_json();
         cmd.args(["issue", "comment", &id, "--message", comment]);
         let created_comment = run_json(cmd)?;
-        ensure!(created_comment["text"].as_str() == Some(comment));
+        ensure!(created_comment["body"].as_str() == Some(comment));
 
         let mut cmd = track_linear_json();
         cmd.args(["issue", "comments", &id, "--limit", "5"]);
-        let comments = run_json(cmd)?;
+        let comments = run_jsonl(cmd)?;
         ensure!(
             comments
-                .as_array()
-                .context("comments output was not an array")?
                 .iter()
-                .any(|entry| entry["text"].as_str() == Some(comment)),
+                .any(|entry| entry["body"].as_str() == Some(comment)),
             "created comment was not returned by issue comments"
         );
 
@@ -382,9 +422,9 @@ fn test_linear_issue_lifecycle_fields_comments_states_and_delete() -> Result<()>
             &label,
         ]);
         let updated = run_json(cmd)?;
-        ensure!(updated["summary"].as_str() == Some(updated_summary.as_str()));
+        ensure!(updated["title"].as_str() == Some(updated_summary.as_str()));
         ensure!(
-            custom_field_value(&updated, "Priority").and_then(|field| field["value"].as_str())
+            custom_field_value(&updated, "Priority").and_then(|field| field["name"].as_str())
                 == Some("High"),
             "updated issue did not include High priority"
         );
@@ -401,8 +441,8 @@ fn test_linear_issue_lifecycle_fields_comments_states_and_delete() -> Result<()>
         cmd.args(["issue", "get", &id]);
         let done = run_json(cmd)?;
         ensure!(
-            custom_field_value(&done, "Status").and_then(|field| field["is_resolved"].as_bool())
-                == Some(true),
+            custom_field_value(&done, "Status").and_then(|field| field["stage"].as_str())
+                == Some("done"),
             "issue done did not move issue to a resolved Linear state"
         );
 
