@@ -115,6 +115,15 @@ impl<'a> PlanApplyService<'a> {
         plan: &DeclarativePlan,
         opts: &PlanExecOpts<'_>,
     ) -> Result<(), (usize, &'static str, String)> {
+        self.check_operations(plan, opts)
+            .map_err(|(idx, op, failure)| (idx, op, failure.1))
+    }
+
+    fn check_operations(
+        &self,
+        plan: &DeclarativePlan,
+        opts: &PlanExecOpts<'_>,
+    ) -> Result<(), (usize, &'static str, OpFailure)> {
         let caps = self.ctx.backend.capabilities();
 
         for (idx, op) in plan.operations.iter().enumerate() {
@@ -124,16 +133,19 @@ impl<'a> PlanApplyService<'a> {
                         return Err((
                             idx,
                             op.op_name(),
-                            "delete_item operations require --allow-delete".to_string(),
+                            "delete_item operations require --allow-delete".into(),
                         ));
                     }
                     if !caps.deletable_items || self.ctx.backend.as_deletable().is_none() {
                         return Err((
                             idx,
                             op.op_name(),
-                            format!(
-                                "Backend '{}' does not support deleting work items",
-                                caps.backend_kind
+                            OpFailure(
+                                ErrorCode::Unsupported,
+                                format!(
+                                    "Backend '{}' does not support deleting work items",
+                                    caps.backend_kind
+                                ),
                             ),
                         ));
                     }
@@ -141,16 +153,19 @@ impl<'a> PlanApplyService<'a> {
                 PlanOp::Link { kind, .. } => {
                     self.ctx
                         .check_relation(kind)
-                        .map_err(|err| (idx, op.op_name(), err.to_string()))?;
+                        .map_err(|err| (idx, op.op_name(), OpFailure::from(&err)))?;
                 }
                 PlanOp::Unlink { .. } => {
                     if !caps.unlink || self.ctx.backend.as_graph().is_none() {
                         return Err((
                             idx,
                             op.op_name(),
-                            format!(
-                                "Backend '{}' does not support unlinking relations",
-                                caps.backend_kind
+                            OpFailure(
+                                ErrorCode::Unsupported,
+                                format!(
+                                    "Backend '{}' does not support unlinking relations",
+                                    caps.backend_kind
+                                ),
                             ),
                         ));
                     }
@@ -167,7 +182,7 @@ impl<'a> PlanApplyService<'a> {
                         .backend
                         .issue_policy()
                         .check_patch_fields(kind, priority, milestone, assignees, attributes)
-                        .map_err(|e| (idx, op.op_name(), e.to_string()))?;
+                        .map_err(|e| (idx, op.op_name(), OpFailure::from(&e)))?;
                 }
                 PlanOp::CreateItem {
                     kind,
@@ -188,12 +203,12 @@ impl<'a> PlanApplyService<'a> {
                             assignees,
                             attributes,
                         )
-                        .map_err(|e| (idx, op.op_name(), e.to_string()))?;
+                        .map_err(|e| (idx, op.op_name(), OpFailure::from(&e)))?;
                     if let Some(d) = dedupe
                         && let DedupeQuery::Filter(ref spec) = d.query
                         && let Err(err) = validate_filter_against_caps(spec, &caps.filter)
                     {
-                        return Err((idx, op.op_name(), err.to_string()));
+                        return Err((idx, op.op_name(), OpFailure::from(&err)));
                     }
                 }
                 _ => {}
@@ -230,8 +245,8 @@ impl<'a> PlanApplyService<'a> {
             .map_or(&[][..], GraphPort::relation_aliases);
         let preflight = plan
             .resolve_link_inputs(raw_bytes, aliases)
-            .map_err(|(idx, msg)| (idx, "link", msg))
-            .and_then(|()| self.preflight_check(&plan, opts));
+            .map_err(|(idx, msg)| (idx, "link", OpFailure::from(msg)))
+            .and_then(|()| self.check_operations(&plan, opts));
         if let Err((index, op_name, msg)) = preflight {
             return Ok(preflight_failure_output(
                 &plan,
@@ -329,6 +344,7 @@ impl<'a> PlanApplyService<'a> {
                     // new key even when persistence fails, then stop this run.
                     let last = results.last_mut().expect("just recorded result");
                     last.status = PlanOpStatus::Failed;
+                    last.error_code = Some(err.error_code());
                     last.error = Some(format!(
                         "Operation {idx} succeeded but its checkpoint failed: {err}. Reconcile the remote change before retrying."
                     ));
@@ -372,7 +388,7 @@ impl<'a> PlanApplyService<'a> {
                         BTreeMap::new(),
                         idx,
                         op.op_name(),
-                        err.to_string(),
+                        &err,
                     ));
                 }
                 Err(err) => return Err(err),
@@ -448,7 +464,7 @@ impl<'a> PlanApplyService<'a> {
                 let project_key = match exec_ctx.lookup().resolve_project_key(raw_project) {
                     Ok(k) => k,
                     Err(err) => {
-                        return failed_outcome(index, &op_name, defined_ref, err.to_string());
+                        return failed_outcome(index, &op_name, defined_ref, &err);
                     }
                 };
 
@@ -477,7 +493,7 @@ impl<'a> PlanApplyService<'a> {
                 let (cmd, schema, warnings) = match item_svc.prepare_create(&draft) {
                     Ok(prepared) => prepared,
                     Err(err) => {
-                        return failed_outcome(index, &op_name, defined_ref, err.to_string());
+                        return failed_outcome(index, &op_name, defined_ref, &err);
                     }
                 };
 
@@ -493,6 +509,7 @@ impl<'a> PlanApplyService<'a> {
                         key: None,
                         ref_name: defined_ref,
                         error: None,
+                        error_code: None,
                         warnings,
                     };
                 }
@@ -545,12 +562,13 @@ impl<'a> PlanApplyService<'a> {
                                 key: Some(reused_key),
                                 ref_name: defined_ref,
                                 error: None,
+                                error_code: None,
                                 warnings,
                             };
                         }
                         Ok(_) => {}
                         Err(err) => {
-                            return failed_outcome(index, &op_name, defined_ref, err.to_string());
+                            return failed_outcome(index, &op_name, defined_ref, &err);
                         }
                     }
                 }
@@ -589,12 +607,12 @@ impl<'a> PlanApplyService<'a> {
                             key,
                             ref_name: defined_ref,
                             error: None,
+                            error_code: None,
                             warnings: receipt.warnings,
                         }
                     }
                     Err(err) => {
-                        let mut outcome =
-                            failed_outcome(index, &op_name, defined_ref, err.to_string());
+                        let mut outcome = failed_outcome(index, &op_name, defined_ref, &err);
                         if let DomainError::PartialCreate { key, .. } = err {
                             if let Some(r) = ref_name {
                                 journal.refs.insert(r.clone(), key.clone());
@@ -667,9 +685,10 @@ impl<'a> PlanApplyService<'a> {
                         key: Some(target_key),
                         ref_name: None,
                         error: None,
+                        error_code: None,
                         warnings: receipt.warnings,
                     },
-                    Err(err) => failed_outcome(index, &op_name, None, err.to_string()),
+                    Err(err) => failed_outcome(index, &op_name, None, &err),
                 }
             }
             PlanOp::TransitionItem {
@@ -711,9 +730,10 @@ impl<'a> PlanApplyService<'a> {
                         key: Some(target_key),
                         ref_name: None,
                         error: None,
+                        error_code: None,
                         warnings: receipt.warnings,
                     },
-                    Err(err) => failed_outcome(index, &op_name, None, err.to_string()),
+                    Err(err) => failed_outcome(index, &op_name, None, &err),
                 }
             }
             PlanOp::Comment { item, body } => {
@@ -729,6 +749,7 @@ impl<'a> PlanApplyService<'a> {
                         key: Some(target_key),
                         ref_name: None,
                         error: None,
+                        error_code: None,
                         warnings: vec![],
                     };
                 }
@@ -741,9 +762,10 @@ impl<'a> PlanApplyService<'a> {
                         key: Some(target_key),
                         ref_name: None,
                         error: None,
+                        error_code: None,
                         warnings: vec![],
                     },
-                    Err(err) => failed_outcome(index, &op_name, None, err.to_string()),
+                    Err(err) => failed_outcome(index, &op_name, None, &err),
                 }
             }
             PlanOp::Link { from, kind, to } => {
@@ -763,6 +785,7 @@ impl<'a> PlanApplyService<'a> {
                         key: Some(from_key),
                         ref_name: None,
                         error: None,
+                        error_code: None,
                         warnings: vec![],
                     };
                 }
@@ -777,9 +800,10 @@ impl<'a> PlanApplyService<'a> {
                         key: Some(from_key),
                         ref_name: None,
                         error: None,
+                        error_code: None,
                         warnings: vec![],
                     },
-                    Err(err) => failed_outcome(index, &op_name, None, err.to_string()),
+                    Err(err) => failed_outcome(index, &op_name, None, &err),
                 }
             }
             PlanOp::Unlink { from, relation_id } => {
@@ -795,6 +819,7 @@ impl<'a> PlanApplyService<'a> {
                         key: Some(from_key),
                         ref_name: None,
                         error: None,
+                        error_code: None,
                         warnings: vec![],
                     };
                 }
@@ -809,9 +834,10 @@ impl<'a> PlanApplyService<'a> {
                         key: Some(from_key),
                         ref_name: None,
                         error: None,
+                        error_code: None,
                         warnings: vec![],
                     },
-                    Err(err) => failed_outcome(index, &op_name, None, err.to_string()),
+                    Err(err) => failed_outcome(index, &op_name, None, &err),
                 }
             }
             PlanOp::DeleteItem { item } => {
@@ -827,6 +853,7 @@ impl<'a> PlanApplyService<'a> {
                         key: Some(target_key),
                         ref_name: None,
                         error: None,
+                        error_code: None,
                         warnings: vec![],
                     };
                 }
@@ -838,9 +865,10 @@ impl<'a> PlanApplyService<'a> {
                         key: Some(target_key),
                         ref_name: None,
                         error: None,
+                        error_code: None,
                         warnings: vec![],
                     },
-                    Err(err) => failed_outcome(index, &op_name, None, err.to_string()),
+                    Err(err) => failed_outcome(index, &op_name, None, &err),
                 }
             }
         }
@@ -1014,19 +1042,43 @@ fn resolve_plan_op_for_batch(
     }
 }
 
+/// Preserve adapter and validation categories alongside the error message
+/// in each failed outcome. Local plan syntax failures are invalid input.
+struct OpFailure(ErrorCode, String);
+
+impl From<&DomainError> for OpFailure {
+    fn from(error: &DomainError) -> Self {
+        Self(error.error_code(), error.to_string())
+    }
+}
+
+impl From<String> for OpFailure {
+    fn from(message: String) -> Self {
+        Self(ErrorCode::InvalidInput, message)
+    }
+}
+
+impl From<&str> for OpFailure {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
 fn failed_outcome(
     index: usize,
     op: &str,
     ref_name: Option<String>,
-    error: impl Into<String>,
+    error: impl Into<OpFailure>,
 ) -> PlanOpOutcome {
+    let OpFailure(code, message) = error.into();
     PlanOpOutcome {
         index,
         op: op.to_string(),
         status: PlanOpStatus::Failed,
         key: None,
         ref_name,
-        error: Some(error.into()),
+        error: Some(message),
+        error_code: Some(code),
         warnings: vec![],
     }
 }
@@ -1038,7 +1090,7 @@ fn preflight_failure_output(
     refs: BTreeMap<String, String>,
     index: usize,
     op_name: &str,
-    message: String,
+    message: impl Into<OpFailure>,
 ) -> PlanOutput {
     let results = vec![failed_outcome(
         index,
@@ -1084,6 +1136,7 @@ fn completed_results_match(journal: &ResumeJournal, completed: &[PlanOp]) -> boo
             || result.op != op.op_name()
             || result.ref_name.as_deref() != op.defined_ref()
             || result.error.is_some()
+            || result.error_code.is_some()
             || matches!(
                 result.status,
                 PlanOpStatus::Planned | PlanOpStatus::Skipped | PlanOpStatus::Failed
@@ -1264,6 +1317,7 @@ mod unit_tests {
                         key: Some("PROJ-1".into()),
                         ref_name,
                         error: None,
+                        error_code: None,
                         warnings: vec![],
                     }
                 })

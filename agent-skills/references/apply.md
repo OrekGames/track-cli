@@ -16,7 +16,7 @@ track -o jsonl apply plan.json --validate --resume plan.journal.json
 - **Version**: Must be `"version": 3`. Legacy `version: 1` plans, `customFields`, and `$type` wrappers are rejected.
 - **`defaults`**: Optional `{ "project": "PROJ", "validate": true }`. CLI flags (`--validate` / `--no-validate`) override `defaults.validate`.
 - **`--dry-run`**: Validates plan schema, `$ref` DAG order, capabilities (`deletable_items`, `relation_kinds`, `unlink`, `FilterCaps`), and pre-checks writes against the project schema without mutating remote state.
-- **`--resume <path>`**: Stores a `0600` JSON journal containing `version`, `plan_checksum`, `completed`, `refs`, and `results`. Nothing is implicitly written to `.tracker-cache/`.
+- **`--resume <path>`** stores a private JSON journal (`0600` on Unix) with `version`, `plan_checksum`, `completed`, `refs`, and `results`. A multi-step create can also save `pending_create` with the operation index and new key. Omitting `--resume` or using `--dry-run` writes no journal.
 - **Local refs**: `create_item` may declare `"ref": "epic"`. Later operations reference it as `"$epic"` (in `parent_key`, `item`, `from`, `to`). Refs must be defined before use.
 - **Deletes**: Real `delete_item` operations require `--allow-delete` and backend `deletable_items` capability (`false` on GitHub). `--dry-run` may inspect delete plans without `--allow-delete`.
 
@@ -113,15 +113,28 @@ track -o jsonl apply plan.json --validate --resume plan.journal.json
   },
   "refs": { "epic": "PROJ-10", "task1": "PROJ-11" },
   "results": [
-    { "index": 0, "op": "create_item", "status": "created", "key": "PROJ-10", "ref": "epic" }
+    { "index": 0, "op": "create_item", "status": "created", "key": "PROJ-10", "ref": "epic" },
+    { "index": 1, "op": "create_item", "status": "created", "key": "PROJ-11", "ref": "task1" },
+    { "index": 2, "op": "patch_item", "status": "updated", "key": "PROJ-10" },
+    { "index": 3, "op": "transition_item", "status": "transitioned", "key": "PROJ-11" },
+    { "index": 4, "op": "link", "status": "linked", "key": "PROJ-10" },
+    { "index": 5, "op": "comment", "status": "commented", "key": "PROJ-10" }
   ]
 }
 ```
 
 Valid `status` values (`PlanOpStatus`): `created`, `reused`, `updated`, `transitioned`, `commented`, `linked`, `unlinked`, `deleted`, `planned`, `skipped`, `failed`.
 
-Sequential execution stops on the first failure. Retrying with the same
-`--resume <path>` and matching plan checksum skips completed operations.
+Sequential execution stops on the first failure. In JSONL mode, read `success`
+and the failed entry in `results` on stdout. Use `error_code` for decisions
+and `error` for the human-readable message. A stale version reports
+`"error_code":"conflict"`. If earlier writes succeeded, the command can exit
+6 for a partial failure while the operation still reports `conflict`.
+
+Retrying with the same `--resume <path>` and unchanged plan skips completed
+operations and reuses a checkpointed create key. If saving a checkpoint failed,
+verify the remote changes before retrying. The last write may have succeeded
+without being recorded locally.
 
 ## Upgrading from Track 2
 

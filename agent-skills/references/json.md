@@ -125,3 +125,9 @@ this example exits 6 after both lines and reports `error.code` as
 `partial_failure` on stderr. A direct get of the missing issue exits 3 with
 `error.code` set to `item_not_found` (formerly `issue_not_found`). Keep text
 warnings on stderr separate from JSONL results.
+
+When `apply` returns a plan result, check `success` and read the failed
+operation’s `results[].error_code` and `results[].error` on stdout. A stale
+version retains the `conflict` code even if earlier operations succeeded and the
+command exits 6 for a partial failure. Errors before a plan result is available,
+such as malformed JSON, go to stderr.

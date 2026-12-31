@@ -246,6 +246,12 @@ alone cannot convert either. Check the new plan with
 and keep the file and exact plan bytes for retries. Run `track guide apply`
 for all operations and result fields.
 
+When `apply` returns a plan result, check `success` and read the failed
+operation’s `results[].error_code` and `results[].error` on stdout. A stale
+version retains the `conflict` code even if earlier operations succeeded and the
+command exits 6 for a partial failure. Errors before a plan result is available,
+such as malformed JSON, go to stderr.
+
 ## Projects
 
 ```bash

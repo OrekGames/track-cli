@@ -1,5 +1,6 @@
 //! Declarative v3.0 execution plan (`track apply`), resume journal, and batch contracts.
 
+use super::error::ErrorCode;
 use super::graph::RelationKind;
 use super::mutation::{
     AttributeInput, BodyPatch, CreateWorkItem, LabelPatch, Patch, TransitionRequest,
@@ -564,6 +565,10 @@ pub struct PlanOpOutcome {
     pub ref_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The category of the original failure, independent of the batch exit status.
+    /// Omitted on success and absent in journals written by earlier versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<ErrorCode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }

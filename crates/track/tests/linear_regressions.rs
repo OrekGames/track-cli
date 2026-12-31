@@ -544,6 +544,28 @@ fn stale_version_prevents_both_the_status_and_the_field_mutation() {
         .failure()
         .stderr(predicates::str::contains("conflict"));
     assert!(mutations(&server).is_empty());
+
+    let server = MockHttp::start(12, fixture);
+    let output = cli(&dir, &server)
+        .args(["apply", "-"])
+        .write_stdin(
+            json!({
+                "version":3, "operations":[{
+                    "op":"patch_item", "item":"LAB-1", "title":"New title",
+                    "expected_version":"2026-04-01T00:00:00+00:00"
+                }]
+            })
+            .to_string(),
+        )
+        .assert()
+        .code(5)
+        .get_output()
+        .clone();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["results"][0]["error_code"], "conflict");
+    assert!(report["results"][0]["error"].is_string());
+    assert!(output.stderr.is_empty());
+    assert!(mutations(&server).is_empty());
 }
 
 #[test]

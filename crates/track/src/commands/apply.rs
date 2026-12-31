@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use crate::adapters::journal_fs::FsResumeJournal;
 use crate::app::{AppContext, PlanExecOpts, ValidationMode};
 use crate::cli::ApplyArgs;
-use crate::domain::{PlanOpStatus, PlanOutput};
+use crate::domain::{ErrorCode, PlanOpStatus, PlanOutput};
 use crate::errors::{AlreadyReported, CliCode, CliError};
 use crate::output::Presenter;
 use crate::ports::ResumeJournalPort;
@@ -43,10 +43,12 @@ pub fn handle_apply(
     if output.success {
         Ok(())
     } else {
-        let msg = output
+        let failure = output
             .results
             .iter()
-            .find_map(|r| r.error.clone())
+            .find(|r| r.status == PlanOpStatus::Failed);
+        let msg = failure
+            .and_then(|r| r.error.clone())
             .unwrap_or_else(|| "apply failed".to_string());
         let has_success = output.results.iter().any(|r| {
             r.key.is_some() || !matches!(r.status, PlanOpStatus::Failed | PlanOpStatus::Skipped)
@@ -54,7 +56,18 @@ pub fn handle_apply(
         let code = if has_success {
             CliCode::PartialFailure
         } else {
-            CliCode::InvalidInput
+            // Keep the established apply exit status while retaining more
+            // specific input failures in the CLI and in each JSONL outcome.
+            match failure.and_then(|r| r.error_code) {
+                Some(ErrorCode::Conflict) => CliCode::Conflict,
+                Some(ErrorCode::InvalidValue) => CliCode::InvalidValue,
+                Some(ErrorCode::InvalidState) => CliCode::InvalidState,
+                Some(ErrorCode::UnknownField) => CliCode::UnknownField,
+                Some(ErrorCode::ReadOnlyField) => CliCode::ReadOnlyField,
+                Some(ErrorCode::Unsupported) => CliCode::Unsupported,
+                Some(ErrorCode::UnsupportedFilter) => CliCode::UnsupportedFilter,
+                _ => CliCode::InvalidInput,
+            }
         };
         let err: anyhow::Error = CliError::new(code, msg).into();
         if presenter.is_json() {

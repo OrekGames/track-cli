@@ -1034,6 +1034,12 @@ after all results. Track 2 exited 1. See [Errors](#errors) and `track guide json
 
 ### Migrating apply plans
 
+When `apply` returns a plan result, check `success` and read the failed
+operation’s `results[].error_code` and `results[].error` on stdout. A stale
+version retains the `conflict` code even if earlier operations succeeded and the
+command exits 6 for a partial failure. Errors before a plan result is available,
+such as malformed JSON, go to stderr.
+
 Compare the recorded results and refs with the server, including the last
 attempted write. If safe, finish with Track 2, the unchanged plan and its
 original `--resume` file. Otherwise convert only the remaining operations.
