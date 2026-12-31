@@ -508,6 +508,10 @@ track apply delete-plan.json --allow-delete
 
 Local refs from `create_item` are written as `$name` and resolve to the created or dedupe-reused work item `key` in later operations. `--resume` writes a `0600` JSON journal only to the explicit path you pass; it does not write hidden project state. Real `delete_item` operations require `--allow-delete`; dry-runs can inspect delete plans without it.
 
+In JSONL mode, check `success` and the failed entry in `results` on stdout.
+A stale write has `error_code` set to `conflict`. The process can still exit 6
+if an earlier operation succeeded. Check `error` and any returned `key` before retrying.
+
 For YouTrack, pass `--resume` on the **first** run. The journal saves the new issue key
 before the CLI links a parent or requests an initial status. If either step fails, inspect
 the failed operation's `key` and `error`. After resolving the blocker, rerun the same plan

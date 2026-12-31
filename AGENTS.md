@@ -1,7 +1,7 @@
 # Working on Track
 
 - Read [the architecture](docs/architecture.md) before changing shared behavior.
-  [The implementation plan](docs/design/531-architecture-implementation.md) lists the work still open.
+  [The implementation plan](docs/design/531-architecture-implementation.md) records the migration and its checks.
 - Keep issue semantics in the core, provider translation in adapters, and parsing and rendering in the CLI.
   Use schemas and capabilities for backend differences.
 - For a behavior fix, add a regression test. When both paths exist, compare the direct command

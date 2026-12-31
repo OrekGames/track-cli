@@ -75,6 +75,13 @@ original name and the same normalized stage in either project.
   edits, selecting a default status and merging workflow packs, cached server
   templates and defaults in that order. Keep the same rules across entry points.
 
+For a project-scoped write, the service considers plan-local project hints, the
+issue key, and the configured default. When an unfamiliar key has no scope and
+no project-independent schema applies, Track reads the issue to obtain its
+project. A failed lookup stops the write. Before turning a named assignment
+into a transition, the service confirms the field role against the current
+project schema once per command.
+
 ## How provider policies enter the core
 
 | Decision | Contract |
@@ -133,6 +140,11 @@ before any follow-up writes in a multi-step create. A retry reuses that key and
 skips completed operations. Surface an incompatible journal or a failed checkpoint
 explicitly so the caller can reconcile remote state before retrying.
 
+The plan result records the failed operation’s `error_code` separately from
+the command’s exit status. For example, a stale version remains a `conflict`
+even after another operation has succeeded. The plan as a whole can then
+report partial completion. A failed checkpoint needs reconciliation before retry.
+
 ## Adding a backend
 
 1. Register the backend and its configuration using the [README checklist](../README.md#adding-a-backend).
@@ -146,7 +158,23 @@ explicitly so the caller can reconcile remote state before retrying.
    If a genuinely new concept appears, define its portable contract and unsupported
    behavior first.
 
-The extension test is a fictional tracker with unfamiliar states and no wiki.
-It must pass the shared tests without a new provider branch in issue handlers,
-domain code or application services. A Cargo boundary enforces dependency direction.
-This test checks that the behavior is portable too.
+Two complementary suites cover this boundary.
+
+- [Command contracts](../crates/track/tests/contracts/suite.rs) run the normal
+  parser, dispatcher, services and JSONL presenter with a recording backend.
+  The [driver](../crates/track/tests/contracts/driver.rs) creates isolated output
+  and journal files. To exercise another backend with this capability set,
+  supply a `Contract` and a `Probe` and register the fixture in
+  [the test module](../crates/track/tests/contracts/mod.rs).
+- [Adapter contracts](../crates/track/tests/backend_contracts.rs) use local
+  [HTTP fixtures](../crates/track/tests/common/provider_wire.rs) to compare
+  direct commands with plans for all five production integrations. The
+  requests, write counts, read-backs and rejected operations are checked.
+  Separate provider regressions cover native features and failure paths.
+
+The [fictional tracker](../crates/track/tests/contracts/kiln.rs) maps
+`Building` and `Shipped` to `in_progress` and `done`. It implements a subset
+of links and has no wiki. Its addition changed only test code. See the
+[implementation record](design/531-architecture-implementation.md#implementation-record)
+for the comparison. A production integration still needs authentication, configuration,
+transport, pagination, error translation and documentation.

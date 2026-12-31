@@ -1,15 +1,37 @@
 # PR #531 implementation plan
 
-**Status** — planned work. The baseline is [PR #531 at 4e4662d](https://github.com/OrekGames/track-cli/tree/4e4662d)
+**Status** — implemented on the PR branch. The baseline was [PR #531 at 4e4662d](https://github.com/OrekGames/track-cli/tree/4e4662d)
 against [v2.0.1 at 0390385](https://github.com/OrekGames/track-cli/tree/0390385).
-Use the [architecture guide](../architecture.md) for the target design. Paths below
-are relative to `crates/track/src/` unless a workspace path is given.
+See the [architecture guide](../architecture.md) for current ownership. Task paths
+describe the starting tree. After extraction, `domain/`, `ports/` and `app/`
+live under `crates/track-core/src/` and the host remains in `crates/track/src/`.
 
 | Milestone | Deliverable | Decision |
 | --- | --- | --- |
 | 1. Before merging #531 | Consistent writes, provider policies behind interfaces, migration guidance and validation | Release the PR only when the compatibility checks pass |
-| 2. Follow-up | A dependency boundary around the domain, ports and services | Keep host features and public import paths working |
-| 3. Before a sixth production integration | Reusable contract suite and a fictional adapter | Prove an existing operation needs no shared provider branch |
+| 2. Separate extraction commits | A dependency boundary around the domain, ports and services | Keep host features and public import paths working |
+| 3. Extension exercise | Reusable contract suite and a fictional adapter | Prove an existing operation needs no shared provider branch |
+
+## Implementation record
+
+The checklist tracks outcomes. The handoff table preserves the original plan.
+We integrated the three milestones as separate commits on #531. Independent
+work overlapped, and review findings received separate regression fixes.
+
+| Area | Evidence |
+| --- | --- |
+| Shared behavior | The direct and plan paths use the same write preparation, graph aliases and capabilities. [Migration examples](../../README.md#migrating-apply-plans) cover the v2 to v3 change. |
+| Extraction | `250f22e` moved domain and ports. `64be21d` injected the journal. `0ecd106` moved the application services. The standalone core tests build without CLI or tracker dependencies. |
+| Review findings | Opaque keys resolve the owning project. Named workflow roles use current metadata. YouTrack preserves native custom field types and the primary workflow across field reordering. Failed plan operations preserve their error category. |
+| Contract freeze | `6fe8617` includes the [command suite](../../crates/track/tests/contracts/suite.rs), the [production adapter matrix](../../crates/track/tests/backend_contracts.rs) and registration checks. |
+| Extension | [Compare the frozen suite with the fictional adapter](https://github.com/OrekGames/track-cli/compare/6fe8617...1faaa38). The extension changes only the test implementation, fixtures and registration. The shared tests, CLI, services, domain and ports stay unchanged. |
+
+The extension demonstrates reuse of the existing capabilities. It does not
+measure the cost of a new transport, authentication scheme or domain concept.
+The [backend checklist](../../README.md#adding-a-backend) separates those steps.
+
+The release workflow can publish on a push to `main`. Review the validation results
+on [#531](https://github.com/OrekGames/track-cli/pull/531) before merging.
 
 ## Delegation and handoffs
 
@@ -46,13 +68,13 @@ it exercised. Never include credentials or private tracker responses in fixtures
 
 ### A. Establish the baseline · lead
 
-- [ ] Record the current head and run the [offline checks](#offline-checks).
+- [x] Record the current head and run the [offline checks](#offline-checks).
   Inventory provider decisions in `commands/issue.rs`, `app/items.rs`, `app/search.rs`
   and `app/context.rs`. Separate behavior from registration, diagnostics and cache identity.
-- [ ] Compare affected paths with v2 using identical fixture responses and equivalent
+- [x] Compare affected paths with v2 using identical fixture responses and equivalent
   versioned inputs. Save expected native requests and public results in test cases.
   Keep intentional v3 format changes separate from behavioral regressions.
-- [ ] Assign B and H in parallel. Hold shared Rust edits until B demonstrates the failure.
+- [x] Assign B and H in parallel. Hold shared Rust edits until B demonstrates the failure.
 
 ### B. Reproduce the wrong link direction · regression agent
 
@@ -60,11 +82,11 @@ it exercised. Never include credentials or private tracker responses in fixtures
 Extend the existing `MockHttp` fixture and mutation recorder. The current Linear
 direction test exercises only the direct command. Use fresh server state per case.
 
-- [ ] Compare `issue link LAB-1 LAB-2 -t <kind>` with a v3 `link` operation using
+- [x] Compare `issue link LAB-1 LAB-2 -t <kind>` with a v3 `link` operation using
   `from`, `to` and `kind`. For the v2 comparison use a v1 plan with `source`,
   `target` and `type`. Both v2 paths agreed. On the PR baseline both v3 paths
   return success even where the outgoing IDs disagree.
-- [ ] Assert exactly one relationship mutation, its type and both endpoint IDs.
+- [x] Assert exactly one relationship mutation, its type and both endpoint IDs.
   The table shows default Linear mappings. A is `LAB-1` and B is `LAB-2`.
 
 | Input | Expected on both paths | Observed v3 plan at baseline |
@@ -74,11 +96,11 @@ direction test exercises only the direct command. Use fresh server state per cas
 | `blocks` | A blocks B | A blocks B |
 | `blocked_by` | B blocks A | B blocks A |
 
-- [ ] Add `depend`, `dep`, case and whitespace variants, configured link mappings,
+- [x] Add `depend`, `dep`, case and whitespace variants, configured link mappings,
   a custom name and the omitted `relates_to` default. Assert no mutations on
   `apply --dry-run` or for a plan containing a valid first operation followed
   by a statically unsupported link. Include a non-Linear control.
-- [ ] Run the two targets below. Hand C the failing assertions and passing controls.
+- [x] Run the two targets below. Hand C the failing assertions and passing controls.
   Integrate the red tests together with C's fix.
 
 ```sh
@@ -91,19 +113,19 @@ cargo test -p track --test apply_integration_tests
 **Own** `domain/{graph,plan}.rs`, `ports/mod.rs`, `app/{mod,plan}.rs`, the link handler in
 `commands/issue.rs`, and the relevant graph adapter mappings. Depends on B.
 
-- [ ] Keep the original spelling at the plan input boundary. Today
+- [x] Keep the original spelling at the plan input boundary. Today
   `RelationKind::from_str` collapses aliases during deserialization, while the CLI
   has a separate Linear branch. Preserve strict JSON parsing, defaults, the
   public canonical representation and checksums of the original plan bytes.
-- [ ] Add one shared resolution path. Canonical directions are fixed. Resolve
+- [x] Add one shared resolution path. Canonical directions are fixed. Resolve
   historical aliases with adapter-supplied mappings before falling back to
   custom names. Retain user mapping precedence. Reject unresolved ambiguity
   before writing. Keep native ID ordering inside the adapter.
-- [ ] Pass the resolved operation through capability checks and the same prepared
+- [x] Pass the resolved operation through capability checks and the same prepared
   value into sequential execution and `ResolvedPlanOp` for `BatchPort`. Cover
   local refs, dry run and a recording batch implementation. Remove the CLI's
   Linear branch. Re-run B plus domain parsing and graph tests.
-- [ ] Hand D the canonical input and output contract. All B cases must pass
+- [x] Hand D the canonical input and output contract. All B cases must pass
   without changing expected IDs to match the implementation.
 
 ### D. Agree on the shared interfaces · lead
@@ -111,14 +133,14 @@ cargo test -p track --test apply_integration_tests
 **Own** `ports/`, `domain/`, `app/mod.rs`, `adapters/mod.rs`, `commands/mod.rs` and
 startup wiring in `entrypoint.rs`. Depends on C. Finish these edits before E–G.
 
-- [ ] Write down which decisions use existing `ProjectSchema`, `Capabilities`,
+- [x] Write down which decisions use existing `ProjectSchema`, `Capabilities`,
   `FilterCaps` and optional ports. Add narrow typed data or methods only for
   missing behavior. Specify field aliases and conflicts, supported core writes,
   priority normalization, secondary state handling, query warnings and defaults.
-- [ ] Make offline defaults available from registration without constructing an
+- [x] Make offline defaults available from registration without constructing an
   authenticated client. Define inputs and return types for E–G, including how
   warnings reach the presenter. Provide safe generic defaults for mocks.
-- [ ] Keep any new serialized schema data backward compatible with existing cache
+- [x] Keep any new serialized schema data backward compatible with existing cache
   entries, or explicitly handle cache invalidation. Test an old snapshot.
   Publish a compiling base and exact signatures to the three owners.
 
@@ -128,13 +150,13 @@ startup wiring in `entrypoint.rs`. Depends on C. Finish these edits before E–G
 calls in `app/plan.rs`. Add cases to `crates/track/tests/apply_integration_tests.rs`
 and `verification_integration_tests.rs`. Depends on D.
 
-- [ ] Leave flag and field-pair syntax in the command. Move validation and
+- [x] Leave flag and field-pair syntax in the command. Move validation and
   preparation into shared services used by direct and plan writes. Preserve
   omission, clear, set, label deltas, duplicate detection and optimistic versions.
-- [ ] Resolve `start` and `complete` via schema and transition data. Handle
+- [x] Resolve `start` and `complete` via schema and transition data. Handle
   primary and secondary state fields and mixed-project conflicts. Remove the
   provider check in history filtering while preserving native field names.
-- [ ] Call the warning interface from the search handler in this file as agreed
+- [x] Call the warning interface from the search handler in this file as agreed
   with F. Keep presentation in the CLI. Compare actual writes, validation modes,
   strict dry runs and partial failures. A rejected update must leave status intact.
 
@@ -143,11 +165,11 @@ and `verification_integration_tests.rs`. Depends on D.
 **Own** `app/{search,context}.rs`, `commands/workflow.rs` and
 `crates/track/tests/workflow_integration_tests.rs`. Depends on D.
 
-- [ ] Replace the GitLab branch in `builtin_templates_for` with data supplied by
+- [x] Replace the GitLab branch in `builtin_templates_for` with data supplied by
   registration. Share one merge rule across search, context and offline workflow
   discovery. Preserve pack → cached server → default precedence, Unicode
   case-insensitive matching and the displayed source.
-- [ ] Route native query warnings through the shared interface to E. Verify
+- [x] Route native query warnings through the shared interface to E. Verify
   unsupported structured filters fail without dropping predicates. Cover
   `recent`, `high_priority`, `no_assignee`, template shadowing, pagination and
   discovery with no credentials or network.
@@ -167,7 +189,7 @@ slots allow. Keep shared trait and command changes with D and E.
 | GitHub | Reject unsupported type and priority writes, preserve labels and sub-issue direction, resume multi-step creation |
 | GitLab | Preserve native query warnings and defaults, reject unsupported type and priority writes, preserve existing labels on edits |
 
-- [ ] Assert the canonical result and the exact payload on success. For invalid
+- [x] Assert the canonical result and the exact payload on success. For invalid
   operations assert the error category and zero mutations. Demonstrate that
   unchanged fields survive edits. Return any missing policy case to the lead.
 
@@ -177,16 +199,16 @@ slots allow. Keep shared trait and command changes with D and E.
 link help in `cli.rs` and affected pages in `website/src/content/docs/`. Start after A,
 finalize after C.
 
-- [ ] Compare actual v2 and v3 output for get, search, inspect and mutations.
+- [x] Compare actual v2 and v3 output for get, search, inspect and mutations.
   Show how scripts should migrate `id_readable` to `key` and `summary` to
   `title` where applicable. Include JSONL record boundaries, error output and
   any changes to projections. Keep intentional differences explicit.
-- [ ] Show equivalent v1 and v3 plans, including B's canonical link spellings.
+- [x] Show equivalent v1 and v3 plans, including B's canonical link spellings.
   Update `issue link --help` so it does not imply `depends` always means `blocks`.
   Explain how to finish or reconcile a partial v2 run before switching versions.
   A v1 journal cannot resume a v3 plan. Changing a version field or replaying
   completed creates can duplicate data.
-- [ ] Check every new example with synthetic records, including rejection of old
+- [x] Check every new example with synthetic records, including rejection of old
   versions. Give I the input fixtures and expected results.
 
 ### I. Integrate and verify · lead and independent reviewer
@@ -195,17 +217,17 @@ finalize after C.
 on E–G. Merge one task at a time. Re-run the relevant provider tests after
 each merge and the full matrix on the combined tree.
 
-- [ ] Compare CLI and plan results for create, patch, transition, comment and
+- [x] Compare CLI and plan results for create, patch, transition, comment and
   link where supported. Assert the normalized values, native mutation count
   and payload, ordered endpoints, and failure category. Check clear versus
   omitted fields, explicit defaults, unsupported operations and no-write paths.
-- [ ] Run the [offline checks](#offline-checks). Review all provider comparisons
+- [x] Run the [offline checks](#offline-checks). Review all provider comparisons
   and direct adapter imports remaining in shared handlers and services. A name
   displayed in an error is fine. A name selecting workflow behavior fails review.
 - [ ] Rebuild the release CLI without mocks. For authorized live checks, use the
   [live validation procedure](#live-validation). Include a Linear link created
   by each path and inspect the actual dependency from both endpoints.
-- [ ] Have a reviewer who did not implement the fix inspect the raw outbound
+- [x] Have a reviewer who did not implement the fix inspect the raw outbound
   requests and release binary results. Report untested paths separately.
 
 ### J. Decide whether to release · lead
@@ -213,11 +235,11 @@ each merge and the full matrix on the combined tree.
 - [ ] Review H and I together. Keep #531 open if a wrong write, silently ignored
   filter, duplicated create or unexplained compatibility failure remains. Record
   the relevant regression tests, platform results, live coverage and cleanup.
-- [ ] Check [the release workflow](../../.github/workflows/release.yml) before
+- [x] Check [the release workflow](../../.github/workflows/release.yml) before
   merging. A push to `main` can create or move the version tag and publish the
   release if it does not exist. Confirm release readiness or separate that
   trigger from the merge decision.
-- [ ] Keep the extraction in a focused follow-up so a mechanical move can be
+- [x] Keep the extraction in focused commits so a mechanical move can be
   reverted independently of behavioral fixes.
 
 ## Milestone 2 — enforce the Rust dependency boundary
@@ -227,14 +249,14 @@ each merge and the full matrix on the combined tree.
 **Own** the workspace and crate manifests, lockfile, `crates/track-core/`,
 `domain/`, `ports/` and `lib.rs`. Start from the integrated milestone 1 revision.
 
-- [ ] Add workspace member `crates/track-core` with the same Rust edition.
+- [x] Add workspace member `crates/track-core` with the same Rust edition.
   Preserve the workspace default member, binary names and mock feature behavior.
   Start with the existing workspace versions of Chrono, Serde, serde_json and
   thiserror. Move domain and ports with their tests in one mechanical change.
-- [ ] Add a path dependency from `track` and re-export the modules under their
+- [x] Add a path dependency from `track` and re-export the modules under their
   existing paths. Keep the harness dependent on the mock-enabled `track`.
   Regenerate only the required lockfile entries. Check callers and rustdoc links.
-- [ ] Run core tests, workspace checks and the release build. Inspect the
+- [x] Run core tests, workspace checks and the release build. Inspect the
   dependency tree for accidental CLI, HTTP, TLS, real provider or host dependencies.
   Keep K separate from changes to application behavior.
 
@@ -244,18 +266,18 @@ each merge and the full matrix on the combined tree.
 `app/plan.rs`, `commands/apply.rs`, a filesystem adapter and the corresponding
 tests. Depends on K. Coordinate adapter module registration with the lead.
 
-- [ ] Replace service calls to `std::fs` and `crate::fsutil::atomic_write` with a
+- [x] Replace service calls to `std::fs` and `crate::fsutil::atomic_write` with a
   small load/save interface. Bind the path in the host. Inject an optional store
   and use an in-memory implementation for service tests. Keep version, checksum,
   refs, completed results and pending-create decisions in the service.
-- [ ] Preserve the journal format, private file permissions and durable atomic
+- [x] Preserve the journal format, private file permissions and durable atomic
   replacement. A missing journal starts fresh. A corrupt file, wrong version,
   changed plan or I/O error must surface before unsafe replay.
-- [ ] Inject a failure after create but before follow-up writes. Verify the key
+- [x] Inject a failure after create but before follow-up writes. Verify the key
   is checkpointed, retry makes no second create and completed operations stay
   skipped. Test a failed checkpoint separately. Preserve delete safeguards,
   dry-run behavior and batch eligibility when resuming.
-- [ ] Run the apply integration suite and the provider resume regressions. Confirm
+- [x] Run the apply integration suite and the provider resume regressions. Confirm
   no journal file appears without `--resume`.
 
 ### M. Move the application services · crate agent and lead
@@ -263,17 +285,17 @@ tests. Depends on K. Coordinate adapter module registration with the lead.
 **Own** `app/`, `crates/track-core/src/app/`, `lib.rs`, host callers, test locations,
 CI checks and the workspace overview. Depends on L. Freeze edits in moving files.
 
-- [ ] Replace concrete cache and mock dependencies in service unit tests with
+- [x] Replace concrete cache and mock dependencies in service unit tests with
   in-memory port implementations. Keep filesystem, `MockHttp` and feature-gated
   mock scenarios in `track` integration tests. Preserve test coverage while moving it.
-- [ ] Audit visibility of helpers used by commands, especially
+- [x] Audit visibility of helpers used by commands, especially
   `builtin_templates_for` and `resolve_target_schema_key` if still present after
   milestone 1. Expose small service operations where needed. Keep internal
   lookup state and prepared mutations private.
-- [ ] Move services into `track-core`, re-export `track::app`, and check the
+- [x] Move services into `track-core`, re-export `track::app`, and check the
   dependency tree again. Run the core suite independently, the workspace with
   all features and `track` without default features. Build the mock-free release CLI.
-- [ ] Add an independent core build to CI. Update the README layout and
+- [x] Add an independent core build to CI. Update the README layout and
   architecture status. Verify the harness can evaluate existing fixtures and
   the previous public import paths compile.
 
@@ -286,13 +308,13 @@ Depends on M. Use a recording port for service contracts and `MockHttp` for
 adapter-specific wire assertions. Reuse existing provider fixtures. Keep the
 suite independent of credentials, network services and production data.
 
-- [ ] Define a common set of expectations per capability. Run the applicable
+- [x] Define a common set of expectations per capability. Run the applicable
   cases against all five adapters. For absent capabilities, require a clear
   unsupported result and zero writes. Check opt-in flags against exposed ports.
-- [ ] Add a test-only way to inject a backend into the normal command dispatch
+- [x] Add a test-only way to inject a backend into the normal command dispatch
   path before assigning O. Include the direct command parser, plan parser,
   services and presenter. Avoid growing the production backend list.
-- [ ] Freeze the expectations before the fictional adapter is written. Record
+- [x] Freeze the expectations before the fictional adapter is written. Record
   a clean starting revision so the reviewer can inspect the exact diff.
 
 ### O. Add a fictional tracker · extension agent
@@ -310,7 +332,7 @@ a custom field and no wiki. Use native states `Building` and `Shipped`.
 | Dry run and unsupported actions | No mutations for dry runs, unsupported wiki, filter or link requests |
 | Error and recovery | Stable error category on conflict and no duplicate create after a checkpointed retry |
 
-- [ ] Run the shared suite unchanged. If a case needs an edit in production
+- [x] Run the shared suite unchanged. If a case needs an edit in production
   commands or services, report the missing general contract to the lead with
   the failing test. Do not insert a special case for the fixture.
 
@@ -319,7 +341,7 @@ a custom field and no wiki. Use native states `Building` and `Shipped`.
 - [ ] Compare O against N's starting revision. Require **zero provider-specific
   edits to shared handlers, domain or application services**. Confirm the fake
   cannot be selected in a production build. Re-run the [offline checks](#offline-checks).
-- [ ] Record the integration files and any necessary shared contract changes
+- [x] Record the integration files and any necessary shared contract changes
   separately. If a shared feature was missing, implement it generically and
   repeat the exercise. Update the backend checklist with the verified steps.
 
@@ -340,12 +362,14 @@ cargo test --locked -p track --lib --no-default-features
 cargo build --locked --release -p track --no-default-features
 ```
 
-After K, also run the following checks.
+Verify the isolated core, host targets and both contract suites.
 
 ```sh
 cargo test --locked -p track-core
 cargo tree --locked -p track-core --edges normal
 cargo check --locked --workspace --all-targets --all-features
+cargo test --locked -p track --lib entrypoint::contracts
+cargo test --locked -p track --test backend_contracts
 ```
 
 ## Live validation

@@ -1180,12 +1180,25 @@ cargo run -- PROJ-123
 
 ## Adding a Backend
 
-1. Create `crates/track/src/adapters/<backend>/`.
-2. Implement `CorePort` and `Backend` from `crate::ports`. Expose only supported optional ports.
-3. Map native payloads to canonical types and describe workflow defaults and field support through schemas and capabilities.
-4. Register the adapter in `crates/track/src/` through `adapters/mod.rs`, `cli.rs`, `config.rs`, `commands/init.rs` and `commands/mod.rs`.
-5. Test the [backend contract](docs/architecture.md#adding-a-backend) with fixtures or `MockHttp`. Compare direct commands and equivalent plans.
-6. Update `agent-skills/references/` and documentation.
+1. Map native payloads to `WorkItem`, `ProjectSchema` and `DomainError` in
+   `crates/track/src/adapters/<backend>/`. Implement `CorePort` and `Backend`.
+   Keep the native workflow name alongside its portable stage.
+2. Declare supported filters, writes, relationships and optional ports. Supply
+   aliases and restrictions through `IssuePolicy` and adapter hooks. Keep native
+   field and relationship identifiers inside the adapter.
+3. Register production configuration in `adapters/mod.rs`, `cli.rs`, `config.rs`,
+   `commands/init.rs` and `commands/mod.rs` under `crates/track/src/`. Keep offline
+   defaults usable without credentials. A test-only fixture needs no registration here.
+4. Follow the [contract tests](docs/architecture.md#adding-a-backend). Exercise
+   both commands and plans. Include unsupported requests, failed writes, retries
+   and the native request body. Run the focused checks below.
+5. Document configuration, supported operations and limitations in the CLI guides,
+   `agent-skills/references/` and the website.
+
+```sh
+cargo test --locked -p track --lib entrypoint::contracts
+cargo test --locked -p track --test backend_contracts
+```
 
 ## For AI Agents
 
