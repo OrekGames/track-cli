@@ -216,9 +216,12 @@ fn issue_fields(
         let custom_stage = backend == "jira"
             && name.eq_ignore_ascii_case("Stage")
             && has_custom_stage(ctx, project)?;
-        let slot = if !matches!(backend, "youtrack" | "jira" | "linear") || custom_stage {
+        let slot = if !matches!(backend, "youtrack" | "jira" | "linear" | "github") || custom_stage
+        {
             None
-        } else if matches!(backend, "jira" | "linear") && name.eq_ignore_ascii_case("Assignee") {
+        } else if matches!(backend, "jira" | "linear" | "github")
+            && name.eq_ignore_ascii_case("Assignee")
+        {
             Some(&mut parsed.assignee)
         } else if (backend == "jira" && name.eq_ignore_ascii_case("Labels"))
             || (backend == "linear"
@@ -228,9 +231,9 @@ fn issue_fields(
                 ))
         {
             Some(&mut parsed.labels)
-        } else if name.eq_ignore_ascii_case("Priority") {
+        } else if backend != "github" && name.eq_ignore_ascii_case("Priority") {
             Some(&mut parsed.priority)
-        } else if (backend != "linear" && name.eq_ignore_ascii_case("Type"))
+        } else if (!matches!(backend, "linear" | "github") && name.eq_ignore_ascii_case("Type"))
             || (backend == "jira"
                 && (name.eq_ignore_ascii_case("issuetype")
                     || name.eq_ignore_ascii_case("Issue Type")))
@@ -259,6 +262,13 @@ fn issue_fields(
         } else {
             parsed.custom.push((name, value));
         }
+    }
+    if backend == "github" && (parsed.kind.is_some() || parsed.priority.is_some()) {
+        return Err(DomainError::Unsupported(
+            "The GitHub adapter cannot write issue types or priorities. Use --label instead."
+                .into(),
+        )
+        .into());
     }
     if backend == "linear" {
         if parsed.kind.is_some() {
@@ -1012,11 +1022,11 @@ fn handle_transition_shortcut(
         if ctx.backend.capabilities().backend_kind != "youtrack"
             && !(matches!(
                 ctx.backend.capabilities().backend_kind.as_ref(),
-                "jira" | "linear"
+                "jira" | "linear" | "github"
             ) && crate::domain::is_state_field_name(field))
         {
             return Err(DomainError::Unsupported(
-                "--field on start/complete requires a YouTrack state field or Jira/Linear Status"
+                "--field on start/complete requires a YouTrack state field or Jira/Linear/GitHub Status"
                     .into(),
             )
             .into());

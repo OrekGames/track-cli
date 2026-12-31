@@ -8,9 +8,9 @@ use serde_json::Value;
 
 use crate::domain::{
     ActorRef, AssigneeFilter, AttributeValue, Comment, CreateWorkItem, DomainError, DomainResult,
-    FIELD_STATUS, FilterSpec, HistoryEvent, LabelRef, Project, ProjectRef, ProjectSchema,
-    QueryInput, SortOrder, StageCategory, StatusSchemaDef, TransitionTarget, WorkItem,
-    WorkflowStatus,
+    FIELD_STATUS, FieldSchemaDef, FieldValueType, FilterSpec, HistoryEvent, LabelRef, Project,
+    ProjectRef, ProjectSchema, QueryInput, SortOrder, StageCategory, StatusSchemaDef,
+    TransitionTarget, WorkItem, WorkflowStatus,
 };
 
 // ============================================================================
@@ -625,6 +625,9 @@ pub(super) fn github_project_schema(project_key: &str) -> ProjectSchema {
                     "reopen".to_string(),
                     "reopened".to_string(),
                     "in progress".to_string(),
+                    "develop".into(),
+                    "todo".into(),
+                    "triage".into(),
                 ],
                 stage: StageCategory::Todo,
                 ordinal: 0,
@@ -652,6 +655,7 @@ pub(super) fn github_project_schema(project_key: &str) -> ProjectSchema {
                     "canceled".to_string(),
                     "cancelled".to_string(),
                     "wontfix".to_string(),
+                    "not planned".into(),
                 ],
                 stage: StageCategory::Canceled,
                 ordinal: 2,
@@ -662,7 +666,31 @@ pub(super) fn github_project_schema(project_key: &str) -> ProjectSchema {
         ],
         priorities: vec![],
         kinds: vec![],
-        fields: vec![],
+        fields: [
+            ("Assignee", FieldValueType::User, "Use --assignee <login>."),
+            (
+                "Labels",
+                FieldValueType::MultiEnum,
+                "Use --tag <label> (repeatable).",
+            ),
+            (
+                "Milestone",
+                FieldValueType::SingleEnum,
+                "Use --milestone <name or number>.",
+            ),
+        ]
+        .into_iter()
+        .map(|(name, value_type, hint)| FieldSchemaDef {
+            id: name.to_ascii_lowercase(),
+            name: name.into(),
+            aliases: vec![],
+            value_type,
+            required_on_create: false,
+            read_only_hint: Some(hint.into()),
+            allowed_values: vec![],
+            values_exhaustive: false,
+        })
+        .collect(),
         assignable_users: vec![],
         server_templates: vec![],
     }
@@ -737,12 +765,67 @@ pub(super) struct CompiledGitHubSearch {
     pub order: Option<&'static str>,
 }
 
+fn native_terms(query: &str) -> Vec<String> {
+    let mut remaining = query.trim();
+    // The v2 project prefix is a placeholder for the configured repository.
+    // Keep GitHub's own project:owner/number qualifier intact.
+    if let Some(rest) = remaining.strip_prefix("project:") {
+        let (value, tail) = rest
+            .trim_start()
+            .split_once(char::is_whitespace)
+            .unwrap_or((rest.trim(), ""));
+        if value
+            .rsplit_once('/')
+            .is_none_or(|(_, n)| n.parse::<u64>().is_err())
+        {
+            remaining = tail;
+        }
+    }
+    let mut terms = Vec::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut start = 0;
+    for (i, ch) in remaining
+        .char_indices()
+        .chain(std::iter::once((remaining.len(), ' ')))
+    {
+        if ch == '"' && !escaped {
+            quoted = !quoted;
+        }
+        escaped = ch == '\\' && !escaped;
+        if i == remaining.len() || (ch.is_whitespace() && !quoted) {
+            let term = &remaining[start..i];
+            start = i + ch.len_utf8();
+            if term.is_empty() {
+                continue;
+            }
+            terms.push(match term.strip_prefix('#') {
+                Some(s)
+                    if s.eq_ignore_ascii_case("open") || s.eq_ignore_ascii_case("unresolved") =>
+                {
+                    "is:open".into()
+                }
+                Some(s)
+                    if s.eq_ignore_ascii_case("closed") || s.eq_ignore_ascii_case("resolved") =>
+                {
+                    "is:closed".into()
+                }
+                Some(s) if !s.is_empty() && !s.bytes().all(|c| c.is_ascii_digit()) => {
+                    format!("label:{s}")
+                }
+                _ => term.to_owned(),
+            });
+        }
+    }
+    terms
+}
+
 /// Compile a [`QueryInput`] to GitHub `/search/issues` parameters.
 ///
 /// - `QueryInput::Filter` is compiled natively to GitHub search qualifiers,
 ///   failing fast with [`DomainError::UnsupportedFilter`] for predicates
 ///   GitHub Issues does not natively support.
-/// - `QueryInput::Native` is passed verbatim, automatically scoped to the
+/// - `QueryInput::Native` translates v2 shortcuts and defaults to the
 ///   repository (when no `repo:`/`org:`/`user:` qualifier is already present)
 ///   and restricted to `is:issue` (when no `is:issue`/`is:pr`/`type:` qualifier
 ///   is already present).
@@ -755,9 +838,9 @@ pub(super) fn compile_query(
         QueryInput::Filter(spec) => compile_filter_spec(spec, default_owner, default_repo),
         QueryInput::Native { query, project } => {
             let repo_scope = resolve_repo_scope(project.as_deref(), default_owner, default_repo);
-            let trimmed = query.trim();
+            let terms = native_terms(query);
             let mut parts = Vec::new();
-            let has_scope = trimmed.split_whitespace().any(|tok| {
+            let has_scope = terms.iter().any(|tok| {
                 let lower = tok.to_ascii_lowercase();
                 lower.starts_with("repo:")
                     || lower.starts_with("org:")
@@ -766,15 +849,13 @@ pub(super) fn compile_query(
             if !has_scope {
                 parts.push(format!("repo:{repo_scope}"));
             }
-            if !trimmed.is_empty() {
-                parts.push(trimmed.to_string());
-            }
-            let has_kind = trimmed.split_whitespace().any(|tok| {
+            let has_kind = terms.iter().any(|tok| {
                 tok.eq_ignore_ascii_case("is:issue")
                     || tok.eq_ignore_ascii_case("is:pr")
                     || tok.eq_ignore_ascii_case("type:issue")
                     || tok.eq_ignore_ascii_case("type:pr")
             });
+            parts.extend(terms);
             if !has_kind {
                 parts.push("is:issue".to_string());
             }

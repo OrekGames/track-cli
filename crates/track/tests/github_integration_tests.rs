@@ -240,11 +240,28 @@ fn test_github_issue_search_closed() {
 fn test_github_issue_search_by_label() {
     require_live_config!();
 
-    // Search with label filter
-    track_github_json()
-        .args(["issue", "search", "is:issue is:open", "--limit", "5"])
-        .assert()
-        .success();
+    let search = |query: &str| {
+        let output = track_github_json()
+            .args(["issue", "search", query, "--limit", "5"])
+            .assert()
+            .success();
+        parse_jsonl_bytes(&output.get_output().stdout)
+    };
+    let native = search("label:bug");
+    let shorthand = search("#bug");
+    assert!(
+        native
+            .iter()
+            .map(|i| &i["key"])
+            .eq(shorthand.iter().map(|i| &i["key"]))
+    );
+    for item in shorthand {
+        assert!(item["labels"].as_array().unwrap().iter().any(|label| {
+            label["name"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("bug"))
+        }));
+    }
 }
 
 #[test]
@@ -252,11 +269,31 @@ fn test_github_issue_search_by_label() {
 fn test_github_issue_search_pagination() {
     require_live_config!();
 
-    // Test pagination with skip
-    track_github_json()
-        .args(["issue", "search", "is:open", "--limit", "2", "--skip", "0"])
+    let first = track_github_json()
+        .args(["issue", "search", "is:open", "--limit", "3"])
         .assert()
         .success();
+    let page = track_github_json()
+        .args([
+            "issue",
+            "search",
+            &format!("project: {GITHUB_PROJECT} #Unresolved"),
+            "--limit",
+            "2",
+            "--skip",
+            "1",
+        ])
+        .assert()
+        .success();
+    let expected = parse_jsonl_bytes(&first.get_output().stdout);
+    let actual = parse_jsonl_bytes(&page.get_output().stdout);
+    assert!(
+        expected
+            .iter()
+            .skip(1)
+            .map(|i| &i["key"])
+            .eq(actual.iter().map(|i| &i["key"]))
+    );
 }
 
 // ============================================================================
@@ -1658,7 +1695,7 @@ fn test_github_strict_validation_refuses_what_github_would_drop() {
         ])
         .assert()
         .code(5)
-        .stderr(predicate::str::contains("Unknown field 'Labels'"));
+        .stderr(predicate::str::contains("Use --tag"));
 }
 
 #[test]
@@ -1676,4 +1713,267 @@ fn test_github_strict_validation_takes_the_state_shorthand() {
         .success()
         .stderr(predicate::str::contains("Unknown field").not())
         .stderr(predicate::str::contains("Invalid value").not());
+}
+
+const TEST_REPO: &str = r#"{"id":1,"name":"repo","full_name":"test/repo"}"#;
+
+#[test]
+fn github_schema_keeps_v2_fields_and_explains_dedicated_options() {
+    let dir = temp_dir();
+    let server = MockHttp::json(TEST_REPO);
+    let result = track_github_at(&dir, server.port())
+        .args(["-o", "jsonl", "p", "f", "test/repo"])
+        .assert()
+        .success();
+    let schema: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    for (name, flag) in [
+        ("Assignee", "--assignee"),
+        ("Labels", "--tag"),
+        ("Milestone", "--milestone"),
+    ] {
+        let field = schema["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == name)
+            .unwrap();
+        assert!(field["read_only_hint"].as_str().unwrap().contains(flag));
+    }
+}
+
+#[test]
+fn github_fields_use_typed_create_and_combined_patch() {
+    use common::http::Response;
+    use serde_json::json;
+    let dir = temp_dir();
+    let server = MockHttp::start(8, |req| {
+        if req.path() == "/repos/test/repo" {
+            return Response::ok(TEST_REPO);
+        }
+        let mut item = mock_github_issue_json(42, "Test");
+        if req.method == "PATCH" {
+            item["state"] = json!("closed");
+            item["state_reason"] = json!("completed");
+        }
+        Response::ok(item.to_string())
+    });
+    track_github_at(&dir, server.port())
+        .args([
+            "i",
+            "new",
+            "-p",
+            "test/repo",
+            "-s",
+            "Test",
+            "-f",
+            "Stage=Develop",
+            "-f",
+            "Assignee=alice",
+            "--validate",
+        ])
+        .assert()
+        .success()
+        .stderr("");
+    track_github_at(&dir, server.port())
+        .args([
+            "i",
+            "u",
+            "42",
+            "-f",
+            "State=done",
+            "-f",
+            "Assignee=",
+            "--title",
+            "Test",
+            "--validate",
+        ])
+        .assert()
+        .success()
+        .stderr("");
+    let writes: Vec<_> = server
+        .requests()
+        .iter()
+        .filter(|r| r.method != "GET")
+        .map(|r| (r.method.clone(), r.body_json()))
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            (
+                "POST".to_string(),
+                json!({"title":"Test","assignees":["alice"]})
+            ),
+            (
+                "PATCH".to_string(),
+                json!({"title":"Test","state":"closed","state_reason":"completed","assignees":[]})
+            ),
+        ]
+    );
+}
+
+#[test]
+fn github_shortcuts_accept_explicit_workflow_fields_and_close_reasons() {
+    use common::http::Response;
+    let dir = temp_dir();
+    let server = MockHttp::start(10, |req| {
+        let mut issue = mock_github_issue_json(42, "Test");
+        if req.method == "PATCH" {
+            let input = req.body_json();
+            issue["state"] = input["state"].clone();
+            issue["state_reason"] = input["state_reason"].clone();
+        }
+        Response::ok(issue.to_string())
+    });
+    for (cmd, field, name) in [
+        ("start", "Status", "Develop"),
+        ("done", "Stage", "not planned"),
+        ("start", "State", "reopened"),
+    ] {
+        track_github_at(&dir, server.port())
+            .args(["i", cmd, "42", "--field", field, "--state", name])
+            .assert()
+            .success()
+            .stderr("");
+    }
+    let writes: Vec<_> = server
+        .requests()
+        .iter()
+        .filter(|r| r.method == "PATCH")
+        .map(|r| r.body_json())
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            serde_json::json!({"state":"open"}),
+            serde_json::json!({"state":"closed","state_reason":"not_planned"}),
+            serde_json::json!({"state":"open"}),
+        ]
+    );
+}
+
+#[test]
+fn github_rejected_combined_edits_never_close_the_issue() {
+    use common::http::Response;
+    let dir = temp_dir();
+    let server = MockHttp::start(12, |req| {
+        if req.path().ends_with("/milestones") {
+            return Response::ok("[]");
+        }
+        Response::ok(mock_github_issue_json(42, "Test").to_string())
+    });
+    for extra in [
+        ["--milestone", "missing"],
+        ["--expected-version", "stale"],
+        ["--parent", "another/repo#42"],
+    ] {
+        track_github_at(&dir, server.port())
+            .args(["i", "u", "42", "--state", "closed", "--title", "Test"])
+            .args(extra)
+            .assert()
+            .code(5);
+    }
+    assert!(server.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn github_rejects_ignored_or_conflicting_fields_before_writes() {
+    let dir = temp_dir();
+    let server = MockHttp::json(TEST_REPO);
+    for flags in [
+        &["--priority", "High"][..],
+        &["--kind", "Bug"],
+        &["-f", "Status=Done", "--state", "Open"],
+        &["-f", "Assignee=alice", "--assignee", "bob"],
+        &["-f", "Milestone=next"],
+    ] {
+        track_github_at(&dir, server.port())
+            .args([
+                "i",
+                "new",
+                "-p",
+                "test/repo",
+                "-s",
+                "Test",
+                "--dry-run",
+                "--validate",
+            ])
+            .args(flags)
+            .assert()
+            .code(5);
+    }
+}
+
+#[test]
+fn github_checks_parent_and_initial_state_before_creating() {
+    let dir = temp_dir();
+    let server = MockHttp::json(TEST_REPO);
+    for args in [["--parent", "other/repo#1"], ["--state", "unknown"]] {
+        track_github_at(&dir, server.port())
+            .args(["i", "new", "-p", "test/repo", "-s", "Test", "--no-validate"])
+            .args(args)
+            .assert()
+            .code(5);
+    }
+    assert!(server.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn github_resume_recovers_failed_close_and_parent_link_without_recreating() {
+    use common::http::Response;
+    use serde_json::json;
+    let dir = temp_dir();
+    let journal = dir.join("resume.json");
+    let path = journal.clone();
+    let mut closed = false;
+    let mut linked = false;
+    let server = MockHttp::start(20, move |req| {
+        if req.path() == "/repos/test/repo" {
+            return Response::ok(TEST_REPO);
+        }
+        let mut issue = mock_github_issue_json(42, "Test");
+        if req.method == "PATCH" {
+            let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["pending_create"], json!([0, "test/repo#42"]));
+            closed = true;
+            return Response::status(422, r#"{"message":"ambiguous close"}"#);
+        }
+        if req.path().ends_with("/sub_issues") {
+            assert_eq!(req.body_json()["sub_issue_id"], 1042);
+            linked = true;
+            return Response::status(422, r#"{"message":"ambiguous link"}"#);
+        }
+        if closed {
+            issue["state"] = json!("closed");
+            issue["state_reason"] = json!("completed");
+        }
+        if linked {
+            issue["parent_issue_url"] = json!("https://api.github.com/repos/test/repo/issues/7");
+        }
+        Response::ok(issue.to_string())
+    });
+    let plan = json!({"version":3,"operations":[{"op":"create_item","project":"test/repo","title":"Test","status":"closed","parent_key":"test/repo#7"}]});
+    for code in [6, 6, 0, 0] {
+        let output = track_github_at(&dir, server.port())
+            .args(["-o", "jsonl", "apply", "-", "--resume"])
+            .arg(&journal)
+            .write_stdin(plan.to_string())
+            .assert()
+            .code(code);
+        let result: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(result["results"][0]["key"], "test/repo#42");
+    }
+    let writes: Vec<_> = server
+        .requests()
+        .iter()
+        .filter(|r| r.method != "GET")
+        .map(|r| format!("{} {}", r.method, r.path()))
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            "POST /repos/test/repo/issues",
+            "PATCH /repos/test/repo/issues/42",
+            "POST /repos/test/repo/issues/7/sub_issues"
+        ]
+    );
 }

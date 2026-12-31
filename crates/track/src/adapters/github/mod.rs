@@ -465,6 +465,130 @@ impl GitHubAdapter {
         Ok(())
     }
 
+    fn update_fields(
+        &self,
+        key: &str,
+        patch: &WorkItemPatch,
+        transition: Option<&TransitionRequest>,
+    ) -> DomainResult<WorkItem> {
+        reject_unknown_attributes(patch.attributes.keys().map(String::as_str))?;
+
+        reject_unsupported_fields(
+            !matches!(patch.kind, Patch::Unchanged),
+            !matches!(patch.priority, Patch::Unchanged),
+        )?;
+        let number = self.resolve_configured_issue_number(key)?;
+        let parent = match &patch.parent_key {
+            Patch::Set(parent_key) => {
+                let parent_number = self.resolve_configured_issue_number(parent_key)?;
+                if parent_number == number {
+                    return Err(DomainError::InvalidInput(
+                        "An issue cannot be its own parent".into(),
+                    ));
+                }
+                Some((parent_key, parent_number))
+            }
+            _ => None,
+        };
+        let mut update = UpdateGitHubIssue::default();
+        if let Some(req) = transition {
+            if !req.transition_attributes.is_empty() {
+                return Err(DomainError::Unsupported(
+                    "GitHub does not support transition attributes".into(),
+                ));
+            }
+            let (state, reason) = resolve_transition_target(&req.target)?;
+            update.state = Some(state.into());
+            update.state_reason = reason.map(str::to_owned);
+        }
+        // Always fetch first so pull requests are never mutated and expected_version is enforced.
+        let (existing_issue, existing_etag) = self.fetch_issue_raw(number, key)?;
+        if existing_issue.is_pull_request() {
+            return Err(DomainError::ItemNotFound(key.to_string()));
+        }
+        let actual_version = existing_etag
+            .as_deref()
+            .or(Some(existing_issue.updated_at.as_str()));
+        check_expected_version(patch.expected_version.as_deref(), actual_version, key)?;
+
+        if let Some(req) = transition {
+            check_expected_version(req.expected_version.as_deref(), actual_version, key)?;
+        }
+        update.title.clone_from(&patch.title);
+        update.body = patch
+            .body
+            .apply(existing_issue.body.as_deref())
+            .map(|opt| opt.unwrap_or_default());
+
+        let existing_labels: Vec<String> = existing_issue
+            .labels
+            .iter()
+            .map(|l| l.name.clone())
+            .collect();
+        update.labels = patch.labels.apply_to(&existing_labels);
+
+        update.assignees = match &patch.assignees {
+            Patch::Unchanged => None,
+            Patch::Clear => Some(Vec::new()),
+            Patch::Set(list) => Some(list.clone()),
+        };
+
+        update.milestone = match &patch.milestone {
+            Patch::Unchanged => None,
+            Patch::Clear => Some(None),
+            Patch::Set(m) => Some(Some(self.resolve_milestone_number_in(
+                &self.owner,
+                &self.repo,
+                m,
+            )?)),
+        };
+
+        let (updated_issue, etag) = if !update.is_empty() {
+            self.update_issue_raw_in(&self.owner, &self.repo, number, &update, key)?
+        } else {
+            (existing_issue, existing_etag)
+        };
+
+        let mut parent_override = None;
+        if let Some((parent_key, parent_number)) = parent {
+            self.add_sub_issue_in(
+                &self.owner,
+                &self.repo,
+                parent_number,
+                updated_issue.id,
+                parent_key,
+            )?;
+            parent_override = Some(Some(format!(
+                "{}/{}#{parent_number}",
+                self.owner, self.repo
+            )));
+        } else if matches!(patch.parent_key, Patch::Clear) {
+            if let Some(parent_url) = updated_issue.parent_issue_url.as_deref()
+                && let Some(parent_key) = convert::parse_issue_key_from_api_url(parent_url)
+                && let Ok((repo_opt, parent_number)) = parse_issue_key(&parent_key)
+            {
+                let (p_owner, p_repo) =
+                    repo_opt.unwrap_or_else(|| (self.owner.clone(), self.repo.clone()));
+                self.remove_sub_issue_in(&p_owner, &p_repo, parent_number, updated_issue.id)
+                    .map_err(|err| map_item_not_found(err, &parent_key))?;
+            }
+            parent_override = Some(None);
+        }
+
+        if let Some(comment) = transition
+            .and_then(|t| t.comment.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            self.add_comment(key, comment)?;
+        }
+
+        let mut item = github_issue_to_work_item(updated_issue, &self.owner, &self.repo, etag);
+        if let Some(override_parent) = parent_override {
+            item.parent_key = override_parent;
+        }
+        Ok(item)
+    }
+
     fn resolve_milestone_number_in(
         &self,
         owner: &str,
@@ -733,195 +857,104 @@ impl CorePort for GitHubAdapter {
     }
 
     fn create_item(&self, cmd: &CreateWorkItem) -> DomainResult<WorkItem> {
+        self.create_item_with_checkpoint(cmd, None, &mut |_| Ok(()))
+    }
+
+    fn create_item_with_checkpoint(
+        &self,
+        cmd: &CreateWorkItem,
+        existing: Option<&str>,
+        checkpoint: &mut dyn FnMut(&str) -> DomainResult<()>,
+    ) -> DomainResult<WorkItem> {
         reject_unknown_attributes(cmd.attributes.keys().map(String::as_str))?;
-
-        let (target_owner, target_repo) = self.resolve_repo_pair(Some(&cmd.project_key));
-        let milestone = match cmd.milestone.as_deref() {
-            Some(m) => Some(self.resolve_milestone_number_in(&target_owner, &target_repo, m)?),
-            None => None,
+        reject_unsupported_fields(cmd.kind.is_some(), cmd.priority.is_some())?;
+        let (owner, repo) = self.resolve_repo_pair(Some(&cmd.project_key));
+        let initial = cmd
+            .initial_status
+            .as_ref()
+            .map(resolve_transition_target)
+            .transpose()?;
+        let parent = cmd
+            .parent_key
+            .as_deref()
+            .map(|key| {
+                self.resolve_issue_number_for_repo(key, &owner, &repo)
+                    .map(|number| (key, number))
+            })
+            .transpose()?;
+        let partial = |key: &str, step, err: DomainError| DomainError::PartialCreate {
+            key: key.to_owned(),
+            step,
+            message: err.to_string(),
         };
-        let payload = create_issue_payload(cmd, milestone);
-        let (mut created, mut etag) =
-            self.create_issue_raw_in(&target_owner, &target_repo, &payload)?;
-        let created_key = format!("{target_owner}/{target_repo}#{}", created.number);
 
-        if let Some(ref initial) = cmd.initial_status {
-            let (state, state_reason) = resolve_transition_target(initial)?;
-            if state == "closed" {
-                let update = UpdateGitHubIssue {
-                    state: Some(state.to_string()),
-                    state_reason: state_reason.map(str::to_string),
-                    ..Default::default()
-                };
-                let (updated, new_etag) = self.update_issue_raw_in(
-                    &target_owner,
-                    &target_repo,
-                    created.number,
-                    &update,
-                    &created_key,
-                )?;
-                created = updated;
-                etag = new_etag;
+        let (mut created, mut etag) = if let Some(key) = existing {
+            let number = self.resolve_issue_number_for_repo(key, &owner, &repo)?;
+            let (issue, etag) = self
+                .fetch_issue_raw_in(&owner, &repo, number, key)
+                .map_err(|err| partial(key, "read-back", err))?;
+            if issue.is_pull_request() {
+                return Err(DomainError::ItemNotFound(key.into()));
             }
+            (issue, etag)
+        } else {
+            let milestone = cmd
+                .milestone
+                .as_deref()
+                .map(|m| self.resolve_milestone_number_in(&owner, &repo, m))
+                .transpose()?;
+            self.create_issue_raw_in(&owner, &repo, &create_issue_payload(cmd, milestone))?
+        };
+        let key = format!("{owner}/{repo}#{}", created.number);
+        if existing.is_none() {
+            checkpoint(&key).map_err(|err| partial(&key, "checkpoint", err))?;
         }
 
-        let mut linked_parent_key = None;
-        if let Some(ref parent_key) = cmd.parent_key {
-            let parent_number =
-                self.resolve_issue_number_for_repo(parent_key, &target_owner, &target_repo)?;
-            self.add_sub_issue_in(
-                &target_owner,
-                &target_repo,
-                parent_number,
-                created.id,
-                parent_key,
-            )?;
-            linked_parent_key = Some(format!("{target_owner}/{target_repo}#{parent_number}"));
+        if let Some(("closed", reason)) = initial
+            && (created.state != "closed" || created.state_reason.as_deref() != reason)
+        {
+            let update = UpdateGitHubIssue {
+                state: Some("closed".into()),
+                state_reason: reason.map(str::to_owned),
+                ..Default::default()
+            };
+            (created, etag) = self
+                .update_issue_raw_in(&owner, &repo, created.number, &update, &key)
+                .map_err(|err| partial(&key, "initial transition", err))?;
         }
 
-        let mut item = github_issue_to_work_item(created, &target_owner, &target_repo, etag);
-        if item.parent_key.is_none() {
-            item.parent_key = linked_parent_key;
+        let id = created.id;
+        let mut item = github_issue_to_work_item(created, &owner, &repo, etag);
+        if let Some((parent_key, number)) = parent {
+            let target = format!("{owner}/{repo}#{number}");
+            if !item
+                .parent_key
+                .as_deref()
+                .is_some_and(|k| k.eq_ignore_ascii_case(&target))
+            {
+                self.add_sub_issue_in(&owner, &repo, number, id, parent_key)
+                    .map_err(|err| partial(&key, "parent link", err))?;
+                item.parent_key = Some(target);
+            }
         }
         Ok(item)
     }
 
     fn patch_item(&self, key: &str, patch: &WorkItemPatch) -> DomainResult<WorkItem> {
-        reject_unknown_attributes(patch.attributes.keys().map(String::as_str))?;
+        self.update_fields(key, patch, None)
+    }
 
-        let number = self.resolve_configured_issue_number(key)?;
-        // Always fetch first so pull requests are never mutated and expected_version is enforced.
-        let (existing_issue, existing_etag) = self.fetch_issue_raw(number, key)?;
-        if existing_issue.is_pull_request() {
-            return Err(DomainError::ItemNotFound(key.to_string()));
-        }
-        let actual_version = existing_etag
-            .as_deref()
-            .or(Some(existing_issue.updated_at.as_str()));
-        check_expected_version(patch.expected_version.as_deref(), actual_version, key)?;
-
-        let body = patch
-            .body
-            .apply(existing_issue.body.as_deref())
-            .map(|opt| opt.unwrap_or_default());
-
-        let existing_labels: Vec<String> = existing_issue
-            .labels
-            .iter()
-            .map(|l| l.name.clone())
-            .collect();
-        let labels = patch.labels.apply_to(&existing_labels);
-
-        let assignees = match &patch.assignees {
-            Patch::Unchanged => None,
-            Patch::Clear => Some(Vec::new()),
-            Patch::Set(list) => Some(list.clone()),
-        };
-
-        let milestone = match &patch.milestone {
-            Patch::Unchanged => None,
-            Patch::Clear => Some(None),
-            Patch::Set(m) => Some(Some(self.resolve_milestone_number_in(
-                &self.owner,
-                &self.repo,
-                m,
-            )?)),
-        };
-
-        let update = UpdateGitHubIssue {
-            title: patch.title.clone(),
-            body,
-            state: None,
-            state_reason: None,
-            labels,
-            assignees,
-            milestone,
-        };
-
-        let (updated_issue, etag) = if !update.is_empty() {
-            self.update_issue_raw_in(&self.owner, &self.repo, number, &update, key)?
-        } else {
-            (existing_issue, existing_etag)
-        };
-
-        let mut parent_override = None;
-        match &patch.parent_key {
-            Patch::Unchanged => {}
-            Patch::Set(parent_key) => {
-                let parent_number = self.resolve_configured_issue_number(parent_key)?;
-                self.add_sub_issue_in(
-                    &self.owner,
-                    &self.repo,
-                    parent_number,
-                    updated_issue.id,
-                    parent_key,
-                )?;
-                parent_override = Some(Some(format!(
-                    "{}/{}#{parent_number}",
-                    self.owner, self.repo
-                )));
-            }
-            Patch::Clear => {
-                if let Some(parent_url) = updated_issue.parent_issue_url.as_deref()
-                    && let Some(parent_key) = convert::parse_issue_key_from_api_url(parent_url)
-                    && let Ok((repo_opt, parent_number)) = parse_issue_key(&parent_key)
-                {
-                    let (p_owner, p_repo) =
-                        repo_opt.unwrap_or_else(|| (self.owner.clone(), self.repo.clone()));
-                    self.remove_sub_issue_in(&p_owner, &p_repo, parent_number, updated_issue.id)
-                        .map_err(|err| map_item_not_found(err, &parent_key))?;
-                }
-                parent_override = Some(None);
-            }
-        }
-
-        let mut item = github_issue_to_work_item(updated_issue, &self.owner, &self.repo, etag);
-        if let Some(override_parent) = parent_override {
-            item.parent_key = override_parent;
-        }
-        Ok(item)
+    fn patch_with_transition(
+        &self,
+        key: &str,
+        patch: &WorkItemPatch,
+        transition: &TransitionRequest,
+    ) -> Option<DomainResult<WorkItem>> {
+        Some(self.update_fields(key, patch, Some(transition)))
     }
 
     fn transition_item(&self, key: &str, req: &TransitionRequest) -> DomainResult<WorkItem> {
-        if !req.transition_attributes.is_empty() {
-            return Err(DomainError::Unsupported(
-                "GitHub does not support transition attributes".to_string(),
-            ));
-        }
-
-        let number = self.resolve_configured_issue_number(key)?;
-        let (state, state_reason) = resolve_transition_target(&req.target)?;
-
-        // Always fetch first so pull requests are never closed/reopened and expected_version is enforced.
-        let (existing, existing_etag) = self.fetch_issue_raw(number, key)?;
-        if existing.is_pull_request() {
-            return Err(DomainError::ItemNotFound(key.to_string()));
-        }
-        let actual_version = existing_etag
-            .as_deref()
-            .or(Some(existing.updated_at.as_str()));
-        check_expected_version(req.expected_version.as_deref(), actual_version, key)?;
-
-        let update = UpdateGitHubIssue {
-            state: Some(state.to_string()),
-            state_reason: state_reason.map(str::to_string),
-            ..Default::default()
-        };
-        let (updated, etag) =
-            self.update_issue_raw_in(&self.owner, &self.repo, number, &update, key)?;
-
-        if let Some(comment_body) = req.comment.as_deref()
-            && !comment_body.is_empty()
-        {
-            self.add_comment(key, comment_body)?;
-        }
-
-        Ok(github_issue_to_work_item(
-            updated,
-            &self.owner,
-            &self.repo,
-            etag,
-        ))
+        self.update_fields(key, &WorkItemPatch::default(), Some(req))
     }
 
     fn list_comments(&self, key: &str, page_req: PageReq) -> DomainResult<Page<Comment>> {
@@ -1296,6 +1329,16 @@ fn parse_issue_key(id: &str) -> DomainResult<(Option<(String, String)>, u64)> {
     Err(DomainError::InvalidInput(format!(
         "Invalid GitHub issue identifier: '{id}'. Expected a number or 'owner/repo#number' format."
     )))
+}
+
+fn reject_unsupported_fields(kind: bool, priority: bool) -> DomainResult<()> {
+    if kind || priority {
+        return Err(DomainError::Unsupported(
+            "The GitHub adapter cannot write issue types or priorities. Use --label instead."
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 fn reject_unknown_attributes<'a>(names: impl Iterator<Item = &'a str>) -> DomainResult<()> {

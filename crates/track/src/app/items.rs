@@ -1230,10 +1230,18 @@ fn verify_target(
 ) {
     match target {
         TransitionTarget::StatusName(requested) => {
-            let expected = schema
-                .and_then(|s| s.find_status(requested, kind))
-                .map_or(requested.as_str(), |s| &s.name);
-            if !unicode_eq_ignore_case(&actual_status.name, expected) {
+            let expected = schema.and_then(|s| s.find_status(requested, kind));
+            // A close reason may be the only distinction between two terminal
+            // statuses. GitHub returns "closed" for both done and canceled.
+            let matches_reason = schema.is_some_and(|s| {
+                s.is_project_independent
+                    && actual_status.stage == StageCategory::Canceled
+                    && expected.is_some_and(|e| e.stage == actual_status.stage)
+                    && s.find_status(&actual_status.name, kind)
+                        .is_some_and(|e| e.stage == StageCategory::Done)
+            });
+            let name = expected.map_or(requested.as_str(), |s| &s.name);
+            if !matches_reason && !unicode_eq_ignore_case(&actual_status.name, name) {
                 warnings.push(format!(
                     "Requested {context_label} '{requested}' did not take effect on '{key}' (actual status: '{}')",
                     actual_status.name

@@ -173,7 +173,14 @@ fn project_schema_is_static_and_project_independent() {
     assert_eq!(schema.states[0].stage, StageCategory::Todo);
     assert_eq!(
         schema.states[0].aliases,
-        vec!["reopen", "reopened", "in progress"]
+        vec![
+            "reopen",
+            "reopened",
+            "in progress",
+            "develop",
+            "todo",
+            "triage"
+        ]
     );
     assert_eq!(schema.states[1].name, "closed");
     assert_eq!(schema.states[1].stage, StageCategory::Done);
@@ -185,7 +192,7 @@ fn project_schema_is_static_and_project_independent() {
     assert_eq!(schema.states[2].stage, StageCategory::Canceled);
     assert_eq!(
         schema.states[2].aliases,
-        vec!["canceled", "cancelled", "wontfix"]
+        vec!["canceled", "cancelled", "wontfix", "not planned"]
     );
 }
 
@@ -1666,4 +1673,61 @@ fn remove_relation_resolves_bare_issue_number_fallback_and_doc_attachments_work(
     let listed = port.list_doc_attachments("Home").unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].name, "spec.txt");
+}
+
+#[test]
+fn github_query_translates_legacy_state_and_label_shortcuts() {
+    for (query, expected) in [
+        (
+            "project: owner/repo #Unresolved #bug",
+            "repo:owner/repo is:open label:bug is:issue",
+        ),
+        (
+            "project:owner/repo #Open",
+            "repo:owner/repo is:open is:issue",
+        ),
+        (
+            "#closed #Resolved",
+            "repo:owner/repo is:closed is:closed is:issue",
+        ),
+        ("#Resolved", "repo:owner/repo is:closed is:issue"),
+    ] {
+        let native = QueryInput::Native {
+            query: query.into(),
+            project: None,
+        };
+        assert_eq!(
+            compile_query(&native, "owner", "repo")
+                .unwrap()
+                .q
+                .as_deref(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn github_query_preserves_native_projects_quoted_phrases_and_issue_numbers() {
+    for (query, expected) in [
+        (
+            r#"project:org/12 "find #closed repo:other/repo" #42"#,
+            r#"repo:owner/repo project:org/12 "find #closed repo:other/repo" #42 is:issue"#,
+        ),
+        (
+            r#"repo:other/repo is:issue #open #"help wanted""#,
+            r#"repo:other/repo is:issue is:open label:"help wanted""#,
+        ),
+    ] {
+        let native = QueryInput::Native {
+            query: query.into(),
+            project: None,
+        };
+        assert_eq!(
+            compile_query(&native, "owner", "repo")
+                .unwrap()
+                .q
+                .as_deref(),
+            Some(expected)
+        );
+    }
 }
