@@ -33,6 +33,43 @@ The [backend checklist](../../README.md#adding-a-backend) separates those steps.
 The release workflow can publish on a push to `main`. Review the validation results
 on [#531](https://github.com/OrekGames/track-cli/pull/531) before merging.
 
+### Validation
+
+The [tested implementation](https://github.com/OrekGames/track-cli/tree/c6d205f)
+passed the following checks on Linux. Counts for subsets overlap with the workspace.
+
+| Check | Result |
+| --- | --- |
+| Workspace with all features | 890 passed, 151 opt-in tests excluded from this run |
+| Standalone core and mock-free host library | 68 and 229 passed |
+| Seven integration suites with the mock feature disabled | 94 passed |
+| Formatting, strict Clippy in both feature configurations, rustdoc and release build | Passed |
+| Frozen command contracts plus the fictional extension | 14 passed. The mock-free CLI rejected all test-only backend names. |
+| Compatibility | Compared v2.0.1 and v3 CLI requests and results, including relationship direction, previews, migration examples and retry behavior. |
+| Selected live integration tests | 96 passed with zero skips. YouTrack 16, Jira 37, Linear 6, GitHub 20, GitLab 17. |
+
+Live validation uncovered missing GitHub templates, a changed date cutoff
+and incorrect project lookup for native numeric issue IDs. Regression tests now
+cover [template discovery and search](../../crates/track/tests/workflow_integration_tests.rs)
+and [validated native-ID edits](../../crates/track/tests/youtrack_regressions.rs).
+A separate [recovery test](../../crates/track-core/src/app/plan.rs) checks
+completed operation statuses and target keys.
+A simulated failure between create and link verified v3 journal compatibility
+across the extraction in both directions, with a single create.
+
+The release CLI also ran against all five services. We checked relationship
+direction at both endpoints, compared supported operations with v2.0.1 and
+verified test record cleanup independently. The server rejected the v2 YouTrack
+`recent` template. The equivalent native date range returned the same ordered
+keys as the v3 template.
+
+The remaining 55 opt-in tests were excluded. Some require a specific writable
+project, change shared settings or leave records behind. We exercised supported
+writes on disposable records and used isolated fixtures for GitHub and GitLab
+wiki writes and GitLab uploads. No compatibility blocker remains on the paths
+exercised. Check platform results on [#531](https://github.com/OrekGames/track-cli/pull/531)
+before merging and publishing a release.
+
 ## Delegation and handoffs
 
 One lead integrates the changes, owns the checklist and reviews cross-cutting
@@ -224,7 +261,7 @@ each merge and the full matrix on the combined tree.
 - [x] Run the [offline checks](#offline-checks). Review all provider comparisons
   and direct adapter imports remaining in shared handlers and services. A name
   displayed in an error is fine. A name selecting workflow behavior fails review.
-- [ ] Rebuild the release CLI without mocks. For authorized live checks, use the
+- [x] Rebuild the release CLI without mocks. For authorized live checks, use the
   [live validation procedure](#live-validation). Include a Linear link created
   by each path and inspect the actual dependency from both endpoints.
 - [x] Have a reviewer who did not implement the fix inspect the raw outbound
@@ -232,7 +269,7 @@ each merge and the full matrix on the combined tree.
 
 ### J. Decide whether to release · lead
 
-- [ ] Review H and I together. Keep #531 open if a wrong write, silently ignored
+- [x] Review H and I together. Keep #531 open if a wrong write, silently ignored
   filter, duplicated create or unexplained compatibility failure remains. Record
   the relevant regression tests, platform results, live coverage and cleanup.
 - [x] Check [the release workflow](../../.github/workflows/release.yml) before
@@ -338,7 +375,7 @@ a custom field and no wiki. Use native states `Building` and `Shipped`.
 
 ### P. Review the extension · independent reviewer
 
-- [ ] Compare O against N's starting revision. Require **zero provider-specific
+- [x] Compare O against N's starting revision. Require **zero provider-specific
   edits to shared handlers, domain or application services**. Confirm the fake
   cannot be selected in a production build. Re-run the [offline checks](#offline-checks).
 - [x] Record the integration files and any necessary shared contract changes

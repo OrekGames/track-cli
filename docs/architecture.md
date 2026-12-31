@@ -79,9 +79,8 @@ For a project-scoped write, the service uses a plan-local hint or the project
 in a readable issue key. For an opaque ID, including a pair of numbers,
 Track reads the issue to obtain its project. Only a project-independent schema
 can rely on the configured default in this case. A failed lookup stops the write.
-Before turning a named assignment
-into a transition, the service confirms the field role against the current
-project schema once per command.
+Before turning a named assignment into a transition, the service confirms
+the field role against the current project schema once per command.
 
 ## How provider policies enter the core
 
@@ -145,6 +144,18 @@ The plan result records the failed operation’s `error_code` separately from
 the command’s exit status. For example, a stale version remains a `conflict`
 even after another operation has succeeded. The plan as a whole can then
 report partial completion. A failed checkpoint needs reconciliation before retry.
+
+### Rust callers migrating from the early v3 branch
+
+The host re-exports the core modules. Code constructing `PlanExecOpts` now
+passes `journal: None` or a borrowed `ResumeJournalPort` instead of a filesystem
+path. The CLI provides the filesystem adapter. Embedders supply a store when
+using resume. A `PlanOpOutcome` literal needs `error_code: None` on success and
+`Some(error.error_code())` on failure. Consumers of JSONL should allow this
+optional field on failed results. A missing field remains valid in older journals.
+
+Adapters that construct `FilterCaps` explicitly must set `priority_sort` independently
+of `priorities`. Older serialized capabilities default to no priority sorting.
 
 ## Adding a backend
 
