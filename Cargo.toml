@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/track", "crates/agent-harness"]
+members = ["crates/track", "crates/track-core", "crates/agent-harness"]
 default-members = ["crates/track"]
 resolver = "2"
 

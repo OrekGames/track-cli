@@ -1605,10 +1605,21 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+ "track-core",
  "ureq",
  "urlencoding",
  "webpki-root-certs",
  "webpki-roots",
+]
+
+[[package]]
+name = "track-core"
+version = "3.0.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

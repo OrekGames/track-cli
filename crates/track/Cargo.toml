@@ -17,6 +17,7 @@ default = ["mock"]
 mock = []
 
 [dependencies]
+track-core = { path = "../track-core" }
 clap = { workspace = true }
 clap_complete = { workspace = true }
 serde = { workspace = true }

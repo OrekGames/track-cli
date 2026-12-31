@@ -26,7 +26,7 @@ pub enum RelationKind {
 impl RelationKind {
     /// Resolve a user's spelling from the source item's perspective. A canonical
     /// name is never an alias, even if an adapter accidentally lists it.
-    pub(crate) fn resolve(input: &str, aliases: &[(&str, Self)]) -> Result<Self, String> {
+    pub fn resolve(input: &str, aliases: &[(&str, Self)]) -> Result<Self, String> {
         let input = input.trim();
         let fallback = input.parse::<Self>()?;
         if !matches!(fallback, Self::Custom(_)) && input.eq_ignore_ascii_case(fallback.as_str()) {

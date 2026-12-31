@@ -5,15 +5,14 @@ pub mod app;
 pub(crate) mod cli;
 pub(crate) mod commands;
 pub(crate) mod config;
-pub mod domain;
 mod entrypoint;
 pub(crate) mod errors;
 pub(crate) mod fsutil;
 pub(crate) mod output;
-pub mod ports;
 pub(crate) mod token_guard;
 
 pub use entrypoint::cli_main;
+pub use track_core::{domain, ports};
 
 #[cfg(feature = "mock")]
 pub use adapters::mock;
