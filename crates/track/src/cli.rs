@@ -1026,7 +1026,7 @@ pub enum IssueCommands {
     Start {
         #[arg(value_delimiter = ',', required = true)]
         ids: Vec<String>,
-        /// YouTrack state field or Jira Status (defaults to the primary workflow field)
+        /// YouTrack state field or Jira/Linear Status (defaults to the primary workflow field)
         #[arg(long)]
         field: Option<String>,
         /// Explicit workflow status name (defaults to project schema's default InProgress status)
@@ -1038,7 +1038,7 @@ pub enum IssueCommands {
     Complete {
         #[arg(value_delimiter = ',', required = true)]
         ids: Vec<String>,
-        /// YouTrack state field or Jira Status (defaults to the primary workflow field)
+        /// YouTrack state field or Jira/Linear Status (defaults to the primary workflow field)
         #[arg(long)]
         field: Option<String>,
         /// Explicit workflow status name (defaults to project schema's default Done status)

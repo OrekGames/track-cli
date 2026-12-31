@@ -9,6 +9,9 @@
 
 #![allow(dead_code)]
 
+// Production builds omit the library's test_http re-export. Compile the
+// fixture into the integration test itself when testing that binary.
+#[cfg_attr(not(feature = "mock"), path = "../../src/adapters/test_http.rs")]
 pub mod http;
 
 use assert_cmd::Command;
@@ -250,6 +253,7 @@ pub fn copy_dir_recursive(from: &Path, to: &Path) {
 
 /// Copy the scenario `name` into `dir` with an empty call log, so the test
 /// can change it and read back only its own calls. Returns the copy.
+#[cfg(feature = "mock")]
 pub fn copy_scenario(dir: &Path, name: &str) -> PathBuf {
     let scenario = dir.join(name);
     copy_dir_recursive(&fixtures_path().join(name), &scenario);
@@ -259,6 +263,7 @@ pub fn copy_scenario(dir: &Path, name: &str) -> PathBuf {
 
 /// Every call the mock logged for `scenario` (method and arguments), oldest
 /// first.
+#[cfg(feature = "mock")]
 pub fn mock_calls(scenario: &Path) -> Vec<Value> {
     fs::read_to_string(track::mock::call_log_path(scenario))
         .unwrap_or_default()
@@ -268,6 +273,7 @@ pub fn mock_calls(scenario: &Path) -> Vec<Value> {
 }
 
 /// The methods of [`mock_calls`].
+#[cfg(feature = "mock")]
 pub fn mock_call_methods(scenario: &Path) -> Vec<String> {
     mock_calls(scenario)
         .iter()

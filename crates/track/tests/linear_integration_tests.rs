@@ -93,7 +93,10 @@ fn run_jsonl(cmd: assert_cmd::Command) -> Result<Vec<Value>> {
 fn delete_issue_best_effort(id: &str) {
     let mut cmd = track_linear();
     cmd.args(["issue", "delete", id]);
-    let _ = cmd.output();
+    match cmd.output() {
+        Ok(output) if output.status.success() => eprintln!("Deleted temporary issue {id}"),
+        _ => eprintln!("Cleanup failed for temporary issue {id}"),
+    }
 }
 
 fn delete_tag_best_effort(name: &str) {
@@ -220,6 +223,7 @@ fn test_linear_project_list_get_and_fields() -> Result<()> {
         .iter()
         .filter_map(|field| field["name"].as_str())
         .collect::<Vec<_>>();
+    ensure!(names.contains(&"Labels"), "Linear Labels field missing");
     ensure!(names.contains(&"Project"), "Linear Project field missing");
     ensure!(names.contains(&"Estimate"), "Estimate field missing");
     ensure!(names.contains(&"Due Date"), "Due Date field missing");
@@ -242,6 +246,25 @@ fn test_linear_issue_search_read_only() -> Result<()> {
     let issues = run_jsonl(cmd)?;
     ensure!(issues.len() <= 5, "issue search exceeded requested limit");
 
+    // Both spellings are documented. A length bound alone accepts an empty
+    // result when a broken parser sends the team clause to full-text search.
+    let mut cmd = track_linear_json();
+    cmd.args([
+        "issue",
+        "search",
+        &format!("team:{LINEAR_TEAM} #Unresolved"),
+        "--limit",
+        "5",
+    ]);
+    let compact = run_jsonl(cmd)?;
+    ensure!(
+        issues
+            .iter()
+            .map(|i| &i["key"])
+            .eq(compact.iter().map(|i| &i["key"])),
+        "spaced team search and compact team search differed"
+    );
+
     let mut cmd = track_linear_json();
     cmd.args([
         "issue",
@@ -254,8 +277,9 @@ fn test_linear_issue_search_read_only() -> Result<()> {
     ]);
     let skipped = run_jsonl(cmd)?;
     ensure!(
-        skipped.len() <= 1,
-        "issue search with skip exceeded requested limit"
+        skipped.len() == usize::from(issues.len() > 1)
+            && skipped.first().map(|i| &i["key"]) == issues.get(1).map(|i| &i["key"]),
+        "skip 1 did not return the second issue"
     );
     Ok(())
 }

@@ -216,15 +216,21 @@ fn issue_fields(
         let custom_stage = backend == "jira"
             && name.eq_ignore_ascii_case("Stage")
             && has_custom_stage(ctx, project)?;
-        let slot = if !matches!(backend, "youtrack" | "jira") || custom_stage {
+        let slot = if !matches!(backend, "youtrack" | "jira" | "linear") || custom_stage {
             None
-        } else if backend == "jira" && name.eq_ignore_ascii_case("Assignee") {
+        } else if matches!(backend, "jira" | "linear") && name.eq_ignore_ascii_case("Assignee") {
             Some(&mut parsed.assignee)
-        } else if backend == "jira" && name.eq_ignore_ascii_case("Labels") {
+        } else if (backend == "jira" && name.eq_ignore_ascii_case("Labels"))
+            || (backend == "linear"
+                && matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "labels" | "label" | "tags" | "tag"
+                ))
+        {
             Some(&mut parsed.labels)
         } else if name.eq_ignore_ascii_case("Priority") {
             Some(&mut parsed.priority)
-        } else if name.eq_ignore_ascii_case("Type")
+        } else if (backend != "linear" && name.eq_ignore_ascii_case("Type"))
             || (backend == "jira"
                 && (name.eq_ignore_ascii_case("issuetype")
                     || name.eq_ignore_ascii_case("Issue Type")))
@@ -252,6 +258,17 @@ fn issue_fields(
             }
         } else {
             parsed.custom.push((name, value));
+        }
+    }
+    if backend == "linear" {
+        if parsed.kind.is_some() {
+            return Err(DomainError::Unsupported(
+                "Linear does not support issue types. Use --label instead.".into(),
+            )
+            .into());
+        }
+        if let Some(p) = &mut parsed.priority {
+            *p = crate::adapters::linear::canonical_priority(p).to_owned();
         }
     }
     Ok(parsed)
@@ -907,8 +924,22 @@ fn handle_link(
     presenter: &Presenter<'_>,
 ) -> Result<()> {
     let graph = ctx.require_graph()?;
-    let kind = RelationKind::from_str(link_type.trim())
-        .map_err(|e| CliError::new(CliCode::InvalidInput, e))?;
+    // Linear's v2 depends/required aliases describe the source issue.
+    // Other backends use their own historical direction for these names.
+    let name = link_type.trim();
+    let kind = if ctx.backend.capabilities().backend_kind == "linear"
+        && matches!(
+            name.to_ascii_lowercase().as_str(),
+            "depends" | "depend" | "dep"
+        ) {
+        RelationKind::BlockedBy
+    } else if ctx.backend.capabilities().backend_kind == "linear"
+        && name.eq_ignore_ascii_case("required")
+    {
+        RelationKind::Blocks
+    } else {
+        RelationKind::from_str(name).map_err(|e| CliError::new(CliCode::InvalidInput, e))?
+    };
     graph.add_relation(source, &kind, target)?;
 
     if presenter.is_json() {
@@ -979,11 +1010,14 @@ fn handle_transition_shortcut(
     let mut patch = None;
     if let Some(field) = field {
         if ctx.backend.capabilities().backend_kind != "youtrack"
-            && !(ctx.backend.capabilities().backend_kind == "jira"
-                && crate::domain::is_state_field_name(field))
+            && !(matches!(
+                ctx.backend.capabilities().backend_kind.as_ref(),
+                "jira" | "linear"
+            ) && crate::domain::is_state_field_name(field))
         {
             return Err(DomainError::Unsupported(
-                "--field on start/complete requires a YouTrack state field or Jira Status".into(),
+                "--field on start/complete requires a YouTrack state field or Jira/Linear Status"
+                    .into(),
             )
             .into());
         }

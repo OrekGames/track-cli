@@ -177,7 +177,17 @@ impl LinearAdapter {
         self
     }
 
-    pub fn with_link_mappings(mut self, mappings: HashMap<String, String>) -> Self {
+    pub fn with_link_mappings(mut self, mut mappings: HashMap<String, String>) -> Self {
+        for (alias, canonical) in [
+            ("depends", "blocked_by"),
+            ("required", "blocks"),
+            ("duplicated-by", "duplicated_by"),
+            ("relates", "relates_to"),
+        ] {
+            if let Some(value) = mappings.get(alias).cloned() {
+                mappings.entry(canonical.to_owned()).or_insert(value);
+            }
+        }
         self.link_types = LinkTypeMap::new(LINK_TYPE_DEFAULTS, mappings);
         self
     }
@@ -695,6 +705,139 @@ impl LinearAdapter {
         })
     }
 
+    fn update_fields(
+        &self,
+        key: &str,
+        patch: &WorkItemPatch,
+        transition: Option<&TransitionRequest>,
+    ) -> DomainResult<WorkItem> {
+        let existing = self.get_issue_raw(key)?;
+        check_expected_version(
+            patch.expected_version.as_deref(),
+            Some(existing.updated_at.to_rfc3339().as_str()),
+            key,
+        )?;
+        let team_id = &existing.team.id;
+        let mut input = LinearIssueUpdateInput {
+            title: patch.title.clone(),
+            ..Default::default()
+        };
+
+        if let Some(transition) = transition {
+            check_expected_version(
+                transition.expected_version.as_deref(),
+                Some(existing.updated_at.to_rfc3339().as_str()),
+                key,
+            )?;
+            input.state_id = Some(self.resolve_state_id(team_id, &transition.target)?);
+        }
+
+        if let Some(next_body) = patch.body.apply(existing.description.as_deref()) {
+            input.description = Some(next_body);
+        }
+
+        match &patch.priority {
+            Patch::Unchanged => {}
+            Patch::Clear => input.priority = Some(0),
+            Patch::Set(p) => {
+                input.priority = Some(parse_priority(p).ok_or_else(|| {
+                    DomainError::InvalidInput(format!(
+                        "Invalid Linear priority '{p}'. Valid values: No priority, Urgent, High, Medium, Low"
+                    ))
+                })?);
+            }
+        }
+
+        match &patch.assignees {
+            Patch::Unchanged => {}
+            Patch::Clear => input.assignee_id = Some(None),
+            Patch::Set(list) => match list.as_slice() {
+                [] => input.assignee_id = Some(None),
+                [one] => input.assignee_id = Some(Some(self.find_user(team_id, one)?.id)),
+                many => {
+                    return Err(DomainError::InvalidInput(format!(
+                        "Linear supports at most one assignee, got {}",
+                        many.len()
+                    )));
+                }
+            },
+        }
+
+        match &patch.labels {
+            LabelPatch::Unchanged => {}
+            LabelPatch::Replace(labels) => {
+                input.label_ids = Some(self.resolve_label_ids(team_id, labels)?);
+            }
+            LabelPatch::Modify { add, remove } => {
+                let mut ids: Vec<String> = existing
+                    .labels
+                    .nodes
+                    .iter()
+                    .filter(|l| {
+                        !remove
+                            .iter()
+                            .any(|r| r == &l.id || unicode_eq_ignore_case(&l.name, r))
+                    })
+                    .map(|l| l.id.clone())
+                    .collect();
+                if !add.is_empty() {
+                    let available = self.list_available_labels(team_id)?;
+                    for name in add {
+                        let id = find_label_in(&available, name)?.id.clone();
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                }
+                input.label_ids = Some(ids);
+            }
+        }
+
+        match &patch.milestone {
+            Patch::Unchanged => {}
+            Patch::Clear => input.project_id = Some(None),
+            Patch::Set(m) => input.project_id = Some(Some(self.find_project(team_id, m)?.id)),
+        }
+
+        match &patch.parent_key {
+            Patch::Unchanged => {}
+            Patch::Clear => input.parent_id = Some(None),
+            Patch::Set(p) => input.parent_id = Some(Some(self.get_issue_raw(p)?.id)),
+        }
+
+        for (name, val) in &patch.attributes {
+            if unicode_eq_ignore_case(name, "Project") {
+                input.project_id = match val {
+                    None => Some(None),
+                    Some(v) => {
+                        let text = v.display_text().ok_or_else(|| {
+                            DomainError::InvalidInput("Invalid Linear Project value".to_string())
+                        })?;
+                        Some(Some(self.find_project(team_id, &text)?.id))
+                    }
+                };
+            } else if unicode_eq_ignore_case(name, "Estimate") {
+                input.estimate = match val {
+                    None => Some(None),
+                    Some(v) => Some(parse_linear_estimate(v)?),
+                };
+            } else if unicode_eq_ignore_case(name, "Due Date") {
+                input.due_date = match val {
+                    None => Some(None),
+                    Some(v) => Some(v.display_text()),
+                };
+            } else {
+                return Err(DomainError::InvalidInput(format!(
+                    "Linear does not support updating attribute '{name}'"
+                )));
+            }
+        }
+
+        Ok(linear_issue_to_item(
+            self.update_issue_raw(&existing.id, &input)?,
+        ))
+    }
+
     fn resolve_state_id(&self, team_id: &str, target: &TransitionTarget) -> DomainResult<String> {
         let mut states = self.list_team_states(team_id)?;
         states.sort_by(|l, r| {
@@ -1001,18 +1144,14 @@ impl CorePort for LinearAdapter {
             return Ok(Page::from_items(Vec::new()));
         }
         let (filter, term, order_by) = self.compile_query(query)?;
-        let (nodes, total, page_info) =
-            self.search_issues_page(filter, term.as_deref(), order_by, page.limit, page.cursor)?;
-        let items = nodes.into_iter().map(linear_issue_to_item).collect();
-        let next_cursor = if page_info.has_next_page {
-            page_info.end_cursor
-        } else {
-            None
-        };
-        Ok(Page {
-            items,
-            next_cursor,
-            total,
+        fetch_linear_page(page, |first, after| {
+            let (nodes, total, info) =
+                self.search_issues_page(filter.clone(), term.as_deref(), order_by, first, after)?;
+            Ok((
+                nodes.into_iter().map(linear_issue_to_item).collect(),
+                total,
+                info,
+            ))
         })
     }
 
@@ -1023,6 +1162,33 @@ impl CorePort for LinearAdapter {
         };
         let (_, total, _) = self.search_issues_page(filter, Some(&term), None, 1, None)?;
         Ok(total)
+    }
+
+    fn validate_assignments(
+        &self,
+        project: &str,
+        assignees: &[String],
+        labels: &[String],
+    ) -> DomainResult<()> {
+        if assignees.is_empty() && labels.is_empty() {
+            return Ok(());
+        }
+        let team = self.resolve_team_id(project)?;
+        match assignees {
+            [] => {}
+            [one] => {
+                self.find_user(&team, one)?;
+            }
+            _ => {
+                return Err(DomainError::InvalidInput(
+                    "Linear supports at most one assignee".into(),
+                ));
+            }
+        }
+        if !labels.is_empty() {
+            self.resolve_label_ids(&team, labels)?;
+        }
+        Ok(())
     }
 
     fn create_item(&self, cmd: &CreateWorkItem) -> DomainResult<WorkItem> {
@@ -1111,122 +1277,19 @@ impl CorePort for LinearAdapter {
     }
 
     fn patch_item(&self, key: &str, patch: &WorkItemPatch) -> DomainResult<WorkItem> {
-        let existing = self.get_issue_raw(key)?;
-        check_expected_version(
-            patch.expected_version.as_deref(),
-            Some(existing.updated_at.to_rfc3339().as_str()),
-            key,
-        )?;
-        let team_id = &existing.team.id;
-        let mut input = LinearIssueUpdateInput {
-            title: patch.title.clone(),
-            ..Default::default()
-        };
+        self.update_fields(key, patch, None)
+    }
 
-        if let Some(next_body) = patch.body.apply(existing.description.as_deref()) {
-            input.description = Some(next_body);
+    fn patch_with_transition(
+        &self,
+        key: &str,
+        patch: &WorkItemPatch,
+        transition: &TransitionRequest,
+    ) -> Option<DomainResult<WorkItem>> {
+        if transition.comment.is_some() || !transition.transition_attributes.is_empty() {
+            return None;
         }
-
-        match &patch.priority {
-            Patch::Unchanged => {}
-            Patch::Clear => input.priority = Some(0),
-            Patch::Set(p) => {
-                input.priority = Some(parse_priority(p).ok_or_else(|| {
-                    DomainError::InvalidInput(format!(
-                        "Invalid Linear priority '{p}'. Valid values: No priority, Urgent, High, Medium, Low"
-                    ))
-                })?);
-            }
-        }
-
-        match &patch.assignees {
-            Patch::Unchanged => {}
-            Patch::Clear => input.assignee_id = Some(None),
-            Patch::Set(list) => match list.as_slice() {
-                [] => input.assignee_id = Some(None),
-                [one] => input.assignee_id = Some(Some(self.find_user(team_id, one)?.id)),
-                many => {
-                    return Err(DomainError::InvalidInput(format!(
-                        "Linear supports at most one assignee, got {}",
-                        many.len()
-                    )));
-                }
-            },
-        }
-
-        match &patch.labels {
-            LabelPatch::Unchanged => {}
-            LabelPatch::Replace(labels) => {
-                input.label_ids = Some(self.resolve_label_ids(team_id, labels)?);
-            }
-            LabelPatch::Modify { add, remove } => {
-                let mut ids: Vec<String> = existing
-                    .labels
-                    .nodes
-                    .iter()
-                    .filter(|l| {
-                        !remove
-                            .iter()
-                            .any(|r| r == &l.id || unicode_eq_ignore_case(&l.name, r))
-                    })
-                    .map(|l| l.id.clone())
-                    .collect();
-                if !add.is_empty() {
-                    let available = self.list_available_labels(team_id)?;
-                    for name in add {
-                        let id = find_label_in(&available, name)?.id.clone();
-                        if !ids.contains(&id) {
-                            ids.push(id);
-                        }
-                    }
-                }
-                input.label_ids = Some(ids);
-            }
-        }
-
-        match &patch.milestone {
-            Patch::Unchanged => {}
-            Patch::Clear => input.project_id = Some(None),
-            Patch::Set(m) => input.project_id = Some(Some(self.find_project(team_id, m)?.id)),
-        }
-
-        match &patch.parent_key {
-            Patch::Unchanged => {}
-            Patch::Clear => input.parent_id = Some(None),
-            Patch::Set(p) => input.parent_id = Some(Some(self.get_issue_raw(p)?.id)),
-        }
-
-        for (name, val) in &patch.attributes {
-            if unicode_eq_ignore_case(name, "Project") {
-                input.project_id = match val {
-                    None => Some(None),
-                    Some(v) => {
-                        let text = v.display_text().ok_or_else(|| {
-                            DomainError::InvalidInput("Invalid Linear Project value".to_string())
-                        })?;
-                        Some(Some(self.find_project(team_id, &text)?.id))
-                    }
-                };
-            } else if unicode_eq_ignore_case(name, "Estimate") {
-                input.estimate = match val {
-                    None => Some(None),
-                    Some(v) => Some(parse_linear_estimate(v)?),
-                };
-            } else if unicode_eq_ignore_case(name, "Due Date") {
-                input.due_date = match val {
-                    None => Some(None),
-                    Some(v) => Some(v.display_text()),
-                };
-            } else {
-                return Err(DomainError::InvalidInput(format!(
-                    "Linear does not support updating attribute '{name}'"
-                )));
-            }
-        }
-
-        Ok(linear_issue_to_item(
-            self.update_issue_raw(&existing.id, &input)?,
-        ))
+        Some(self.update_fields(key, patch, Some(transition)))
     }
 
     fn transition_item(&self, key: &str, req: &TransitionRequest) -> DomainResult<WorkItem> {
@@ -1263,15 +1326,13 @@ impl CorePort for LinearAdapter {
             return Ok(Page::from_items(Vec::new()));
         }
         let issue = self.get_issue_raw(key)?;
-        let (nodes, page_info) =
-            self.get_comments_page_raw(&issue.id, page.limit, page.cursor.as_deref())?;
-        Ok(Page {
-            items: nodes.into_iter().map(linear_comment_to_domain).collect(),
-            next_cursor: page_info
-                .has_next_page
-                .then_some(page_info.end_cursor)
-                .flatten(),
-            total: None,
+        fetch_linear_page(page, |first, after| {
+            let (nodes, info) = self.get_comments_page_raw(&issue.id, first, after.as_deref())?;
+            Ok((
+                nodes.into_iter().map(linear_comment_to_domain).collect(),
+                None,
+                info,
+            ))
         })
     }
 
@@ -1336,17 +1397,11 @@ impl GraphPort for LinearAdapter {
             _ => {}
         }
 
-        let (issue_id, related_issue_id, relation_type) = match kind {
-            RelationKind::Blocks => (&from_issue.id, &to_issue.id, "blocks".to_string()),
-            RelationKind::BlockedBy => (&to_issue.id, &from_issue.id, "blocks".to_string()),
-            RelationKind::Duplicates => (&from_issue.id, &to_issue.id, "duplicate".to_string()),
-            RelationKind::DuplicatedBy => (&to_issue.id, &from_issue.id, "duplicate".to_string()),
-            RelationKind::RelatesTo => (&from_issue.id, &to_issue.id, "related".to_string()),
-            RelationKind::Custom(other) => {
-                (&from_issue.id, &to_issue.id, self.link_types.resolve(other))
-            }
-            RelationKind::ParentOf | RelationKind::ChildOf => unreachable!(),
+        let (issue_id, related_issue_id) = match kind {
+            RelationKind::BlockedBy | RelationKind::DuplicatedBy => (&to_issue.id, &from_issue.id),
+            _ => (&from_issue.id, &to_issue.id),
         };
+        let relation_type = self.link_types.resolve(kind.as_str());
 
         #[derive(serde::Deserialize)]
         struct Data {
@@ -1592,12 +1647,28 @@ fn parse_priority(value: &str) -> Option<i64> {
     }
 }
 
+pub(crate) fn canonical_priority(value: &str) -> &str {
+    parse_priority(value).map(priority_label).unwrap_or(value)
+}
+
+const STATE_ALIASES: &[(&str, &[&str])] = &[
+    (
+        "started",
+        &["develop", "started", "start", "in progress", "progress"],
+    ),
+    (
+        "completed",
+        &["done", "complete", "completed", "resolved", "closed"],
+    ),
+];
+
 fn state_type_alias(value: &str) -> Option<&'static str> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "develop" | "started" | "start" | "in progress" | "progress" => Some("started"),
-        "done" | "complete" | "completed" | "resolved" | "closed" => Some("completed"),
-        _ => None,
-    }
+    STATE_ALIASES.iter().find_map(|(kind, aliases)| {
+        aliases
+            .iter()
+            .any(|alias| value.trim().eq_ignore_ascii_case(alias))
+            .then_some(*kind)
+    })
 }
 
 fn format_cycle(cycle: &LinearCycle) -> String {
@@ -1758,6 +1829,27 @@ fn linear_issue_to_item(issue: LinearIssue) -> WorkItem {
     }
 }
 
+fn aliases_for_state(
+    state: &LinearWorkflowState,
+    is_default: bool,
+    states: &[LinearWorkflowState],
+) -> Vec<String> {
+    if !is_default {
+        return Vec::new();
+    }
+    let Some((_, aliases)) = STATE_ALIASES
+        .iter()
+        .find(|(kind, _)| *kind == state.state_type)
+    else {
+        return Vec::new();
+    };
+    aliases
+        .iter()
+        .filter(|alias| !states.iter().any(|s| s.name.eq_ignore_ascii_case(alias)))
+        .map(|alias| (*alias).to_owned())
+        .collect()
+}
+
 fn team_details_to_schema(details: &LinearTeamDetails) -> ProjectSchema {
     let mut sorted_states = details.states.nodes.clone();
     sorted_states.sort_by(|l, r| {
@@ -1775,7 +1867,9 @@ fn team_details_to_schema(details: &LinearTeamDetails) -> ProjectSchema {
             let is_default_for_stage = seen_stages.insert(stage);
             StatusSchemaDef {
                 name: s.name.clone(),
-                aliases: Vec::new(),
+                // resolve_state_id prefers exact names, then the first state of
+                // the matching type. Expose that same resolution to validation.
+                aliases: aliases_for_state(s, is_default_for_stage, &sorted_states),
                 stage,
                 ordinal: idx as i32,
                 is_default_for_stage,
@@ -1809,6 +1903,22 @@ fn team_details_to_schema(details: &LinearTeamDetails) -> ProjectSchema {
     ];
 
     let fields = vec![
+        FieldSchemaDef {
+            id: "labels".into(),
+            name: "Labels".into(),
+            aliases: vec!["Label".into(), "Tag".into(), "Tags".into()],
+            value_type: FieldValueType::MultiEnum,
+            required_on_create: false,
+            read_only_hint: None,
+            allowed_values: details
+                .labels
+                .nodes
+                .iter()
+                .map(|label| label.name.clone())
+                .collect(),
+            // Workspace labels are also accepted by the mutation endpoint.
+            values_exhaustive: false,
+        },
         FieldSchemaDef {
             id: "project".to_string(),
             name: "Project".to_string(),
@@ -2033,36 +2143,109 @@ struct ParsedNativeQuery {
     text: Vec<String>,
 }
 
+// v2 accepts both team:ORE and team: ORE, with quotes or braces around
+// multiword values. Only the leftover words go to Linear's full-text search.
 fn parse_linear_native_query(query: &str) -> ParsedNativeQuery {
+    let tokens = tokenize_query(query);
     let mut parsed = ParsedNativeQuery::default();
-    for token in query.split_whitespace() {
+    let mut idx = 0;
+
+    while idx < tokens.len() {
+        let token = &tokens[idx];
         if let Some(name) = token.strip_prefix('#') {
-            match name.to_ascii_lowercase().as_str() {
+            match name.to_lowercase().as_str() {
                 "unresolved" | "open" => {
-                    parsed.state_type_nin = Some(vec!["completed".into(), "canceled".into()]);
+                    parsed.state_type_nin =
+                        Some(vec!["completed".to_string(), "canceled".to_string()]);
                 }
                 "resolved" | "closed" => {
-                    parsed.state_type_in = Some(vec!["completed".into(), "canceled".into()]);
+                    parsed.state_type_in =
+                        Some(vec!["completed".to_string(), "canceled".to_string()]);
                 }
                 other => parsed.labels.push(other.to_string()),
             }
-        } else if let Some((k, v)) = token.split_once(':')
-            && !k.is_empty()
-            && !v.is_empty()
-        {
-            match k.to_ascii_lowercase().as_str() {
-                "project" | "team" => parsed.team = Some(v.to_string()),
-                "state" | "status" | "stage" => parsed.state = Some(v.to_string()),
-                "label" | "labels" | "tag" => parsed.labels.push(v.to_string()),
-                "assignee" => parsed.assignee = Some(v.to_string()),
-                "priority" => parsed.priority = parse_priority(v),
-                _ => parsed.text.push(token.to_string()),
+            idx += 1;
+            continue;
+        }
+
+        if let Some((key, value, consumed)) = parse_key_value(&tokens, idx) {
+            match key.to_lowercase().as_str() {
+                "project" | "team" => parsed.team = Some(value),
+                "state" | "status" | "stage" => parsed.state = Some(value),
+                "label" | "labels" | "tag" => parsed.labels.push(value),
+                "assignee" => parsed.assignee = Some(value),
+                "priority" => parsed.priority = parse_priority(&value),
+                _ => parsed.text.push(format!("{key}:{value}")),
             }
-        } else {
-            parsed.text.push(token.to_string());
+            idx += consumed;
+            continue;
+        }
+
+        parsed.text.push(token.clone());
+        idx += 1;
+    }
+
+    parsed
+}
+
+fn parse_key_value(tokens: &[String], idx: usize) -> Option<(String, String, usize)> {
+    let token = &tokens[idx];
+    if let Some((key, value)) = token.split_once(':')
+        && !key.is_empty()
+    {
+        if !value.is_empty() {
+            return Some((key.to_string(), value.to_string(), 1));
+        }
+        if let Some(next) = tokens.get(idx + 1) {
+            return Some((key.to_string(), next.clone(), 2));
         }
     }
-    parsed
+    None
+}
+
+fn tokenize_query(query: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut brace_depth = 0usize;
+
+    for ch in query.chars() {
+        match ch {
+            '"' | '\'' if brace_depth == 0 => {
+                if quote == Some(ch) {
+                    quote = None;
+                } else if quote.is_none() {
+                    quote = Some(ch);
+                } else {
+                    current.push(ch);
+                }
+            }
+            '{' if quote.is_none() => {
+                brace_depth += 1;
+                if brace_depth > 1 {
+                    current.push(ch);
+                }
+            }
+            '}' if quote.is_none() && brace_depth > 0 => {
+                brace_depth -= 1;
+                if brace_depth > 0 {
+                    current.push(ch);
+                }
+            }
+            c if c.is_whitespace() && quote.is_none() && brace_depth == 0 => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+
+    tokens
 }
 
 fn build_filter_from_parsed(
@@ -2106,6 +2289,48 @@ fn build_filter_from_parsed(
 
 fn filter_with_team(team_id: Option<&str>) -> Option<Value> {
     team_id.map(|id| json!({ "team": { "id": { "eq": id } } }))
+}
+
+/// Linear caps GraphQL connections at 100 nodes. A CLI page can span
+/// several requests. Ask only for the remaining items so its cursor is exact.
+fn fetch_linear_page<T>(
+    page: PageReq,
+    mut fetch: impl FnMut(usize, Option<String>) -> DomainResult<(Vec<T>, Option<u64>, LinearPageInfo)>,
+) -> DomainResult<Page<T>> {
+    let mut items = Vec::new();
+    let mut total = None;
+    let mut cursor = page.cursor;
+    let mut seen = BTreeSet::new();
+    if let Some(start) = &cursor {
+        seen.insert(start.clone());
+    }
+    for _ in 0..MAX_PAGES {
+        let first = (page.limit - items.len()).min(PAGE_SIZE);
+        let (nodes, count, info) = fetch(first, cursor)?;
+        total = total.or(count);
+        items.extend(nodes);
+        cursor = if info.has_next_page {
+            let next = info
+                .end_cursor
+                .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+                .ok_or_else(|| {
+                    DomainError::PaginationStalled("Linear cursor did not advance".into())
+                })?;
+            Some(next)
+        } else {
+            None
+        };
+        if cursor.is_none() || items.len() >= page.limit || page.limit <= PAGE_SIZE {
+            return Ok(Page {
+                items,
+                total,
+                next_cursor: cursor,
+            });
+        }
+    }
+    Err(DomainError::PaginationStalled(
+        "Linear exceeded the page limit".into(),
+    ))
 }
 
 fn collect_pages<T>(

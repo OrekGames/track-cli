@@ -109,6 +109,17 @@ pub trait CorePort: Send + Sync {
     fn get_item(&self, key: &str) -> DomainResult<WorkItem>;
     fn search_items(&self, query: &QueryInput, page: PageReq) -> DomainResult<Page<WorkItem>>;
     fn count_items(&self, query: &QueryInput) -> DomainResult<Option<u64>>;
+    /// Check backend-specific user and label references for strict validation,
+    /// including dry runs. Most adapters validate against the schema alone.
+    fn validate_assignments(
+        &self,
+        _project: &str,
+        _assignees: &[String],
+        _labels: &[String],
+    ) -> DomainResult<()> {
+        Ok(())
+    }
+
     fn create_item(&self, cmd: &CreateWorkItem) -> DomainResult<WorkItem>;
 
     /// Multi-step adapters checkpoint the new key before follow-up writes.
@@ -128,6 +139,17 @@ pub trait CorePort: Send + Sync {
     }
     fn patch_item(&self, key: &str, patch: &WorkItemPatch) -> DomainResult<WorkItem>;
     fn transition_item(&self, key: &str, req: &TransitionRequest) -> DomainResult<WorkItem>;
+
+    /// Apply both changes in one mutation if supported. None means no
+    /// mutation was attempted and the ordered two-step path should run.
+    fn patch_with_transition(
+        &self,
+        _key: &str,
+        _patch: &WorkItemPatch,
+        _transition: &TransitionRequest,
+    ) -> Option<DomainResult<WorkItem>> {
+        None
+    }
 
     /// Resolve a workflow action name that is absent from the project status list.
     fn transition_destination(&self, _key: &str, _name: &str) -> DomainResult<Option<String>> {

@@ -591,6 +591,11 @@ impl<'a> WorkItemService<'a> {
             (Some(schema), coerced)
         };
 
+        if validation_mode == ValidationMode::Strict {
+            self.ctx
+                .backend
+                .validate_assignments(&project_key, &draft.assignees, &draft.labels)?;
+        }
         let cmd = CreateWorkItem {
             project_key,
             kind: draft.kind.clone(),
@@ -768,6 +773,21 @@ impl<'a> WorkItemService<'a> {
             if !report.is_ok() {
                 return Err(DomainError::Validation(report));
             }
+            if validation_mode == ValidationMode::Strict
+                && let Some(pd) = patch_draft
+            {
+                let labels = match &pd.labels {
+                    LabelPatch::Replace(labels) | LabelPatch::Modify { add: labels, .. } => {
+                        labels.as_slice()
+                    }
+                    LabelPatch::Unchanged => &[],
+                };
+                self.ctx.backend.validate_assignments(
+                    pkey,
+                    pd.assignees.as_set().map(Vec::as_slice).unwrap_or_default(),
+                    labels,
+                )?;
+            }
             Ok(PreparedUpdate {
                 schema: Some(schema),
                 patch_attrs: coerced_patch,
@@ -888,75 +908,49 @@ impl<'a> WorkItemService<'a> {
             });
         }
 
-        // CRITICAL ORDER (#10 §3.1.1 / #17 §4.1): execute workflow transition
-        // BEFORE field patch so a rejected transition never leaves a partial
-        // field write behind!
-        let mut latest_item: Option<WorkItem> = None;
-        let mut transitioned_status: Option<String> = None;
+        let requested_attrs = has_patch.then(|| coerced_patch_attrs.clone());
+        let mut patch = patch_draft.filter(|_| has_patch).map(|pd| WorkItemPatch {
+            title: pd.title.clone(),
+            body: pd.body.clone(),
+            kind: pd.kind.clone(),
+            milestone: pd.milestone.clone(),
+            priority: pd.priority.clone(),
+            assignees: pd.assignees.clone(),
+            labels: pd.labels.clone(),
+            parent_key: pd.parent_key.clone(),
+            attributes: coerced_patch_attrs,
+            expected_version: pd.expected_version.clone(),
+        });
+        let transition = transition_draft.map(|td| TransitionRequest {
+            target: td.target.clone(),
+            transition_attributes: coerced_trans_attrs,
+            comment: td.comment.clone(),
+            expected_version: td.expected_version.clone(),
+        });
 
-        if let Some(td) = transition_draft {
-            let req = TransitionRequest {
-                target: td.target.clone(),
-                transition_attributes: coerced_trans_attrs,
-                comment: td.comment.clone(),
-                expected_version: td.expected_version.clone(),
-            };
-            let transitioned = self.ctx.backend.transition_item(key, &req)?;
-            transitioned_status = Some(transitioned.status.name.clone());
-            latest_item = Some(transitioned);
-        }
-
-        let requested_attrs = if has_patch {
-            Some(coerced_patch_attrs.clone())
-        } else {
-            None
-        };
-
-        if has_patch && let Some(pd) = patch_draft {
-            let patch = WorkItemPatch {
-                title: pd.title.clone(),
-                body: pd.body.clone(),
-                kind: pd.kind.clone(),
-                milestone: pd.milestone.clone(),
-                priority: pd.priority.clone(),
-                assignees: pd.assignees.clone(),
-                labels: pd.labels.clone(),
-                parent_key: pd.parent_key.clone(),
-                attributes: coerced_patch_attrs,
-                // Forward the post-transition version only when the caller
-                // explicitly requested optimistic locking.
-                expected_version: if pd.expected_version.is_some() {
-                    if transition_draft.is_some() {
-                        latest_item
-                            .as_ref()
-                            .and_then(|i| i.version.clone())
-                            .or_else(|| pd.expected_version.clone())
-                    } else {
-                        pd.expected_version.clone()
-                    }
+        let backend = self.ctx.backend;
+        let item = match (patch.as_mut(), transition.as_ref()) {
+            (Some(patch), Some(transition)) => {
+                if let Some(result) = backend.patch_with_transition(key, patch, transition) {
+                    result?
                 } else {
-                    None
-                },
-            };
-            match self.ctx.backend.patch_item(key, &patch) {
-                Ok(updated) => latest_item = Some(updated),
-                Err(err) => {
-                    if let Some(ref transitioned) = latest_item
-                        && self.ctx.use_cache
-                    {
-                        let _ = self.ctx.cache.record_recent_item(transitioned);
+                    // Transition first on multi-step backends so a rejected
+                    // workflow change never leaves a field patch behind.
+                    let transitioned = backend.transition_item(key, transition)?;
+                    if patch.expected_version.is_some() && transitioned.version.is_some() {
+                        patch.expected_version.clone_from(&transitioned.version);
                     }
-                    if let Some(ref status_name) = transitioned_status {
-                        return Err(annotate_partial_transition_error(err, key, status_name));
-                    }
-                    return Err(err);
+                    backend.patch_item(key, patch).map_err(|err| {
+                        if self.ctx.use_cache {
+                            let _ = self.ctx.cache.record_recent_item(&transitioned);
+                        }
+                        annotate_partial_transition_error(err, key, &transitioned.status.name)
+                    })?
                 }
             }
-        }
-
-        let item = match latest_item {
-            Some(item) => item,
-            None => self.ctx.backend.get_item(key)?,
+            (Some(patch), None) => backend.patch_item(key, patch)?,
+            (None, Some(transition)) => backend.transition_item(key, transition)?,
+            (None, None) => backend.get_item(key)?,
         };
         if self.ctx.use_cache {
             let _ = self.ctx.cache.record_recent_item(&item);
@@ -1236,7 +1230,10 @@ fn verify_target(
 ) {
     match target {
         TransitionTarget::StatusName(requested) => {
-            if !unicode_eq_ignore_case(&actual_status.name, requested) {
+            let expected = schema
+                .and_then(|s| s.find_status(requested, kind))
+                .map_or(requested.as_str(), |s| &s.name);
+            if !unicode_eq_ignore_case(&actual_status.name, expected) {
                 warnings.push(format!(
                     "Requested {context_label} '{requested}' did not take effect on '{key}' (actual status: '{}')",
                     actual_status.name
@@ -1327,7 +1324,12 @@ fn verify_post_write_update(
                     updated.key
                 ));
             }
-            Patch::Clear if updated.priority.is_some() => {
+            Patch::Clear
+                if updated
+                    .priority
+                    .as_ref()
+                    .is_some_and(|p| !unicode_eq_ignore_case(&p.name, "No priority")) =>
+            {
                 warnings.push(format!(
                     "Requested clearing priority on '{}', but priority '{}' is still present",
                     updated.key,
