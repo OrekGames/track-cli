@@ -1,10 +1,12 @@
 //! Small filesystem helpers shared by the code that writes user state: the
-//! cache and the agent settings installer.
+//! cache, resume journals and the agent settings installer.
 //!
-//! Two kinds of file are written, with different rules:
+//! Three kinds of file are written, with different rules:
 //!
 //! - **track's own state** (the cache): [`atomic_write`] keeps it private,
 //!   folders 0o700 and files 0o600 on Unix.
+//! - **resume journals**: [`atomic_write_journal`] keeps files private and
+//!   preserves the permissions of an existing user-selected directory.
 //! - **files that belong to the user** (agent settings, `AGENTS.md`):
 //!   [`atomic_write_user_file`] keeps the file's mode, writes through a
 //!   symlink to the file it points at, and leaves folder permissions alone.
@@ -154,6 +156,26 @@ pub(crate) fn atomic_write(path: &Path, content: &[u8], durable: bool) -> Result
         create_dir_all_secure(parent)?;
     }
     write_and_rename(path, content, durable, Mode::Private)
+}
+
+/// A user-selected journal path may be inside a shared directory. Make new
+/// directories private without changing the permissions of existing parents.
+pub(crate) fn atomic_write_journal(path: &Path, content: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(parent)?;
+    write_and_rename(path, content, true, Mode::Private)?;
+    #[cfg(unix)]
+    fs::File::open(parent)?
+        .sync_all()
+        .with_context(|| format!("Failed to sync journal directory {}", parent.display()))?;
+    Ok(())
 }
 
 /// The file `path` names once symlinks are followed. A dangling link names

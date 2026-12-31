@@ -15,6 +15,7 @@ const SOURCE_DEPENDENCY_ALIASES: &[(&str, RelationKind)] = &[
 
 pub(crate) mod cache_fs;
 pub(crate) mod http;
+pub(crate) mod journal_fs;
 pub mod tls;
 
 pub(crate) mod github;

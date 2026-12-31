@@ -63,6 +63,14 @@ pub struct Capabilities {
     pub optimistic_locking: bool,
 }
 
+/// Persistence for a single resumable plan. A missing record returns `None`.
+/// Any other read error must abort execution before the first write. Saving must
+/// replace the previous checkpoint atomically and durably.
+pub trait ResumeJournalPort: Send + Sync {
+    fn load(&self) -> DomainResult<Option<ResumeJournal>>;
+    fn save(&self, journal: &ResumeJournal) -> DomainResult<()>;
+}
+
 /// Root handle returned by the adapter factory.
 ///
 /// Backends expose optional capability ports via `as_*` accessors returning
@@ -354,6 +362,7 @@ mod tests {
             &'a dyn LabelWritePort,
             &'a dyn SchemaAdminPort,
             &'a dyn MetadataCachePort,
+            &'a dyn ResumeJournalPort,
         );
         assert!(std::mem::size_of::<Option<AllPorts<'_>>>() > 0);
     }

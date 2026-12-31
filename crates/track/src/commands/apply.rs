@@ -5,11 +5,13 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
+use crate::adapters::journal_fs::FsResumeJournal;
 use crate::app::{AppContext, PlanExecOpts, ValidationMode};
 use crate::cli::ApplyArgs;
 use crate::domain::{PlanOpStatus, PlanOutput};
 use crate::errors::{AlreadyReported, CliCode, CliError};
 use crate::output::Presenter;
+use crate::ports::ResumeJournalPort;
 
 pub fn handle_apply(
     ctx: &AppContext<'_>,
@@ -25,11 +27,14 @@ pub fn handle_apply(
         None
     };
 
+    let journal = args.resume.as_deref().map(FsResumeJournal);
     let opts = PlanExecOpts {
         dry_run: args.dry_run,
         allow_delete: args.allow_delete,
         validation_override,
-        resume_path: args.resume.clone(),
+        journal: journal
+            .as_ref()
+            .map(|store| store as &dyn ResumeJournalPort),
     };
 
     let output = ctx.plan().execute(&raw_bytes, &opts)?;

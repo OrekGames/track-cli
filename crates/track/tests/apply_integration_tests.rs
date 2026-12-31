@@ -580,6 +580,47 @@ key = "DEMO-9"
 }
 
 #[test]
+fn apply_has_no_implicit_journal_and_a_dry_run_never_creates_one() {
+    let fixtures = temp_dir();
+    let dir = temp_dir();
+    let scenario = write_scenario(
+        &fixtures,
+        &base_manifest(
+            r#"
+[[responses]]
+method = "create_item"
+file = "created.json"
+[responses.args]
+project = "DEMO"
+title = "Disposable"
+"#,
+        ),
+        &[
+            ("resolve_project_DEMO.json", json!("DEMO")),
+            ("project_schema.json", project_schema()),
+            (
+                "created.json",
+                item_json("DEMO-1", "Disposable", "Open", "Normal"),
+            ),
+        ],
+    );
+    let plan = r#"{"version":3,"operations":[{"op":"create_item","project":"DEMO","title":"Disposable"}]}"#;
+    for args in [&["--dry-run", "--resume", "nested/resume.json"][..], &[]] {
+        track_mock(&dir, &scenario)
+            .args(["--no-cache", "-o", "jsonl", "apply", "-"])
+            .args(args)
+            .write_stdin(plan)
+            .assert()
+            .success();
+        assert_eq!(fs::read_dir(&*dir).unwrap().count(), 0);
+    }
+    assert_eq!(
+        method_count(&mock_call_methods(&scenario), "create_item"),
+        1
+    );
+}
+
+#[test]
 fn apply_resume_skips_completed_operations() {
     let dir = temp_dir();
     let failing_manifest = base_manifest(

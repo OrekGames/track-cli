@@ -2,7 +2,7 @@
 //!
 //! Performs topological `$ref` checks, capability & `--allow-delete` preflight
 //! validation before op `#0`, optional `BatchPort::apply_atomic` delegation,
-//! and sequential execution with `0600` FNV-1a checksummed `ResumeJournal`.
+//! and sequential execution with an optional checksummed [`ResumeJournal`].
 
 use super::items::{ExecMode, TransitionDraft, WorkItemDraft, WorkItemPatchDraft, WorkItemService};
 use super::search::validate_filter_against_caps;
@@ -10,16 +10,14 @@ use super::{AppContext, ValidationMode};
 use crate::domain::*;
 use crate::ports::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Path, PathBuf};
 
 /// Execution options for [`PlanApplyService::execute`].
-#[derive(Debug, Clone, Default)]
-pub struct PlanExecOpts {
+#[derive(Clone, Default)]
+pub struct PlanExecOpts<'a> {
     pub dry_run: bool,
     pub allow_delete: bool,
     pub validation_override: Option<ValidationMode>,
-    pub resume_path: Option<PathBuf>,
+    pub journal: Option<&'a dyn ResumeJournalPort>,
 }
 
 /// Application service executing v3.0 [`DeclarativePlan`] files.
@@ -115,7 +113,7 @@ impl<'a> PlanApplyService<'a> {
     pub fn preflight_check(
         &self,
         plan: &DeclarativePlan,
-        opts: &PlanExecOpts,
+        opts: &PlanExecOpts<'_>,
     ) -> Result<(), (usize, &'static str, String)> {
         let caps = self.ctx.backend.capabilities();
 
@@ -206,10 +204,10 @@ impl<'a> PlanApplyService<'a> {
     }
 
     /// Execute a raw v3.0 declarative plan JSON payload.
-    pub fn execute(&self, raw_bytes: &[u8], opts: &PlanExecOpts) -> DomainResult<PlanOutput> {
+    pub fn execute(&self, raw_bytes: &[u8], opts: &PlanExecOpts<'_>) -> DomainResult<PlanOutput> {
         let checksum = Self::plan_checksum(raw_bytes);
         let mut plan = Self::parse_plan(raw_bytes)?;
-        let (mut journal, resumed) = load_resume_journal(opts.resume_path.as_deref(), &checksum)?;
+        let (mut journal, resumed) = load_resume_journal(opts.journal, &checksum, &plan)?;
 
         if let Err((index, op_name, msg)) = Self::validate_ref_order(&plan) {
             return Ok(preflight_failure_output(
@@ -275,7 +273,7 @@ impl<'a> PlanApplyService<'a> {
 
         // Delegate to atomic BatchPort when available, live, non-resuming, and no interactive dedupe probes.
         if !opts.dry_run
-            && opts.resume_path.is_none()
+            && opts.journal.is_none()
             && !has_dedupe
             && let Some(batch) = self.ctx.backend.as_batch()
         {
@@ -294,21 +292,10 @@ impl<'a> PlanApplyService<'a> {
 
         for (idx, op) in plan.operations.iter().enumerate() {
             if journal.completed.contains(&idx) {
-                if let Some(prev) = journal.results.iter().find(|r| r.index == idx) {
-                    let mut skipped = prev.clone();
-                    skipped.status = PlanOpStatus::Skipped;
-                    results.push(skipped);
-                } else {
-                    results.push(PlanOpOutcome {
-                        index: idx,
-                        op: op.op_name().to_string(),
-                        status: PlanOpStatus::Skipped,
-                        key: None,
-                        ref_name: op.defined_ref().map(str::to_string),
-                        error: None,
-                        warnings: vec![],
-                    });
-                }
+                // Loading validated the saved results as a contiguous prefix.
+                let mut skipped = journal.results[idx].clone();
+                skipped.status = PlanOpStatus::Skipped;
+                results.push(skipped);
                 continue;
             }
 
@@ -318,7 +305,7 @@ impl<'a> PlanApplyService<'a> {
                 idx,
                 op,
                 &mut journal,
-                opts.resume_path.as_deref(),
+                opts.journal,
                 &mut ref_projects,
                 mode,
             );
@@ -334,10 +321,19 @@ impl<'a> PlanApplyService<'a> {
             if !opts.dry_run {
                 journal.completed.insert(idx);
                 journal.pending_create = None;
-                journal.results.retain(|r| r.index != idx);
                 journal.results.push(outcome);
-                if let Some(ref resume_path) = opts.resume_path {
-                    save_resume_journal(resume_path, &journal)?;
+                if let Some(store) = opts.journal
+                    && let Err(err) = store.save(&journal)
+                {
+                    // The remote mutation succeeded. Preserve that fact and any
+                    // new key even when persistence fails, then stop this run.
+                    let last = results.last_mut().expect("just recorded result");
+                    last.status = PlanOpStatus::Failed;
+                    last.error = Some(format!(
+                        "Operation {idx} succeeded but its checkpoint failed: {err}. Reconcile the remote change before retrying."
+                    ));
+                    all_ok = false;
+                    break;
                 }
             }
         }
@@ -413,7 +409,7 @@ impl<'a> PlanApplyService<'a> {
         index: usize,
         op: &PlanOp,
         journal: &mut ResumeJournal,
-        resume_path: Option<&Path>,
+        store: Option<&dyn ResumeJournalPort>,
         ref_projects: &mut BTreeMap<String, String>,
         mode: ExecMode,
     ) -> PlanOpOutcome {
@@ -560,9 +556,9 @@ impl<'a> PlanApplyService<'a> {
                 }
 
                 let mut checkpoint = |key: &str| {
-                    if let Some(path) = resume_path {
+                    if let Some(store) = store {
                         journal.pending_create = Some((index, key.to_string()));
-                        save_resume_journal(path, journal)?;
+                        store.save(journal)?;
                     }
                     Ok(())
                 };
@@ -1078,9 +1074,41 @@ fn build_summary(results: &[PlanOpOutcome]) -> PlanSummary {
     }
 }
 
+/// A plan checksum identifies the input, but cannot catch a damaged checkpoint.
+/// Reconcile the completed prefix with the stored keys before resolving any
+/// `$ref` that could otherwise point a write at the wrong item.
+fn completed_results_match(journal: &ResumeJournal, completed: &[PlanOp]) -> bool {
+    let mut refs = 0;
+    for (index, (op, result)) in completed.iter().zip(&journal.results).enumerate() {
+        if result.index != index
+            || result.op != op.op_name()
+            || result.ref_name.as_deref() != op.defined_ref()
+            || result.error.is_some()
+            || matches!(
+                result.status,
+                PlanOpStatus::Planned | PlanOpStatus::Skipped | PlanOpStatus::Failed
+            )
+        {
+            return false;
+        }
+        if let Some(name) = op.defined_ref() {
+            refs += 1;
+            if result
+                .key
+                .as_ref()
+                .is_none_or(|k| k.trim().is_empty() || journal.refs.get(name) != Some(k))
+            {
+                return false;
+            }
+        }
+    }
+    refs == journal.refs.len()
+}
+
 fn load_resume_journal(
-    path: Option<&Path>,
+    store: Option<&dyn ResumeJournalPort>,
     expected_checksum: &str,
+    plan: &DeclarativePlan,
 ) -> DomainResult<(ResumeJournal, bool)> {
     let empty_journal = || ResumeJournal {
         version: PLAN_VERSION,
@@ -1090,13 +1118,12 @@ fn load_resume_journal(
         refs: BTreeMap::new(),
         results: Vec::new(),
     };
-    let Some(path) = path.filter(|p| p.exists()) else {
+    let Some(store) = store else {
         return Ok((empty_journal(), false));
     };
-
-    let bytes = fs::read(path)?;
-    let journal: ResumeJournal = serde_json::from_slice(&bytes)
-        .map_err(|e| DomainError::InvalidInput(format!("Corrupt resume journal: {e}")))?;
+    let Some(journal) = store.load()? else {
+        return Ok((empty_journal(), false));
+    };
     if journal.version != PLAN_VERSION {
         return Err(DomainError::InvalidInput(format!(
             "Resume journal version {} does not match plan version {PLAN_VERSION}",
@@ -1108,13 +1135,22 @@ fn load_resume_journal(
             "Resume journal checksum does not match the supplied plan file".to_string(),
         ));
     }
+    let next = journal.completed.len();
+    if next > plan.operations.len()
+        || !journal.completed.iter().copied().eq(0..next)
+        || journal.results.len() != next
+        || !completed_results_match(&journal, &plan.operations[..next])
+        || journal.pending_create.as_ref().is_some_and(|(index, key)| {
+            *index != next
+                || key.trim().is_empty()
+                || !matches!(plan.operations.get(*index), Some(PlanOp::CreateItem { .. }))
+        })
+    {
+        return Err(DomainError::InvalidInput(
+            "Corrupt resume journal: inconsistent completed operations or pending create".into(),
+        ));
+    }
     Ok((journal, true))
-}
-
-fn save_resume_journal(path: &Path, journal: &ResumeJournal) -> DomainResult<()> {
-    let bytes = serde_json::to_vec_pretty(journal)?;
-    crate::fsutil::atomic_write(path, &bytes, true)
-        .map_err(|err| DomainError::Io(format!("{err:#}")))
 }
 
 #[cfg(test)]
@@ -1124,11 +1160,34 @@ mod unit_tests {
     use chrono::Utc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use tempfile::TempDir;
+
+    #[derive(Default)]
+    struct TestJournal {
+        state: Mutex<Option<ResumeJournal>>,
+        fail_load: AtomicBool,
+        fail_save: AtomicBool,
+    }
+
+    impl ResumeJournalPort for TestJournal {
+        fn load(&self) -> DomainResult<Option<ResumeJournal>> {
+            if self.fail_load.load(Ordering::SeqCst) {
+                return Err(DomainError::Io("unavailable journal".into()));
+            }
+            Ok(self.state.lock().unwrap().clone())
+        }
+        fn save(&self, journal: &ResumeJournal) -> DomainResult<()> {
+            if self.fail_save.swap(false, Ordering::SeqCst) {
+                return Err(DomainError::Io("checkpoint unavailable".into()));
+            }
+            *self.state.lock().unwrap() = Some(journal.clone());
+            Ok(())
+        }
+    }
 
     struct PlanStubBackend {
         caps: Capabilities,
         schema: ProjectSchema,
+        fail_followup_once: AtomicBool,
         fail_comment_once: AtomicBool,
         writes: Mutex<Vec<ResolvedPlanOp>>,
     }
@@ -1244,14 +1303,36 @@ mod unit_tests {
             Ok(None)
         }
         fn create_item(&self, cmd: &CreateWorkItem) -> DomainResult<WorkItem> {
-            assert!(!self.caps.atomic_batch);
-            self.writes
-                .lock()
-                .unwrap()
-                .push(ResolvedPlanOp::CreateItem {
-                    ref_name: None,
-                    command: cmd.clone(),
-                });
+            self.create_item_with_checkpoint(cmd, None, &mut |_| Ok(()))
+        }
+
+        fn create_item_with_checkpoint(
+            &self,
+            cmd: &CreateWorkItem,
+            existing: Option<&str>,
+            checkpoint: &mut dyn FnMut(&str) -> DomainResult<()>,
+        ) -> DomainResult<WorkItem> {
+            let key = format!("{}-1", cmd.project_key);
+            let partial = |step, message| DomainError::PartialCreate {
+                key: key.clone(),
+                step,
+                message,
+            };
+            if let Some(saved) = existing {
+                assert_eq!(saved, key);
+            } else {
+                self.writes
+                    .lock()
+                    .unwrap()
+                    .push(ResolvedPlanOp::CreateItem {
+                        ref_name: None,
+                        command: cmd.clone(),
+                    });
+                checkpoint(&key).map_err(|err| partial("checkpoint", err.to_string()))?;
+            }
+            if self.fail_followup_once.swap(false, Ordering::SeqCst) {
+                return Err(partial("follow-up", "temporary failure".into()));
+            }
             Ok(WorkItem {
                 id: "1".into(),
                 key: format!("{}-1", cmd.project_key),
@@ -1335,6 +1416,7 @@ mod unit_tests {
             },
             schema: test_schema(),
             writes: Mutex::default(),
+            fail_followup_once: AtomicBool::new(false),
             fail_comment_once: AtomicBool::new(false),
         }
     }
@@ -1418,14 +1500,205 @@ mod unit_tests {
         }
     }
 
+    const RESUMABLE: &[u8] = br#"{"version":3,"operations":[
+        {"op":"create_item","project":"PROJ","title":"Demo","ref":"new"},
+        {"op":"comment","item":"$new","body":"Ready"}
+    ]}"#;
+
+    #[test]
+    fn pending_create_recovers_without_duplicates_and_resume_bypasses_atomic_batch() {
+        let backend = graph_backend(true);
+        backend.fail_followup_once.store(true, Ordering::SeqCst);
+        let cache = InMemoryMetadataCache::new("stub", "scope");
+        let ctx = AppContext::new(&backend, &cache, "stub", "https://stub.local", "scope");
+        let store = TestJournal::default();
+        let opts = PlanExecOpts {
+            journal: Some(&store),
+            ..Default::default()
+        };
+        let preview = ctx
+            .plan()
+            .execute(
+                RESUMABLE,
+                &PlanExecOpts {
+                    dry_run: true,
+                    ..opts.clone()
+                },
+            )
+            .unwrap();
+        assert!(preview.success);
+        assert!(store.load().unwrap().is_none());
+        assert!(backend.writes.lock().unwrap().is_empty());
+
+        let first = ctx.plan().execute(RESUMABLE, &opts).unwrap();
+        assert!(!first.success);
+        assert_eq!(first.results[0].key.as_deref(), Some("PROJ-1"));
+        let pending = store.load().unwrap().unwrap();
+        assert!(pending.completed.is_empty());
+        assert_eq!(pending.pending_create, Some((0, "PROJ-1".into())));
+
+        let second = ctx.plan().execute(RESUMABLE, &opts).unwrap();
+        assert!(second.resumed && second.success);
+        assert_eq!(second.refs["new"], "PROJ-1");
+        assert_eq!(second.results[1].status, PlanOpStatus::Commented);
+        assert!(store.load().unwrap().unwrap().pending_create.is_none());
+
+        let third = ctx.plan().execute(RESUMABLE, &opts).unwrap();
+        assert!(
+            third
+                .results
+                .iter()
+                .all(|r| r.status == PlanOpStatus::Skipped)
+        );
+        let writes = backend.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert!(matches!(
+            writes[0],
+            ResolvedPlanOp::CreateItem { ref_name: None, .. }
+        ));
+    }
+
+    #[test]
+    fn failed_checkpoint_reports_the_created_key_and_stops_before_followup() {
+        let backend = graph_backend(false);
+        backend.fail_followup_once.store(true, Ordering::SeqCst);
+        let cache = InMemoryMetadataCache::new("stub", "scope");
+        let ctx = AppContext::new(&backend, &cache, "stub", "https://stub.local", "scope");
+        let store = TestJournal::default();
+        store.fail_save.store(true, Ordering::SeqCst);
+        let opts = PlanExecOpts {
+            journal: Some(&store),
+            ..Default::default()
+        };
+        let result = ctx.plan().execute(RESUMABLE, &opts).unwrap();
+        assert!(!result.success);
+        assert_eq!(result.results.len(), 1);
+        assert_eq!(result.results[0].key.as_deref(), Some("PROJ-1"));
+        assert!(
+            result.results[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("checkpoint unavailable")
+        );
+        assert_eq!(backend.writes.lock().unwrap().len(), 1);
+        assert!(backend.fail_followup_once.load(Ordering::SeqCst));
+        assert!(store.load().unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_completion_save_does_not_start_the_next_operation() {
+        let backend = graph_backend(false);
+        let cache = InMemoryMetadataCache::new("stub", "scope");
+        let ctx = AppContext::new(&backend, &cache, "stub", "https://stub.local", "scope");
+        let store = TestJournal::default();
+        store.fail_save.store(true, Ordering::SeqCst);
+        let opts = PlanExecOpts {
+            journal: Some(&store),
+            ..Default::default()
+        };
+        let result = ctx
+            .plan()
+            .execute(
+                br#"{"version":3,"operations":[
+            {"op":"link","from":"A","to":"B","kind":"blocked_by"},
+            {"op":"link","from":"C","to":"D","kind":"blocked_by"}
+        ]}"#,
+                &opts,
+            )
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(result.results.len(), 1);
+        assert!(
+            result.results[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("Reconcile")
+        );
+        assert_eq!(backend.writes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn incompatible_or_unreadable_journals_stop_before_any_mutation() {
+        let backend = graph_backend(false);
+        let cache = InMemoryMetadataCache::new("stub", "scope");
+        let ctx = AppContext::new(&backend, &cache, "stub", "https://stub.local", "scope");
+        let store = TestJournal::default();
+        let opts = PlanExecOpts {
+            journal: Some(&store),
+            ..Default::default()
+        };
+        let run = || ctx.plan().execute(RESUMABLE, &opts);
+        store.fail_load.store(true, Ordering::SeqCst);
+        assert!(matches!(run(), Err(DomainError::Io(_))));
+        store.fail_load.store(false, Ordering::SeqCst);
+        let mut invalid = ResumeJournal {
+            version: 1,
+            plan_checksum: PlanApplyService::plan_checksum(RESUMABLE),
+            completed: Default::default(),
+            pending_create: None,
+            refs: Default::default(),
+            results: Vec::new(),
+        };
+        store.save(&invalid).unwrap();
+        assert!(matches!(run(), Err(DomainError::InvalidInput(_))));
+        invalid.version = PLAN_VERSION;
+        invalid.pending_create = Some((1, "PROJ-1".into()));
+        store.save(&invalid).unwrap();
+        assert!(matches!(run(), Err(DomainError::InvalidInput(_))));
+        invalid.pending_create = None;
+        invalid.completed.insert(1);
+        store.save(&invalid).unwrap();
+        assert!(matches!(run(), Err(DomainError::InvalidInput(_))));
+        assert!(backend.writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn inconsistent_resume_refs_cannot_redirect_or_repeat_a_write() {
+        let backend = graph_backend(false);
+        let cache = InMemoryMetadataCache::new("stub", "scope");
+        let ctx = AppContext::new(&backend, &cache, "stub", "https://stub.local", "scope");
+        let store = TestJournal::default();
+        let opts = PlanExecOpts {
+            journal: Some(&store),
+            ..Default::default()
+        };
+        backend.fail_comment_once.store(true, Ordering::SeqCst);
+        let first = ctx.plan().execute(RESUMABLE, &opts).unwrap();
+        assert!(!first.success);
+        let saved = store.load().unwrap().unwrap();
+        assert_eq!(saved.completed, BTreeSet::from([0]));
+        assert_eq!(saved.refs["new"], "PROJ-1");
+
+        // These journals are valid JSON with the right plan checksum. Trusting
+        // them would redirect the comment or repeat the create.
+        for edit in [
+            |j: &mut ResumeJournal| {
+                j.refs.insert("new".into(), "PROJ-2".into());
+            },
+            |j: &mut ResumeJournal| j.completed.clear(),
+            |j: &mut ResumeJournal| j.results[0].status = PlanOpStatus::Failed,
+        ] {
+            let mut invalid = saved.clone();
+            edit(&mut invalid);
+            store.save(&invalid).unwrap();
+            assert!(matches!(
+                ctx.plan().execute(RESUMABLE, &opts),
+                Err(DomainError::InvalidInput(_))
+            ));
+        }
+        assert_eq!(backend.writes.lock().unwrap().len(), 1);
+    }
+
     #[test]
     fn resume_checksum_binds_the_original_alias_spelling() {
         let backend = graph_backend(false);
         let cache = InMemoryMetadataCache::new("stub", "scope");
         let ctx = AppContext::new(&backend, &cache, "stub", "https://stub.local", "scope");
-        let dir = TempDir::new().unwrap();
+        let store = TestJournal::default();
         let opts = PlanExecOpts {
-            resume_path: Some(dir.path().join("resume.json")),
+            journal: Some(&store),
             ..Default::default()
         };
         let raw =
@@ -1465,12 +1738,12 @@ mod unit_tests {
 
     #[test]
     fn resume_journal_retry_after_failure_never_persists_failed_or_skipped_outcomes() {
-        let dir = TempDir::new().unwrap();
-        let journal_path = dir.path().join("resume.json");
+        let store = TestJournal::default();
         let backend = PlanStubBackend {
             caps: Capabilities::default(),
             schema: test_schema(),
             writes: Mutex::default(),
+            fail_followup_once: AtomicBool::new(false),
             fail_comment_once: AtomicBool::new(true),
         };
         let cache = InMemoryMetadataCache::new("stub", "scope");
@@ -1488,14 +1761,13 @@ mod unit_tests {
             .execute(
                 raw,
                 &PlanExecOpts {
-                    resume_path: Some(journal_path.clone()),
+                    journal: Some(&store),
                     ..Default::default()
                 },
             )
             .unwrap();
         assert!(!first.success);
-        let saved: ResumeJournal =
-            serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+        let saved: ResumeJournal = store.load().unwrap().unwrap();
         assert_eq!(saved.completed.len(), 1);
         assert_eq!(saved.results.len(), 1);
         assert_eq!(saved.results[0].status, PlanOpStatus::Created);
@@ -1505,7 +1777,7 @@ mod unit_tests {
             .execute(
                 raw,
                 &PlanExecOpts {
-                    resume_path: Some(journal_path.clone()),
+                    journal: Some(&store),
                     ..Default::default()
                 },
             )
@@ -1515,8 +1787,7 @@ mod unit_tests {
         assert_eq!(second.results[0].status, PlanOpStatus::Skipped);
         assert_eq!(second.results[1].status, PlanOpStatus::Commented);
 
-        let saved_after: ResumeJournal =
-            serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+        let saved_after: ResumeJournal = store.load().unwrap().unwrap();
         assert_eq!(saved_after.results.len(), 2);
         assert_eq!(saved_after.results[0].status, PlanOpStatus::Created);
         assert_eq!(saved_after.results[1].status, PlanOpStatus::Commented);
@@ -1528,6 +1799,7 @@ mod unit_tests {
             caps: Capabilities::default(),
             schema: test_schema(),
             writes: Mutex::default(),
+            fail_followup_once: AtomicBool::new(false),
             fail_comment_once: AtomicBool::new(false),
         };
         let cache = InMemoryMetadataCache::new("stub", "scope");
