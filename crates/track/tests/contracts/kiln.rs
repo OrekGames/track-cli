@@ -11,7 +11,7 @@ use crate::domain::{
     RelationKind::{BlockedBy, Blocks},
     ResolvedPlanOp as Op, *,
 };
-use crate::ports::{Backend, Capabilities, CorePort, FilterCaps, GraphPort};
+use crate::ports::{Backend, Capabilities, CorePort, FilterCaps, GraphPort, IssuePolicy};
 
 pub(super) const CONTRACT: Contract = Contract {
     open: || Box::new(Kiln::open()),
@@ -46,6 +46,24 @@ fn phase(target: &TransitionTarget) -> DomainResult<usize> {
             TransitionTarget::Stage { stage: s } => s == stage,
         })
         .ok_or_else(|| DomainError::InvalidInput(format!("Unknown phase {target:?}")))
+}
+
+fn check_extras<T>(attributes: &BTreeMap<String, T>, writes: &[(&str, bool)]) -> DomainResult<()> {
+    let extra = writes
+        .iter()
+        .find_map(|(name, present)| present.then_some(*name))
+        .or_else(|| {
+            attributes
+                .keys()
+                .map(String::as_str)
+                .find(|name| *name != BATCH)
+        });
+    if let Some(field) = extra {
+        return Err(DomainError::Unsupported(format!(
+            "Kiln jobs do not support {field}"
+        )));
+    }
+    Ok(())
 }
 
 fn pieces(value: &AttributeValue) -> DomainResult<i64> {
@@ -217,6 +235,28 @@ impl Backend for Kiln {
     fn capabilities(&self) -> &Capabilities {
         &self.caps
     }
+
+    fn issue_policy(&self) -> IssuePolicy {
+        IssuePolicy {
+            kind_read_only: Some("Kiln jobs do not support kinds"),
+            priority_read_only: Some("Kiln jobs do not support priorities"),
+            milestone_read_only: Some("Kiln jobs do not support milestones"),
+            ..Default::default()
+        }
+    }
+
+    fn validate_patch_target(&self, _: &str, patch: &WorkItemPatch) -> DomainResult<()> {
+        self.issue_policy().check_patch(patch)?;
+        check_extras(
+            &patch.attributes,
+            &[
+                ("assignees", !patch.assignees.is_unchanged()),
+                ("labels", !patch.labels.is_unchanged()),
+                ("parent", !patch.parent_key.is_unchanged()),
+            ],
+        )
+    }
+
     fn as_graph(&self) -> Option<&dyn GraphPort> {
         Some(self)
     }
@@ -351,6 +391,15 @@ impl CorePort for Kiln {
     }
 
     fn create_item(&self, cmd: &CreateWorkItem) -> DomainResult<WorkItem> {
+        self.issue_policy().check_create(cmd)?;
+        check_extras(
+            &cmd.attributes,
+            &[
+                ("assignees", !cmd.assignees.is_empty()),
+                ("labels", !cmd.labels.is_empty()),
+                ("parent", cmd.parent_key.is_some()),
+            ],
+        )?;
         self.get_project(&cmd.project_key)?;
         let job = Job {
             caption: cmd.title.clone(),
@@ -396,6 +445,7 @@ impl CorePort for Kiln {
     }
 
     fn patch_item(&self, key: &str, patch: &WorkItemPatch) -> DomainResult<WorkItem> {
+        self.validate_patch_target(key, patch)?;
         let batch = match patch.attributes.get(BATCH) {
             Some(Some(value)) => Patch::Set(pieces(value)?),
             Some(None) => Patch::Clear,
@@ -424,6 +474,7 @@ impl CorePort for Kiln {
     }
 
     fn transition_item(&self, key: &str, req: &TransitionRequest) -> DomainResult<WorkItem> {
+        check_extras(&req.transition_attributes, &[])?;
         let next = phase(&req.target)?;
         let batch = req
             .transition_attributes
@@ -558,4 +609,35 @@ fn both_prerequisite_spellings_round_trip_as_one_directed_edge() {
         assert_eq!(incoming[0].target_key, a);
         assert_eq!(outgoing[0].id, incoming[0].id);
     }
+}
+
+#[test]
+fn unmapped_fields_never_commit_a_partial_job() {
+    use serde_json::{from_value, json};
+
+    let kiln = Kiln::open();
+    let key = CONTRACT.key;
+    let original = kiln.get_item(key).unwrap();
+    for (name, value) in [
+        ("kind", json!("Bug")),
+        ("priority", json!("High")),
+        ("milestone", json!("Q3")),
+        ("assignees", json!(["sam"])),
+        ("labels", json!(["ready"])),
+        ("parent_key", json!(CONTRACT.target)),
+        ("attributes", json!({"Size":AttributeValue::int(3)})),
+    ] {
+        let create =
+            from_value(json!({"project_key":CONTRACT.project, "title":"New", (name):value}))
+                .unwrap();
+        let patch = from_value(json!({"title":"Changed", (name):value})).unwrap();
+        for result in [kiln.create_item(&create), kiln.patch_item(key, &patch)] {
+            assert!(
+                matches!(result, Err(DomainError::Unsupported(_))),
+                "{name}: {result:?}"
+            );
+        }
+    }
+    assert_eq!(kiln.get_item(key).unwrap(), original);
+    assert!(kiln.writes().is_empty());
 }
