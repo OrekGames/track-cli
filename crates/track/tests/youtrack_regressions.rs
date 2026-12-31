@@ -568,3 +568,185 @@ fn mixed_primary_and_secondary_workflow_fields_are_rejected_before_any_write() {
         .stderr(predicates::str::contains("different roles across projects"));
     assert!(server.requests().iter().all(|r| r.method == "GET"));
 }
+
+/// A real project field takes precedence over a portable status alias.
+fn colliding_fields(primary: &'static str, secondary: &'static str, required: bool) -> MockHttp {
+    MockHttp::start(80, move |req| {
+        let mut schema = fields();
+        schema[0]["field"]["name"] = json!(primary);
+        schema[3]["field"]["name"] = json!(secondary);
+        schema[3]["canBeEmpty"] = json!(!required);
+        let response = match req.path() {
+            "/api/admin/projects" => {
+                json!([{"id":"0-5","shortName":"LAB","name":"Lab","customFields":schema}])
+            }
+            "/api/admin/projects/0-5/customFields" => schema,
+            "/api/issues/LAB-7" => {
+                let mut item = issue("Backlog");
+                item["customFields"][0]["name"] = json!(primary);
+                item["customFields"][1]["name"] = json!(secondary);
+                item["customFields"][1]["value"] = json!({"name":"Closed","isResolved":true});
+                item
+            }
+            "/api/issues/LAB-7/activities" => json!([
+                {"timestamp":1000,"field":{"name":primary},"added":[{"name":"Done"}]},
+                {"timestamp":2000,"field":{"name":secondary},"added":[{"name":"Closed"}]}
+            ]),
+            "/api/commands" => return Response::ok(""),
+            _ => return fixture(req),
+        };
+        Response::ok(response.to_string())
+    })
+}
+
+#[test]
+fn explicit_native_fields_win_over_state_aliases_on_every_write_path() {
+    for (primary, secondary) in [
+        ("Workflow", "Stage"),
+        ("Stage", "State"),
+        ("Workflow", "Status"),
+    ] {
+        let server = colliding_fields(primary, secondary, false);
+        let dir = temp_dir();
+        let plan = json!({"version":3,"operations":[
+            {"op":"patch_item","item":"LAB-7","attributes":{(secondary):"Closed"}}
+        ]});
+        cli(&dir, &server)
+            .args(["apply", "-", "--dry-run", "--validate"])
+            .write_stdin(plan.to_string())
+            .assert()
+            .success();
+        assert!(server.requests().iter().all(|r| r.method == "GET"));
+        cli(&dir, &server)
+            .args([
+                "i", "done", "LAB-7", "--field", secondary, "--state", "Closed",
+            ])
+            .assert()
+            .success();
+        cli(&dir, &server)
+            .args(["i", "u", "LAB-7", "-f", &format!("{secondary}=Closed")])
+            .assert()
+            .success();
+        cli(&dir, &server)
+            .args(["apply", "-", "--validate"])
+            .write_stdin(plan.to_string())
+            .assert()
+            .success();
+        let requests = server.requests();
+        let writes: Vec<_> = requests.iter().filter(|r| r.method == "POST").collect();
+        assert_eq!(writes.len(), 3);
+        for r in writes {
+            assert_eq!(r.path(), "/api/issues/LAB-7");
+            assert_eq!(
+                r.body_json()["customFields"],
+                json!([{"name":secondary,"$type":"StateIssueCustomField","value":{"name":"Closed"}}])
+            );
+        }
+    }
+}
+
+#[test]
+fn history_uses_native_field_identity_before_folding_aliases() {
+    for (primary, secondary, alias) in [
+        ("Workflow", "Stage", "State"),
+        ("Stage", "State", "Status"),
+        ("State", "Status", "Stage"),
+    ] {
+        let server = colliding_fields(primary, secondary, false);
+        let history = cli(&temp_dir(), &server)
+            .args(["i", "history", "LAB-7"])
+            .assert()
+            .success();
+        let entries: Vec<Value> =
+            serde_json::Deserializer::from_slice(&history.get_output().stdout)
+                .into_iter::<Value>()
+                .map(Result::unwrap)
+                .collect();
+        let inspect = cli(&temp_dir(), &server)
+            .args(["i", "ix", "LAB-7", "-I", "history"])
+            .assert()
+            .success();
+        let item: Value = serde_json::from_slice(&inspect.get_output().stdout).unwrap();
+        assert_eq!(item["history"], json!(entries));
+        assert_eq!(entries[0]["field"], secondary);
+        assert_eq!(
+            entries[1]["field"],
+            if primary == "State" {
+                "status"
+            } else {
+                primary
+            }
+        );
+        for (field, expected) in [(primary, "Done"), (secondary, "Closed"), (alias, "Done")] {
+            let out = cli(&temp_dir(), &server)
+                .args(["i", "history", "LAB-7", "--field", field])
+                .assert()
+                .success();
+            let event: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+            assert_eq!(
+                event["to"], expected,
+                "{primary}, {secondary}, filter {field}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_required_secondary_stage_cannot_be_satisfied_by_the_primary_workflow() {
+    let server = colliding_fields("Workflow", "Stage", true);
+    cli(&temp_dir(), &server)
+        .args([
+            "i",
+            "new",
+            "-p",
+            "LAB",
+            "-s",
+            "QA",
+            "--state",
+            "Done",
+            "--validate",
+            "--dry-run",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("Missing required field 'Stage'"));
+    assert!(server.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn unsupported_milestones_never_leave_a_status_or_earlier_patch_behind() {
+    let server = MockHttp::start(18, fixture);
+    let dir = temp_dir();
+    for preview in [true, false] {
+        let mut cmd = cli(&dir, &server);
+        cmd.args(["i", "u", "LAB-7", "--state", "Done", "--milestone", "v4"]);
+        if preview {
+            cmd.arg("--dry-run");
+        }
+        cmd.assert()
+            .failure()
+            .stderr(predicates::str::contains("milestone"));
+        for op in [
+            json!({"op":"patch_item","item":"LAB-7","milestone":null}),
+            json!({"op":"create_item","title":"Test","project":"LAB","milestone":"v4"}),
+        ] {
+            let mut cmd = cli(&dir, &server);
+            cmd.args(["apply", "-", "--no-validate"]);
+            if preview {
+                cmd.arg("--dry-run");
+            }
+            let out = cmd
+                .write_stdin(
+                    json!({"version":3,"operations":[
+                        {"op":"patch_item","item":"LAB-7","title":"unchanged"},op
+                    ]})
+                    .to_string(),
+                )
+                .assert()
+                .failure();
+            let result: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+            assert_eq!(result["results"][0]["index"], 1);
+        }
+    }
+    assert!(server.requests().iter().all(|r| r.method == "GET"));
+}

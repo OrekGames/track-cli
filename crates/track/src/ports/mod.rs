@@ -9,7 +9,7 @@
 pub mod cache;
 mod issue;
 
-pub use issue::{IssueField, IssuePolicy};
+pub use issue::{AssigneePolicy, IssueField, IssuePolicy};
 
 pub use cache::{
     CACHE_VERSION, CacheRuntime, CacheSnapshot, CachedSchemaEntry, MAX_RECENT_ITEMS,
@@ -72,6 +72,17 @@ pub trait Backend: CorePort + Send + Sync {
 
     fn issue_policy(&self) -> IssuePolicy {
         IssuePolicy::default()
+    }
+
+    /// Check a project-specific restriction before starting a multi-step write.
+    fn check_assignee_count(&self, _project: &str, _count: usize) -> DomainResult<()> {
+        Ok(())
+    }
+
+    /// Read-only checks that require the current item. Used before a preview
+    /// or a transition that would otherwise run ahead of a rejected patch.
+    fn validate_patch_target(&self, _key: &str, _patch: &WorkItemPatch) -> DomainResult<()> {
+        Ok(())
     }
 
     /// Resolve native priority spellings before validating or verifying a write.

@@ -149,6 +149,17 @@ impl ProjectSchema {
             })
     }
 
+    /// A project may have a separate custom field whose name is a portable
+    /// status alias. An explicit native field takes precedence over the alias.
+    pub fn is_primary_status(&self, name: &str, kind: Option<&str>) -> bool {
+        if let Some(field) = self.find_field(name, kind) {
+            unicode_eq_ignore_case(&field.name, &self.status_field_name)
+        } else {
+            unicode_eq_ignore_case(name, &self.status_field_name)
+                || super::is_state_field_name(name)
+        }
+    }
+
     /// Look up a status definition by name or alias for `(project, kind)` (Unicode case-insensitive).
     pub fn find_status(&self, name: &str, kind: Option<&str>) -> Option<&StatusSchemaDef> {
         let states = self.states_for_kind(kind);

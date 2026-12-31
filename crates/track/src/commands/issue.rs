@@ -140,7 +140,14 @@ fn parse_field_pairs(fields: &[String]) -> Result<Vec<(String, String)>> {
             )
             .into());
         }
-        out.push((key.to_string(), v.to_string()));
+        let value = v.trim();
+        if value.is_empty() && !v.is_empty() {
+            return Err(DomainError::InvalidInput(format!(
+                "Whitespace-only value for '{key}'. To clear the field use '{key}='"
+            ))
+            .into());
+        }
+        out.push((key.to_string(), value.to_string()));
     }
     Ok(out)
 }
@@ -1010,6 +1017,19 @@ fn render_batch_mutation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn field_syntax_trims_values_without_turning_whitespace_into_clears() {
+        let pairs = parse_field_pairs(&["  User = alex  ".into(), "User=".into()]).unwrap();
+        assert_eq!(
+            pairs,
+            [
+                ("User".into(), "alex".into()),
+                ("User".into(), String::new())
+            ]
+        );
+        assert!(parse_field_pairs(&["User=  ".into()]).is_err());
+    }
 
     #[test]
     fn field_pairs_preserve_commas_in_attribute_text() {

@@ -643,8 +643,17 @@ fn build_capabilities(has_confluence: bool) -> Capabilities {
 // ============================================================================
 
 impl Backend for JiraAdapter {
+    fn validate_patch_target(&self, key: &str, patch: &WorkItemPatch) -> DomainResult<()> {
+        if let Patch::Set(milestone) = &patch.milestone {
+            check_fix_versions(key, Some(&self.get_raw_issue(key)?), milestone)?;
+        }
+        Ok(())
+    }
+
     fn issue_policy(&self) -> IssuePolicy {
         IssuePolicy {
+            assignees: AssigneePolicy::Single,
+            kind_clear_error: Some("Jira cannot clear issue type. Specify a valid issue type."),
             aliases: &[
                 ("Assignee", IssueField::Assignee),
                 ("Labels", IssueField::Labels),
@@ -1050,6 +1059,7 @@ impl CorePort for JiraAdapter {
         existing: Option<&str>,
         checkpoint: &mut dyn FnMut(&str) -> DomainResult<()>,
     ) -> DomainResult<WorkItem> {
+        self.issue_policy().check_create(cmd)?;
         let key = match existing {
             Some(key) => key.to_owned(),
             None => self.post_item(cmd)?,
@@ -1099,6 +1109,7 @@ impl CorePort for JiraAdapter {
     }
 
     fn patch_item(&self, key: &str, patch: &WorkItemPatch) -> DomainResult<WorkItem> {
+        self.issue_policy().check_patch(patch)?;
         let jira_fields = self.get_fields_cached();
         if patch.is_empty() {
             let raw = self.get_raw_issue(key)?;
@@ -1161,27 +1172,7 @@ impl CorePort for JiraAdapter {
                 fields.insert("fixVersions".into(), Value::Array(Vec::new()));
             }
             Patch::Set(m) => {
-                let existing_versions: Vec<&str> = existing
-                    .as_ref()
-                    .and_then(|e| e.fields.extra.get("fixVersions"))
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.get("name").and_then(Value::as_str))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if existing_versions.len() > 1 {
-                    if !existing_versions
-                        .iter()
-                        .any(|v| unicode_eq_ignore_case(v, m))
-                    {
-                        return Err(DomainError::InvalidInput(format!(
-                            "Work item '{key}' has multiple fixVersions ({}); refusing to overwrite them with single milestone '{m}'",
-                            existing_versions.join(", ")
-                        )));
-                    }
-                } else {
+                if check_fix_versions(key, existing.as_ref(), m)? {
                     fields.insert("fixVersions".into(), json!([{ "name": m }]));
                 }
             }
@@ -2306,6 +2297,35 @@ fn jira_schema_to_value_type(schema: Option<&JiraFieldSchema>) -> FieldValueType
         Some("timetracking") => FieldValueType::Period,
         _ => FieldValueType::Text,
     }
+}
+
+/// Setting an already-present version is a no-op when the issue has
+/// several. A different value would discard information on the server.
+fn check_fix_versions(
+    key: &str,
+    existing: Option<&JiraIssue>,
+    milestone: &str,
+) -> DomainResult<bool> {
+    let versions: Vec<_> = existing
+        .and_then(|issue| issue.fields.extra.get("fixVersions"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.get("name").and_then(Value::as_str))
+        .collect();
+    if versions.len() <= 1 {
+        return Ok(true);
+    }
+    if versions
+        .iter()
+        .any(|v| unicode_eq_ignore_case(v, milestone))
+    {
+        return Ok(false);
+    }
+    Err(DomainError::InvalidInput(format!(
+        "Work item '{key}' has multiple fixVersions ({}). Cannot replace them with the single milestone '{milestone}'",
+        versions.join(", ")
+    )))
 }
 
 fn extract_milestone(extra: &HashMap<String, Value>) -> Option<String> {

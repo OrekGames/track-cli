@@ -975,6 +975,7 @@ impl Backend for YouTrackAdapter {
                 ("Type", IssueField::Kind),
             ],
             named_state_fields: true,
+            milestone_read_only: Some("YouTrack does not support a built-in milestone field"),
             ..Default::default()
         }
     }
@@ -2007,7 +2008,9 @@ impl HistoryPort for YouTrackAdapter {
                     handle: a.login,
                     name: a.name,
                 }),
-                field: canonical_field_name(raw_field),
+                // Keep secondary fields named State or Status distinct until
+                // the service can match the project's primary workflow.
+                field: raw_field.to_owned(),
                 from: join_activity_values(&activity.removed),
                 to: join_activity_values(&activity.added),
             });
@@ -3579,7 +3582,7 @@ mod tests {
 
         let history = adapter.list_history("PROJ-1").unwrap();
         assert_eq!(history.len(), 1);
-        assert_eq!(history[0].field, "status");
+        assert_eq!(history[0].field, "State");
         assert_eq!(history[0].from.as_deref(), Some("Open"));
         assert_eq!(history[0].to.as_deref(), Some("Done"));
     }

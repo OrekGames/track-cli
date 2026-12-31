@@ -28,8 +28,8 @@ use crate::domain::schema::{
 };
 use crate::domain::strings::unicode_eq_ignore_case;
 use crate::ports::{
-    Backend, Capabilities, CorePort, DeletablePort, FilterCaps, GraphPort, HistoryPort, IssueField,
-    IssuePolicy, LabelWritePort,
+    AssigneePolicy, Backend, Capabilities, CorePort, DeletablePort, FilterCaps, GraphPort,
+    HistoryPort, IssueField, IssuePolicy, LabelWritePort,
 };
 
 use models::*;
@@ -717,8 +717,7 @@ impl LinearAdapter {
         patch: &WorkItemPatch,
         transition: Option<&TransitionRequest>,
     ) -> DomainResult<WorkItem> {
-        self.issue_policy()
-            .check_writable(!patch.kind.is_unchanged(), !patch.priority.is_unchanged())?;
+        self.issue_policy().check_patch(patch)?;
         let existing = self.get_issue_raw(key)?;
         check_expected_version(
             patch.expected_version.as_deref(),
@@ -1070,6 +1069,8 @@ impl LinearAdapter {
 impl Backend for LinearAdapter {
     fn issue_policy(&self) -> IssuePolicy {
         IssuePolicy {
+            assignees: AssigneePolicy::Single,
+            milestone_attribute: Some("Project"),
             aliases: &[
                 ("Assignee", IssueField::Assignee),
                 ("Labels", IssueField::Labels),
@@ -1224,8 +1225,7 @@ impl CorePort for LinearAdapter {
     }
 
     fn create_item(&self, cmd: &CreateWorkItem) -> DomainResult<WorkItem> {
-        self.issue_policy()
-            .check_writable(cmd.kind.is_some(), cmd.priority.is_some())?;
+        self.issue_policy().check_create(cmd)?;
         let team_id = self.resolve_team_id(&cmd.project_key)?;
         let state_id = cmd
             .initial_status

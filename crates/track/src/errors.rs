@@ -267,6 +267,7 @@ pub struct FieldValidationError {
 impl FieldValidationError {
     fn code(&self) -> CliCode {
         match self.problems.first() {
+            Some(FieldProblem::DuplicateField { .. }) => CliCode::InvalidInput,
             Some(FieldProblem::UnknownField { .. }) => CliCode::UnknownField,
             Some(FieldProblem::ReadOnlyField { .. }) => CliCode::ReadOnlyField,
             Some(FieldProblem::InvalidState { .. }) => CliCode::InvalidState,

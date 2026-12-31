@@ -157,23 +157,39 @@ impl<'a> PlanApplyService<'a> {
                         ));
                     }
                 }
-                PlanOp::PatchItem { kind, priority, .. } => {
+                PlanOp::PatchItem {
+                    kind,
+                    priority,
+                    milestone,
+                    attributes,
+                    assignees,
+                    ..
+                } => {
                     self.ctx
                         .backend
                         .issue_policy()
-                        .check_writable(!kind.is_unchanged(), !priority.is_unchanged())
+                        .check_patch_fields(kind, priority, milestone, assignees, attributes)
                         .map_err(|e| (idx, op.op_name(), e.to_string()))?;
                 }
                 PlanOp::CreateItem {
                     kind,
                     priority,
+                    milestone,
+                    attributes,
+                    assignees,
                     dedupe,
                     ..
                 } => {
                     self.ctx
                         .backend
                         .issue_policy()
-                        .check_writable(kind.is_some(), priority.is_some())
+                        .check_create_fields(
+                            kind.as_deref(),
+                            priority.as_deref(),
+                            milestone.as_deref(),
+                            assignees,
+                            attributes,
+                        )
                         .map_err(|e| (idx, op.op_name(), e.to_string()))?;
                     if let Some(d) = dedupe
                         && let DedupeQuery::Filter(ref spec) = d.query

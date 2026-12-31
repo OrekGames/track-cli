@@ -32,8 +32,8 @@ use crate::domain::{
     check_expected_version, unicode_eq_ignore_case,
 };
 use crate::ports::{
-    Backend, Capabilities, CorePort, DocAttachmentPort, FilterCaps, GraphPort, HistoryPort,
-    IssueField, IssuePolicy, KnowledgePort, LabelWritePort,
+    AssigneePolicy, Backend, Capabilities, CorePort, DocAttachmentPort, FilterCaps, GraphPort,
+    HistoryPort, IssueField, IssuePolicy, KnowledgePort, LabelWritePort,
 };
 
 use convert::{
@@ -474,8 +474,7 @@ impl GitHubAdapter {
     ) -> DomainResult<WorkItem> {
         reject_unknown_attributes(patch.attributes.keys().map(String::as_str))?;
 
-        self.issue_policy()
-            .check_writable(!patch.kind.is_unchanged(), !patch.priority.is_unchanged())?;
+        self.issue_policy().check_patch(patch)?;
         let number = self.resolve_configured_issue_number(key)?;
         let parent = match &patch.parent_key {
             Patch::Set(parent_key) => {
@@ -717,6 +716,7 @@ impl Backend for GitHubAdapter {
         const UNSUPPORTED: &str =
             "The GitHub adapter cannot write issue types or priorities. Use --label instead.";
         IssuePolicy {
+            assignees: AssigneePolicy::Multiple,
             aliases: &[("Assignee", IssueField::Assignee)],
             kind_read_only: Some(UNSUPPORTED),
             priority_read_only: Some(UNSUPPORTED),
@@ -877,8 +877,7 @@ impl CorePort for GitHubAdapter {
         checkpoint: &mut dyn FnMut(&str) -> DomainResult<()>,
     ) -> DomainResult<WorkItem> {
         reject_unknown_attributes(cmd.attributes.keys().map(String::as_str))?;
-        self.issue_policy()
-            .check_writable(cmd.kind.is_some(), cmd.priority.is_some())?;
+        self.issue_policy().check_create(cmd)?;
         let (owner, repo) = self.resolve_repo_pair(Some(&cmd.project_key));
         let initial = cmd
             .initial_status

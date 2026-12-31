@@ -297,7 +297,7 @@ impl<'a> SchemaLookup<'a> {
         for (raw_name, input) in inputs {
             let (canonical_name, value) =
                 coerce_one_attribute(schema, kind, raw_name, input, mode, &mut report);
-            coerced.insert(canonical_name, value);
+            insert_attribute(&mut coerced, canonical_name, value, &mut report);
         }
 
         (coerced, report)
@@ -324,12 +324,12 @@ impl<'a> SchemaLookup<'a> {
                     if mode != ValidationMode::Off {
                         check_field_exists_and_writable(schema, kind, raw_name, mode, &mut report);
                     }
-                    coerced.insert(canonical, None);
+                    insert_attribute(&mut coerced, canonical, None, &mut report);
                 }
                 Some(input) => {
                     let (canonical, value) =
                         coerce_one_attribute(schema, kind, raw_name, input, mode, &mut report);
-                    coerced.insert(canonical, Some(value));
+                    insert_attribute(&mut coerced, canonical, Some(value), &mut report);
                 }
             }
         }
@@ -451,7 +451,7 @@ impl<'a> SchemaLookup<'a> {
         }
 
         for req_name in required_names {
-            if is_state_field_name(&req_name)
+            if schema.is_primary_status(&req_name, kind)
                 || core_create_field_satisfied(&req_name, draft)
                 || coerced_attrs
                     .keys()
@@ -592,6 +592,24 @@ fn core_create_field_satisfied(name: &str, draft: &CreateWorkItem<AttributeInput
     }
 }
 
+/// A native ID, label and alias may all identify the same destination.
+/// Reject conflicting assignments, even when one is a clear or validation is off.
+fn insert_attribute<T>(
+    fields: &mut BTreeMap<String, T>,
+    name: String,
+    value: T,
+    report: &mut ValidationReport,
+) {
+    if fields
+        .keys()
+        .any(|other| unicode_eq_ignore_case(other, &name))
+    {
+        report.errors.push(FieldProblem::DuplicateField { name });
+    } else {
+        fields.insert(name, value);
+    }
+}
+
 fn format_input(input: &AttributeInput) -> String {
     match input {
         AttributeInput::Text(s) => s.clone(),
@@ -610,7 +628,7 @@ fn check_field_exists_and_writable<'a>(
 ) -> Option<&'a FieldSchemaDef> {
     let field = schema.find_field(raw_name, kind);
     let Some(def) = field else {
-        if is_state_field_name(raw_name) {
+        if schema.is_primary_status(raw_name, kind) {
             report
                 .errors
                 .push(FieldProblem::read_only(raw_name, "Use --status or --stage"));
@@ -634,9 +652,7 @@ fn check_field_exists_and_writable<'a>(
         report
             .errors
             .push(FieldProblem::read_only(&def.name, hint.clone()));
-    } else if (is_state_field_name(&def.name) || is_state_field_name(raw_name))
-        && !(def.name.eq_ignore_ascii_case("Stage") && def.id.starts_with("customfield_"))
-    {
+    } else if unicode_eq_ignore_case(&def.name, &schema.status_field_name) {
         report.errors.push(FieldProblem::read_only(
             &def.name,
             "Use --status or --stage",

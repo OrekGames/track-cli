@@ -1884,6 +1884,8 @@ fn github_rejects_ignored_or_conflicting_fields_before_writes() {
         &["--kind", "Bug"],
         &["-f", "Status=Done", "--state", "Open"],
         &["-f", "Assignee=alice", "--assignee", "bob"],
+        &["--assignee", "", "--assignee", "bob"],
+        &["-f", "Assignee=alice", "-f", "Assignee=0"],
         &["-f", "Milestone=next"],
     ] {
         track_github_at(&dir, server.port())
@@ -1975,5 +1977,37 @@ fn github_resume_recovers_failed_close_and_parent_link_without_recreating() {
             "PATCH /repos/test/repo/issues/42",
             "POST /repos/test/repo/issues/7/sub_issues"
         ]
+    );
+}
+
+#[test]
+fn github_repeated_named_assignees_keep_all_users_and_trim_values() {
+    use common::http::Response;
+    let dir = temp_dir();
+    let server = MockHttp::start(14, |req| {
+        if req.path() == "/repos/test/repo" {
+            return Response::ok(TEST_REPO);
+        }
+        Response::ok(mock_github_issue_json(42, "Test").to_string())
+    });
+    for flags in [
+        &["-f", "Assignee= alex ", "-f", "assignee=bob "][..],
+        &["--assignee", "alex", "--assignee", "bob"],
+    ] {
+        track_github_at(&dir, server.port())
+            .args(["i", "u", "42"])
+            .args(flags)
+            .assert()
+            .success();
+    }
+    let requests = server.requests();
+    let mutations: Vec<_> = requests
+        .iter()
+        .filter(|r| r.method == "PATCH")
+        .map(|r| r.body_json())
+        .collect();
+    assert_eq!(
+        mutations,
+        vec![serde_json::json!({"assignees":["alex","bob"]}); 2]
     );
 }

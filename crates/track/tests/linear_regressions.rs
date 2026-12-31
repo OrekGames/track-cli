@@ -660,3 +660,47 @@ fn priority_alias_is_normalized_before_validation_in_json_and_plans() {
         assert_eq!(input["priority"], 2);
     }
 }
+
+#[test]
+fn milestone_and_project_attribute_cannot_compete_for_one_native_field() {
+    let server = MockHttp::start(30, fixture);
+    let dir = temp_dir();
+    for preview in [true, false] {
+        let mut cmd = cli(&dir, &server);
+        cmd.args(["i", "u", "LAB-1", "--milestone", "Alpha", "-f", "Project="]);
+        if preview {
+            cmd.arg("--dry-run");
+        }
+        cmd.assert()
+            .failure()
+            .stderr(predicates::str::contains("Project"));
+        for op in [
+            json!({"op":"create_item","project":"LAB","title":"QA","milestone":"Alpha","attributes":{"Project":"Beta"}}),
+            json!({"op":"patch_item","item":"LAB-1","milestone":null,"attributes":{"project":"Beta"}}),
+        ] {
+            let mut cmd = cli(&dir, &server);
+            cmd.args(["apply", "-", "--no-validate"]);
+            if preview {
+                cmd.arg("--dry-run");
+            }
+            let out = cmd
+                .write_stdin(
+                    json!({"version":3,"operations":[
+                        {"op":"patch_item","item":"LAB-1","title":"unchanged"},op
+                    ]})
+                    .to_string(),
+                )
+                .assert()
+                .failure();
+            let result: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+            assert_eq!(result["results"][0]["index"], 1);
+            assert!(
+                result["results"][0]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Project")
+            );
+        }
+    }
+    assert!(mutations(&server).is_empty());
+}

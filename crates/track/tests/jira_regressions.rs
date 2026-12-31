@@ -398,3 +398,106 @@ fn conflicting_custom_fields_and_core_aliases_fail_without_writes() {
     }
     assert!(server.requests().is_empty());
 }
+
+#[test]
+fn canonical_attribute_conflicts_reject_sets_and_clears_before_transition() {
+    let dir = temp_dir();
+    let server = MockHttp::start(120, |req| fixture(req, false));
+    for mode in ["--validate", "--no-validate"] {
+        cli(&dir, &server)
+            .args([
+                "i",
+                "u",
+                "LAB-1",
+                mode,
+                "--state",
+                "In Progress",
+                "-f",
+                "customfield_10016=3",
+                "-f",
+                "Story Points=5",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("Duplicate value"));
+        for op in [
+            json!({"op":"patch_item","item":"LAB-1","attributes":{"Story Points":3,"customfield_10016":null}}),
+            json!({"op":"patch_item","item":"LAB-1","attributes":{"Story Points":3,"story points":5}}),
+            json!({"op":"create_item","project":"LAB","title":"QA","attributes":{"Story Points":3,"customfield_10016":5}}),
+        ] {
+            for preview in [true, false] {
+                let mut command = cli(&dir, &server);
+                command.args(["apply", "-", mode]);
+                if preview {
+                    command.arg("--dry-run");
+                }
+                let out = command
+                    .write_stdin(json!({"version":3,"operations":[op]}).to_string())
+                    .assert()
+                    .failure();
+                let report: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+                assert!(
+                    report["results"][0]["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Duplicate value"),
+                    "{report}"
+                );
+            }
+        }
+    }
+    assert!(server.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn unsupported_assignments_or_fix_versions_never_transition_the_issue() {
+    let server = MockHttp::start(95, |r| {
+        let mut res = fixture(r, false);
+        if r.method == "GET" && r.path().ends_with("/issue/LAB-1") {
+            let mut issue: Value = serde_json::from_slice(&res.body).unwrap();
+            issue["fields"]["fixVersions"] =
+                json!([{"id":"501","name":"Alpha"},{"id":"502","name":"Beta"}]);
+            res.body = serde_json::to_vec(&issue).unwrap();
+        }
+        res
+    });
+    let dir = temp_dir();
+    for preview in [true, false] {
+        for (flags, reason) in [
+            (
+                &["--assignee", "alex", "--assignee", "bob"][..],
+                "at most one assignee",
+            ),
+            (&["--kind", ""], "cannot clear issue type"),
+            (&["--milestone", "New"], "multiple fixVersions"),
+        ] {
+            let mut cmd = cli(&dir, &server);
+            cmd.args(["i", "u", "LAB-1", "--state", "In Progress", "--validate"])
+                .args(flags);
+            if preview {
+                cmd.arg("--dry-run");
+            }
+            cmd.assert()
+                .failure()
+                .stderr(predicates::str::contains(reason));
+        }
+        let mut cmd = cli(&dir, &server);
+        cmd.args(["apply", "-", "--no-validate"]);
+        if preview {
+            cmd.arg("--dry-run");
+        }
+        let out = cmd
+            .write_stdin(
+                json!({"version":3,"operations":[
+                   {"op":"patch_item","item":"LAB-1","title":"unchanged"},
+                   {"op":"create_item","title":"Test","project":"LAB","assignees":["alex","bob"]}
+                ]})
+                .to_string(),
+            )
+            .assert()
+            .failure();
+        let result: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        assert_eq!(result["results"][0]["index"], 1);
+    }
+    assert!(server.requests().iter().all(|r| r.method == "GET"));
+}

@@ -279,27 +279,40 @@ impl<'a> WorkItemService<'a> {
         since: Option<Duration>,
     ) -> DomainResult<Vec<HistoryEvent>> {
         let mut events = self.ctx.require_history()?.list_history(key)?;
-        if let Some(field_filter) = field.map(str::trim).filter(|s| !s.is_empty()) {
-            // Preserve native field names in output and support the portable status alias.
-            let native_status = if is_state_field_name(field_filter)
-                && self.ctx.backend.issue_policy().named_state_fields
-            {
-                let lookup = self.ctx.lookup();
-                lookup
-                    .resolve_target_schema_key(key, None, self.ctx.default_project.as_deref())
-                    .and_then(|project| lookup.schema(&project).ok())
-                    .map(|schema| canonical_field_name(&schema.status_field_name))
+        let filter = field.map(str::trim).filter(|s| !s.is_empty());
+        let schema = if self.ctx.backend.issue_policy().named_state_fields
+            && (filter.is_some_and(is_state_field_name)
+                || events.iter().any(|e| is_state_field_name(&e.field)))
+        {
+            let lookup = self.ctx.lookup();
+            lookup
+                .resolve_target_schema_key(key, None, self.ctx.default_project.as_deref())
+                .and_then(|project| lookup.schema(&project).ok())
+        } else {
+            None
+        };
+        if let Some(name) = filter {
+            if let Some(schema) = &schema {
+                let native = if schema.is_primary_status(name, None) {
+                    &schema.status_field_name
+                } else {
+                    name
+                };
+                events.retain(|e| unicode_eq_ignore_case(&e.field, native));
             } else {
-                None
-            };
-            let filter = canonical_field_name(field_filter);
-            events.retain(|e| {
-                unicode_eq_ignore_case(&e.field, &filter)
-                    || (filter == FIELD_STATUS
-                        && native_status
-                            .as_deref()
-                            .is_some_and(|name| unicode_eq_ignore_case(&e.field, name)))
-            });
+                let wanted = canonical_field_name(name);
+                events.retain(|e| unicode_eq_ignore_case(&canonical_field_name(&e.field), &wanted));
+            }
+        }
+        // Fold the primary State/Status name only after disambiguating
+        // secondary fields. Keep all other native names in the result.
+        for event in &mut events {
+            if schema
+                .as_ref()
+                .is_none_or(|s| s.is_primary_status(&event.field, None))
+            {
+                event.field = canonical_field_name(&event.field);
+            }
         }
         if let Some(window) = since {
             let cutoff = Utc::now() - window;
@@ -513,7 +526,7 @@ impl<'a> WorkItemService<'a> {
                     include: "history",
                     message: "backend does not support work item history".into(),
                 }),
-                Some(hist) => match hist.list_history(&item.key) {
+                Some(_) => match self.history(&item.key, None, None) {
                     Ok(events) => history = Some(events),
                     Err(err) => warnings.push(IncludeWarning {
                         include: "history",
@@ -541,14 +554,15 @@ impl<'a> WorkItemService<'a> {
     ) -> DomainResult<(CreateWorkItem, Option<Arc<ProjectSchema>>, Vec<String>)> {
         let lookup = self.ctx.lookup();
         let backend = self.ctx.backend;
-        backend
-            .issue_policy()
-            .check_writable(draft.kind.is_some(), draft.priority.is_some())?;
+        backend.issue_policy().check_create(draft)?;
         let priority = draft
             .priority
             .as_deref()
             .map(|value| backend.canonical_priority(value));
         let project_key = lookup.resolve_project_key(&draft.project_key)?;
+        if draft.assignees.len() > 1 {
+            backend.check_assignee_count(&project_key, draft.assignees.len())?;
+        }
         let validation_mode = self.ctx.validation_mode;
 
         let mut warnings: Vec<String> = Vec::new();
@@ -679,9 +693,7 @@ impl<'a> WorkItemService<'a> {
 
         let backend = self.ctx.backend;
         if let Some(pd) = patch_draft {
-            backend
-                .issue_policy()
-                .check_writable(!pd.kind.is_unchanged(), !pd.priority.is_unchanged())?;
+            backend.issue_policy().check_patch(pd)?;
         }
         let priority = match patch_draft.map(|pd| &pd.priority) {
             Some(Patch::Set(value)) => Patch::Set(backend.canonical_priority(value).to_owned()),
@@ -703,6 +715,17 @@ impl<'a> WorkItemService<'a> {
             })
         };
 
+        if let Some(assignees) = patch_draft.and_then(|p| p.assignees.as_set())
+            && assignees.len() > 1
+        {
+            let project = lookup.resolve_target_schema_key(
+                key,
+                project_hint,
+                self.ctx.default_project.as_deref(),
+            );
+            backend
+                .check_assignee_count(project.as_deref().unwrap_or_default(), assignees.len())?;
+        }
         let needs_schema = validation_mode != ValidationMode::Off
             || patch_draft.is_some_and(|p| !p.attributes.is_empty())
             || transition_draft.is_some_and(|t| !t.transition_attributes.is_empty());
@@ -932,6 +955,13 @@ impl<'a> WorkItemService<'a> {
             mut warnings,
             destination,
         } = self.prepare_update(key, patch_draft, transition_draft, project_hint)?;
+
+        if (mode == ExecMode::DryRun || transition_draft.is_some())
+            && let Some(patch) = patch.as_ref()
+            && !key.starts_with("<dry-run:")
+        {
+            self.ctx.backend.validate_patch_target(key, patch)?;
+        }
 
         if mode == ExecMode::DryRun {
             return Ok(MutationReceipt {

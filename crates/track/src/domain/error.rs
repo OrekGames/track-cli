@@ -116,6 +116,9 @@ pub fn check_field_membership(field: &FieldSchemaDef, value: &str) -> ValueCheck
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FieldProblem {
+    DuplicateField {
+        name: String,
+    },
     UnknownField {
         name: String,
         available: Vec<String>,
@@ -188,6 +191,7 @@ impl FieldProblem {
 
     pub const fn error_code(&self) -> ErrorCode {
         match self {
+            Self::DuplicateField { .. } => ErrorCode::InvalidInput,
             Self::UnknownField { .. } => ErrorCode::UnknownField,
             Self::InvalidValue { .. } | Self::MissingRequired { .. } => ErrorCode::InvalidValue,
             Self::ReadOnlyField { .. } => ErrorCode::ReadOnlyField,
@@ -199,6 +203,7 @@ impl FieldProblem {
 impl fmt::Display for FieldProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::DuplicateField { name } => write!(f, "Duplicate value for '{name}'"),
             Self::UnknownField {
                 name,
                 available,

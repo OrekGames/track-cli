@@ -2,7 +2,7 @@
 
 use super::{WorkItemPatchDraft, WorkItemService};
 use crate::domain::*;
-use crate::ports::IssueField;
+use crate::ports::{AssigneePolicy, IssueField};
 use std::collections::BTreeMap;
 
 /// A named field may have different roles on two projects in one update.
@@ -59,19 +59,30 @@ impl WorkItemService<'_> {
         pairs: Vec<(String, String)>,
     ) -> DomainResult<IssueFields> {
         let policy = self.ctx.backend.issue_policy();
+        let dedicated_assignees = !fields.assignees.is_empty();
         for (name, value) in pairs {
-            let role = match policy.field(&name) {
-                Some(IssueField::StatusUnlessCustom)
-                    if self.field_matches(&scope, |s| s.find_field(&name, None).is_some())? =>
-                {
-                    None
-                }
-                role => role,
+            let raw_role = policy.field(&name);
+            let role = if raw_role == Some(IssueField::StatusUnlessCustom)
+                || (policy.named_state_fields
+                    && matches!(raw_role, None | Some(IssueField::Status)))
+            {
+                self.field_matches(&scope, |s| {
+                    s.is_primary_status(&name, fields.kind.as_deref())
+                })?
+                .then_some(IssueField::Status)
+            } else {
+                raw_role
             };
             let duplicate = || DomainError::InvalidInput(format!("Duplicate value for '{name}'"));
             match role {
                 Some(IssueField::Assignee) => {
-                    if !fields.assignees.is_empty() {
+                    let clear = |s: &str| s.is_empty() || s == "0";
+                    if dedicated_assignees
+                        || (!fields.assignees.is_empty()
+                            && (policy.assignees != AssigneePolicy::Multiple
+                                || clear(&value)
+                                || fields.assignees.iter().any(|s| clear(s) || s == &value)))
+                    {
                         return Err(duplicate());
                     }
                     fields.assignees.push(value);
@@ -119,7 +130,6 @@ impl WorkItemService<'_> {
                 }
             }
         }
-        policy.check_writable(fields.kind.is_some(), fields.priority.is_some())?;
         Ok(fields)
     }
 
@@ -134,16 +144,16 @@ impl WorkItemService<'_> {
         let Some(field) = field else {
             return Ok(None);
         };
-        if is_state_field_name(field) {
-            return Ok(None);
-        }
         if !self.ctx.backend.issue_policy().named_state_fields {
+            if is_state_field_name(field) {
+                return Ok(None);
+            }
             return Err(DomainError::Unsupported(
                 "This backend supports only the primary status field on start/complete".into(),
             ));
         }
         if self.field_matches(&FieldTarget::Items(ids), |s| {
-            unicode_eq_ignore_case(field, &s.status_field_name)
+            s.is_primary_status(field, None)
         })? {
             return Ok(None);
         }
