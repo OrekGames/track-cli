@@ -209,8 +209,12 @@ impl<'a> ContextPackService<'a> {
                         .map(|p| p.key.clone())
                         .unwrap_or_else(|| fp.to_string())
                 });
-                let templates =
-                    merge_templates(workflow_pack, Some(&snap), resolved_focus.as_deref());
+                let templates = merge_templates(
+                    backend_name,
+                    workflow_pack,
+                    Some(&snap),
+                    resolved_focus.as_deref(),
+                );
                 let recent_items = load_recent(resolved_focus.as_deref());
 
                 let mut projects = Vec::with_capacity(snap.projects.len());
@@ -250,7 +254,7 @@ impl<'a> ContextPackService<'a> {
                 projects: Vec::new(),
                 labels: Vec::new(),
                 link_types: Vec::new(),
-                templates: merge_templates(workflow_pack, None, None),
+                templates: merge_templates(backend_name, workflow_pack, None, None),
                 recent_items: Vec::new(),
                 warnings: Vec::new(),
             },
@@ -264,7 +268,7 @@ impl<'a> ContextPackService<'a> {
                 projects: Vec::new(),
                 labels: Vec::new(),
                 link_types: Vec::new(),
-                templates: merge_templates(workflow_pack, None, None),
+                templates: merge_templates(backend_name, workflow_pack, None, None),
                 recent_items: Vec::new(),
                 warnings: Vec::new(),
             },
@@ -278,7 +282,7 @@ impl<'a> ContextPackService<'a> {
                 projects: Vec::new(),
                 labels: Vec::new(),
                 link_types: Vec::new(),
-                templates: merge_templates(workflow_pack, None, None),
+                templates: merge_templates(backend_name, workflow_pack, None, None),
                 recent_items: load_recent(focus_project),
                 warnings: Vec::new(),
             },
@@ -359,6 +363,7 @@ impl<'a> ContextPackService<'a> {
         });
 
         let query_templates = merge_templates(
+            &self.ctx.backend.capabilities().backend_kind,
             self.ctx.workflow_pack.as_deref(),
             Some(&snapshot),
             resolved_focus.as_deref(),

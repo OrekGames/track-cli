@@ -147,7 +147,7 @@ fn parse_field_pairs(fields: &[String]) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
-// YouTrack and Jira expose core fields alongside custom fields in the v2 CLI.
+// Backends expose core fields alongside custom fields in the v2 CLI.
 // Route them before attribute coercion so they get normal validation and writes.
 struct IssueFields {
     priority: Option<String>,
@@ -216,10 +216,13 @@ fn issue_fields(
         let custom_stage = backend == "jira"
             && name.eq_ignore_ascii_case("Stage")
             && has_custom_stage(ctx, project)?;
-        let slot = if !matches!(backend, "youtrack" | "jira" | "linear" | "github") || custom_stage
+        let slot = if !matches!(
+            backend,
+            "youtrack" | "jira" | "linear" | "github" | "gitlab"
+        ) || custom_stage
         {
             None
-        } else if matches!(backend, "jira" | "linear" | "github")
+        } else if matches!(backend, "jira" | "linear" | "github" | "gitlab")
             && name.eq_ignore_ascii_case("Assignee")
         {
             Some(&mut parsed.assignee)
@@ -231,9 +234,10 @@ fn issue_fields(
                 ))
         {
             Some(&mut parsed.labels)
-        } else if backend != "github" && name.eq_ignore_ascii_case("Priority") {
+        } else if !matches!(backend, "github" | "gitlab") && name.eq_ignore_ascii_case("Priority") {
             Some(&mut parsed.priority)
-        } else if (!matches!(backend, "linear" | "github") && name.eq_ignore_ascii_case("Type"))
+        } else if (!matches!(backend, "linear" | "github" | "gitlab")
+            && name.eq_ignore_ascii_case("Type"))
             || (backend == "jira"
                 && (name.eq_ignore_ascii_case("issuetype")
                     || name.eq_ignore_ascii_case("Issue Type")))
@@ -263,11 +267,17 @@ fn issue_fields(
             parsed.custom.push((name, value));
         }
     }
-    if backend == "github" && (parsed.kind.is_some() || parsed.priority.is_some()) {
-        return Err(DomainError::Unsupported(
-            "The GitHub adapter cannot write issue types or priorities. Use --label instead."
-                .into(),
-        )
+    if matches!(backend, "github" | "gitlab")
+        && (parsed.kind.is_some() || parsed.priority.is_some())
+    {
+        let name = if backend == "github" {
+            "GitHub"
+        } else {
+            "GitLab"
+        };
+        return Err(DomainError::Unsupported(format!(
+            "The {name} adapter cannot write issue types or priorities. Use --label instead."
+        ))
         .into());
     }
     if backend == "linear" {
@@ -724,6 +734,11 @@ fn handle_search(
         }
     };
 
+    if ctx.backend.capabilities().backend_kind == "gitlab"
+        && let crate::domain::QueryInput::Native { query, .. } = &query
+    {
+        presenter.warn(&crate::adapters::gitlab::native_query_warnings(query));
+    }
     let res = ctx.search().search(&query, paging)?;
     presenter.render_rows(&res.items)?;
 
@@ -1022,11 +1037,11 @@ fn handle_transition_shortcut(
         if ctx.backend.capabilities().backend_kind != "youtrack"
             && !(matches!(
                 ctx.backend.capabilities().backend_kind.as_ref(),
-                "jira" | "linear" | "github"
+                "jira" | "linear" | "github" | "gitlab"
             ) && crate::domain::is_state_field_name(field))
         {
             return Err(DomainError::Unsupported(
-                "--field on start/complete requires a YouTrack state field or Jira/Linear/GitHub Status"
+                "--field on start/complete requires a YouTrack state field or Jira/Linear/GitHub/GitLab Status"
                     .into(),
             )
             .into());

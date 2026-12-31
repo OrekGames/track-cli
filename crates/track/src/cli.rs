@@ -1015,7 +1015,7 @@ pub enum IssueCommands {
     Link {
         source: String,
         target: String,
-        /// Relation kind: relates_to (relates), blocks (depends), duplicates, parent_of (subtask), child_of, or custom
+        /// Relation kind: relates_to (relates), blocks (depends), duplicates, parent_of (parent), child_of (subtask), or custom
         #[arg(long = "type", short = 't', default_value = "relates_to")]
         link_type: String,
     },
@@ -1026,7 +1026,7 @@ pub enum IssueCommands {
     Start {
         #[arg(value_delimiter = ',', required = true)]
         ids: Vec<String>,
-        /// YouTrack state field or Jira/Linear/GitHub Status (defaults to the primary workflow field)
+        /// YouTrack state field or Jira/Linear/GitHub/GitLab Status (defaults to the primary workflow field)
         #[arg(long)]
         field: Option<String>,
         /// Explicit workflow status name (defaults to project schema's default InProgress status)
@@ -1038,7 +1038,7 @@ pub enum IssueCommands {
     Complete {
         #[arg(value_delimiter = ',', required = true)]
         ids: Vec<String>,
-        /// YouTrack state field or Jira/Linear/GitHub Status (defaults to the primary workflow field)
+        /// YouTrack state field or Jira/Linear/GitHub/GitLab Status (defaults to the primary workflow field)
         #[arg(long)]
         field: Option<String>,
         /// Explicit workflow status name (defaults to project schema's default Done status)

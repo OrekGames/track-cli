@@ -1,12 +1,12 @@
 //! Offline `track workflow` handlers over `[workflow_pack]`, cached server
-//! templates, and universal `FilterSpec` built-ins.
+//! templates, and backend `FilterSpec` built-ins.
 
 use std::path::Path;
 
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::app::search::builtin_templates;
+use crate::app::search::builtin_templates_for;
 use crate::cli::{Backend, WorkflowCommands};
 use crate::config::{
     LoadedWorkflowPack, WorkflowPackState, load_workflow_pack, pack_query_named,
@@ -54,26 +54,29 @@ struct WorkflowValidateReport {
 pub fn handle_workflow(
     action: &WorkflowCommands,
     cache: &dyn MetadataCachePort,
-    _backend: Backend,
+    backend: Backend,
     default_project: Option<&str>,
     explicit_config: Option<&Path>,
     presenter: &Presenter<'_>,
 ) -> Result<()> {
     match action {
-        WorkflowCommands::List => handle_list(cache, default_project, explicit_config, presenter),
+        WorkflowCommands::List => {
+            handle_list(cache, backend, default_project, explicit_config, presenter)
+        }
         WorkflowCommands::Show => handle_show(explicit_config, presenter),
-        WorkflowCommands::Validate => handle_validate(explicit_config, presenter),
+        WorkflowCommands::Validate => handle_validate(backend, explicit_config, presenter),
     }
 }
 
 fn handle_list(
     cache: &dyn MetadataCachePort,
+    backend: Backend,
     default_project: Option<&str>,
     explicit_config: Option<&Path>,
     presenter: &Presenter<'_>,
 ) -> Result<()> {
     let loaded = require_valid_workflow_pack(explicit_config)?;
-    let builtins = builtin_templates();
+    let builtins = builtin_templates_for(&backend.to_string());
     let server_templates = load_server_templates(cache, default_project);
 
     let mut items = Vec::new();
@@ -180,9 +183,13 @@ fn handle_show(explicit_config: Option<&Path>, presenter: &Presenter<'_>) -> Res
     }
 }
 
-fn handle_validate(explicit_config: Option<&Path>, presenter: &Presenter<'_>) -> Result<()> {
+fn handle_validate(
+    backend: Backend,
+    explicit_config: Option<&Path>,
+    presenter: &Presenter<'_>,
+) -> Result<()> {
     let state = load_workflow_pack(explicit_config)?;
-    let builtins = builtin_templates();
+    let builtins = builtin_templates_for(&backend.to_string());
     let (valid, source, errors, warnings) = match state {
         WorkflowPackState::None => (true, None, Vec::new(), Vec::new()),
         WorkflowPackState::Valid(loaded) => {

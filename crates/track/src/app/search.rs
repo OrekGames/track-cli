@@ -32,12 +32,56 @@ pub fn builtin_templates() -> Vec<WorkflowQueryDef> {
     SearchService::builtin_templates()
 }
 
+/// Backend defaults shared by search and offline discovery.
+pub(crate) fn builtin_templates_for(backend: &str) -> Vec<WorkflowQueryDef> {
+    let mut templates = builtin_templates();
+    if backend == "gitlab" {
+        // GitLab v2 uses labels for priority and sorts all open issues by
+        // update time for "recent", without a seven-day cutoff.
+        let open = || FilterSpec {
+            stages_not_in: vec![StageCategory::Done, StageCategory::Canceled],
+            ..Default::default()
+        };
+        for template in &mut templates {
+            let (description, spec) = match template.name.as_str() {
+                "recent" => (
+                    "Open issues by last update",
+                    FilterSpec {
+                        sort: Some(SortOrder::UpdatedDesc),
+                        ..open()
+                    },
+                ),
+                "high_priority" => (
+                    "Open issues labeled priority::high",
+                    FilterSpec {
+                        labels_all: vec!["priority::high".into()],
+                        ..open()
+                    },
+                ),
+                _ => continue,
+            };
+            template.description = description.into();
+            template.query = QueryInput::Filter(Box::new(spec));
+        }
+        templates.push(WorkflowQueryDef {
+            name: "no_assignee".into(),
+            description: "Unassigned open issues".into(),
+            query: QueryInput::Filter(Box::new(FilterSpec {
+                assignee: Some(AssigneeFilter::Unassigned),
+                ..open()
+            })),
+        });
+    }
+    templates
+}
+
 /// Merge query templates in precedence order with Unicode case-insensitive
 /// deduplication across and within every tier:
 /// 1. Repo/user `[workflow_pack]`
 /// 2. Cached `ProjectSchema.server_templates` for `project`
-/// 3. Universal canonical `FilterSpec` built-ins
+/// 3. Backend defaults and portable `FilterSpec` built-ins
 pub(crate) fn merge_templates(
+    backend: &str,
     pack: Option<&[WorkflowQueryDef]>,
     snap: Option<&CacheSnapshot>,
     project: Option<&str>,
@@ -63,7 +107,7 @@ pub(crate) fn merge_templates(
     {
         push_unique(&entry.schema.server_templates);
     }
-    push_unique(&builtin_templates());
+    push_unique(&builtin_templates_for(backend));
     merged
 }
 
@@ -138,7 +182,7 @@ impl<'a> SearchService<'a> {
     /// Effective merged query templates in precedence order:
     /// 1. Repo/user `[workflow_pack]`
     /// 2. Cached `ProjectSchema.server_templates` for `project`
-    /// 3. Universal canonical `FilterSpec` built-ins
+    /// 3. Backend defaults and portable `FilterSpec` built-ins
     pub fn list_templates(&self, project: Option<&str>) -> Vec<WorkflowQueryDef> {
         let target_project = project.or(self.ctx.default_project.as_deref());
         let snap = if self.ctx.use_cache {
@@ -150,6 +194,7 @@ impl<'a> SearchService<'a> {
             None
         };
         merge_templates(
+            &self.ctx.backend.capabilities().backend_kind,
             self.ctx.workflow_pack.as_deref(),
             snap.as_ref(),
             target_project,
@@ -734,7 +779,7 @@ mod unit_tests {
                 },
             },
         ];
-        let merged = merge_templates(Some(&pack), None, None);
+        let merged = merge_templates("github", Some(&pack), None, None);
         let hits: Vec<_> = merged
             .iter()
             .filter(|t| unicode_eq_ignore_case(&t.name, "mytpl"))

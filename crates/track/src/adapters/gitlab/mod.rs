@@ -150,7 +150,18 @@ impl GitLabAdapter {
         }
     }
 
-    pub fn with_link_mappings(mut self, mappings: HashMap<String, String>) -> Self {
+    pub fn with_link_mappings(mut self, mut mappings: HashMap<String, String>) -> Self {
+        // The CLI canonicalizes v2 aliases before calling the graph port.
+        for (alias, canonical) in [
+            ("depends", "blocks"),
+            ("required", "blocked_by"),
+            ("duplicated-by", "duplicated_by"),
+            ("relates", "relates_to"),
+        ] {
+            if let Some(value) = mappings.get(alias).cloned() {
+                mappings.entry(canonical.to_owned()).or_insert(value);
+            }
+        }
         self.link_types = LinkTypeMap::new(LINK_TYPE_DEFAULTS, mappings);
         self
     }
@@ -264,11 +275,21 @@ impl GitLabAdapter {
     }
 
     fn get_all_pages<T: DeserializeOwned>(&self, path: &str) -> DomainResult<Vec<T>> {
+        self.get_all_pages_in(None, path)
+    }
+
+    fn get_all_pages_in<T: DeserializeOwned>(
+        &self,
+        project: Option<&str>,
+        path: &str,
+    ) -> DomainResult<Vec<T>> {
         let mut page = 1usize;
         fetch_pages_to_end(&format!("GitLab GET {path}"), || {
             let sep = if path.contains('?') { '&' } else { '?' };
-            let url =
-                self.project_url(&format!("{path}{sep}per_page={MAX_PER_PAGE}&page={page}"))?;
+            let url = self.project_url_for(
+                project,
+                &format!("{path}{sep}per_page={MAX_PER_PAGE}&page={page}"),
+            )?;
             let batch: Vec<T> = self.get_json(&url)?;
             page += 1;
             let last = batch.len() < MAX_PER_PAGE;
@@ -331,8 +352,12 @@ impl GitLabAdapter {
     }
 
     fn get_issue_raw(&self, iid: u64) -> DomainResult<GitLabIssue> {
+        self.get_issue_in(None, iid)
+    }
+
+    fn get_issue_in(&self, project: Option<&str>, iid: u64) -> DomainResult<GitLabIssue> {
         let key = format!("#{iid}");
-        self.get_json(&self.project_url(&format!("/issues/{iid}"))?)
+        self.get_json(&self.project_url_for(project, &format!("/issues/{iid}"))?)
             .map_err(|err| map_item_not_found(err, &key))
     }
 
@@ -436,6 +461,16 @@ impl GitLabAdapter {
                 message: self.http.redact(&format!("Failed to set parent: {msg}")),
             });
         }
+        if result
+            .pointer("/data/workItemUpdate/workItem/id")
+            .and_then(Value::as_str)
+            .is_none()
+        {
+            return Err(DomainError::Api {
+                status: 0,
+                message: "GitLab did not confirm the work item hierarchy update".into(),
+            });
+        }
         Ok(())
     }
 
@@ -482,15 +517,163 @@ impl GitLabAdapter {
         relations
     }
 
-    fn resolve_milestone_id(&self, milestone: &str) -> DomainResult<u64> {
+    fn update_fields(
+        &self,
+        key: &str,
+        patch: &WorkItemPatch,
+        transition: Option<&TransitionRequest>,
+    ) -> DomainResult<WorkItem> {
+        if !matches!(patch.kind, Patch::Unchanged) {
+            return Err(DomainError::Unsupported(
+                "GitLab REST v4 issue patch does not support setting 'kind'".to_string(),
+            ));
+        }
+        if !matches!(patch.priority, Patch::Unchanged) {
+            return Err(DomainError::Unsupported(
+                "GitLab issues do not support setting 'priority'".to_string(),
+            ));
+        }
+
+        if transition.is_some_and(|req| !req.transition_attributes.is_empty()) {
+            return Err(DomainError::Unsupported(
+                "GitLab does not support transition attributes".to_string(),
+            ));
+        }
+        let state_event = transition
+            .map(|req| resolve_transition_event(&req.target))
+            .transpose()?;
+        let transition_version = transition.and_then(|req| req.expected_version.as_deref());
+        let iid = parse_issue_iid(key)?;
+        let need_existing = patch.expected_version.is_some()
+            || transition_version.is_some()
+            || matches!(&patch.body, Patch::Set(BodyPatch::Append(_)))
+            || matches!(&patch.parent_key, Patch::Clear);
+        let existing = if need_existing {
+            let issue = self.get_issue_raw(iid)?;
+            let version = gitlab_issue_version(&issue);
+            check_expected_version(patch.expected_version.as_deref(), version.as_deref(), key)?;
+            check_expected_version(transition_version, version.as_deref(), key)?;
+            Some(issue)
+        } else {
+            None
+        };
+
+        let mut update = UpdateGitLabIssue {
+            title: patch.title.clone(),
+            state_event: state_event.map(str::to_owned),
+            ..Default::default()
+        };
+
+        if let Some(next_body) = patch
+            .body
+            .apply(existing.as_ref().and_then(|e| e.description.as_deref()))
+        {
+            update.description = Some(Some(next_body.unwrap_or_default()));
+        }
+
+        match &patch.labels {
+            LabelPatch::Unchanged => {}
+            LabelPatch::Replace(labels) => {
+                validate_no_commas_in_labels(labels)?;
+                update.labels = Some(labels.join(","));
+            }
+            LabelPatch::Modify { add, remove } => {
+                validate_no_commas_in_labels(add)?;
+                validate_no_commas_in_labels(remove)?;
+                if !add.is_empty() {
+                    update.add_labels = Some(add.join(","));
+                }
+                if !remove.is_empty() {
+                    update.remove_labels = Some(remove.join(","));
+                }
+            }
+        }
+
+        match &patch.assignees {
+            Patch::Unchanged => {}
+            Patch::Clear => update.assignee_ids = Some(Vec::new()),
+            Patch::Set(list) => update.assignee_ids = Some(self.resolve_assignee_ids(None, list)?),
+        }
+
+        match &patch.milestone {
+            Patch::Unchanged => {}
+            Patch::Clear => update.milestone_id = Some(0),
+            Patch::Set(m) => update.milestone_id = Some(self.resolve_milestone_id(None, m)?),
+        }
+
+        for (name, val) in &patch.attributes {
+            apply_gitlab_patch_attr(name, val.as_ref(), &mut update, |m| {
+                self.resolve_milestone_id(None, m)
+            })?;
+        }
+
+        let parent_op = match &patch.parent_key {
+            Patch::Unchanged => None,
+            Patch::Clear => Some((None, None)),
+            Patch::Set(parent) => {
+                let p_iid = parse_issue_iid(parent)?;
+                if p_iid == iid {
+                    return Err(DomainError::InvalidInput(
+                        "An issue cannot be its own parent".into(),
+                    ));
+                }
+                let p_id = self.get_issue_raw(p_iid)?.id;
+                Some((Some(p_id), Some(format!("#{p_iid}"))))
+            }
+        };
+
+        let has_rest_fields = update.title.is_some()
+            || update.description.is_some()
+            || update.labels.is_some()
+            || update.add_labels.is_some()
+            || update.remove_labels.is_some()
+            || update.state_event.is_some()
+            || update.assignee_ids.is_some()
+            || update.milestone_id.is_some()
+            || update.weight.is_some()
+            || update.due_date.is_some()
+            || update.confidential.is_some();
+
+        let updated = if has_rest_fields {
+            self.put_json(&self.project_url(&format!("/issues/{iid}"))?, &update)
+                .map_err(|err| map_item_not_found(err, key))?
+        } else if let Some(ex) = existing {
+            ex
+        } else {
+            self.get_issue_raw(iid)?
+        };
+
+        let mut parent_override = None;
+        if let Some((parent_id_opt, parent_key_opt)) = parent_op {
+            self.set_work_item_parent(updated.id, parent_id_opt)?;
+            parent_override = Some(parent_key_opt);
+        }
+
+        if let Some(comment) = transition.and_then(|req| req.comment.as_deref())
+            && !comment.is_empty()
+        {
+            self.add_note_raw(iid, comment)?;
+        }
+
+        let mut item = gitlab_issue_to_item(updated, &self.project_id_str());
+        if let Some(p_override) = parent_override {
+            item.parent_key = p_override;
+        }
+        Ok(item)
+    }
+
+    fn resolve_milestone_id(&self, project: Option<&str>, milestone: &str) -> DomainResult<u64> {
         let trimmed = milestone.trim();
         if let Ok(id) = trimmed.parse::<u64>() {
             return Ok(id);
         }
-        let url = self.project_url(&format!(
-            "/milestones?title={}&per_page={MAX_PER_PAGE}",
-            urlencoding::encode(trimmed)
-        ))?;
+        let url = self.project_url_for(
+            project,
+            &format!(
+                "/milestones?title={}&per_page={MAX_PER_PAGE}",
+                urlencoding::encode(trimmed)
+            ),
+        )?;
         let milestones: Vec<GitLabMilestone> = self.get_json(&url)?;
         milestones
             .into_iter()
@@ -499,7 +682,7 @@ impl GitLabAdapter {
             .ok_or_else(|| {
                 DomainError::InvalidInput(format!(
                     "Milestone '{milestone}' not found in GitLab project '{}'",
-                    self.project_id_str()
+                    project.or(self.project_id.as_deref()).unwrap_or("unknown")
                 ))
             })
     }
@@ -523,7 +706,7 @@ impl GitLabAdapter {
         Ok(raw_users.iter().map(gitlab_user_to_actor).collect())
     }
 
-    fn find_user_id(&self, username: &str) -> DomainResult<u64> {
+    fn find_user_id(&self, project: Option<&str>, username: &str) -> DomainResult<u64> {
         let username = username.strip_prefix('@').unwrap_or(username);
         if let Ok(id) = username.parse::<u64>() {
             let user: GitLabUser = self.get_json(&format!("{}/users/{id}", self.base_url))?;
@@ -535,8 +718,9 @@ impl GitLabAdapter {
             }
             return Ok(user.id);
         }
-        let members: Vec<GitLabUser> =
-            self.get_json(&self.project_url(&format!("/members/all?per_page={MAX_PER_PAGE}"))?)?;
+        let members: Vec<GitLabUser> = self.get_json(
+            &self.project_url_for(project, &format!("/members/all?per_page={MAX_PER_PAGE}"))?,
+        )?;
         if let Some(m) = members
             .into_iter()
             .find(|u| unicode_eq_ignore_case(&u.username, username))
@@ -558,11 +742,15 @@ impl GitLabAdapter {
             })
     }
 
-    fn resolve_assignee_ids(&self, assignees: &[String]) -> DomainResult<Vec<u64>> {
+    fn resolve_assignee_ids(
+        &self,
+        project: Option<&str>,
+        assignees: &[String],
+    ) -> DomainResult<Vec<u64>> {
         match assignees {
             [] => Ok(Vec::new()),
             [s] if matches!(s.as_str(), "" | "0" | "@0") => Ok(Vec::new()),
-            list => list.iter().map(|u| self.find_user_id(u)).collect(),
+            list => list.iter().map(|u| self.find_user_id(project, u)).collect(),
         }
     }
 
@@ -690,6 +878,8 @@ impl CorePort for GitLabAdapter {
                     name: "Open".to_string(),
                     aliases: vec![
                         "open".to_string(),
+                        "opened".to_string(),
+                        "develop".to_string(),
                         "reopen".to_string(),
                         "reopened".to_string(),
                         "in progress".to_string(),
@@ -719,55 +909,52 @@ impl CorePort for GitLabAdapter {
             ],
             priorities: Vec::new(),
             kinds: Vec::new(),
-            fields: vec![
-                FieldSchemaDef {
-                    id: "weight".to_string(),
-                    name: "Weight".to_string(),
-                    aliases: Vec::new(),
-                    value_type: FieldValueType::Number,
-                    required_on_create: false,
-                    read_only_hint: None,
-                    allowed_values: Vec::new(),
-                    values_exhaustive: false,
-                },
-                FieldSchemaDef {
-                    id: "due_date".to_string(),
-                    name: "Due Date".to_string(),
-                    aliases: Vec::new(),
-                    value_type: FieldValueType::Date,
-                    required_on_create: false,
-                    read_only_hint: None,
-                    allowed_values: Vec::new(),
-                    values_exhaustive: false,
-                },
-                FieldSchemaDef {
-                    id: "confidential".to_string(),
-                    name: "Confidential".to_string(),
-                    aliases: Vec::new(),
-                    value_type: FieldValueType::Bool,
-                    required_on_create: false,
-                    read_only_hint: None,
-                    allowed_values: Vec::new(),
-                    values_exhaustive: false,
-                },
-                FieldSchemaDef {
-                    id: "milestone".to_string(),
-                    name: "Milestone".to_string(),
-                    aliases: Vec::new(),
-                    value_type: FieldValueType::SingleEnum,
-                    required_on_create: false,
-                    read_only_hint: None,
-                    allowed_values: Vec::new(),
-                    values_exhaustive: false,
-                },
-            ],
+            fields: [
+                ("Weight", FieldValueType::Number, None),
+                ("Due Date", FieldValueType::Date, None),
+                ("Confidential", FieldValueType::Bool, None),
+                ("Milestone", FieldValueType::SingleEnum, None),
+                (
+                    "Assignee",
+                    FieldValueType::User,
+                    Some("Use --assignee <username>."),
+                ),
+                (
+                    "Labels",
+                    FieldValueType::MultiEnum,
+                    Some("Use --tag <label> (repeatable)."),
+                ),
+            ]
+            .into_iter()
+            .map(|(name, value_type, hint)| FieldSchemaDef {
+                id: name.to_ascii_lowercase().replace(' ', "_"),
+                name: name.into(),
+                aliases: Vec::new(),
+                value_type,
+                required_on_create: false,
+                read_only_hint: hint.map(str::to_owned),
+                allowed_values: Vec::new(),
+                values_exhaustive: false,
+            })
+            .collect(),
             assignable_users,
             server_templates: Vec::new(),
         })
     }
 
-    fn list_labels(&self, _project_key: Option<&str>) -> DomainResult<Vec<LabelRef>> {
-        let labels: Vec<GitLabLabel> = self.get_all_pages("/labels")?;
+    fn validate_assignments(
+        &self,
+        project: &str,
+        assignees: &[String],
+        labels: &[String],
+    ) -> DomainResult<()> {
+        validate_no_commas_in_labels(labels)?;
+        self.resolve_assignee_ids(Some(project), assignees)?;
+        Ok(())
+    }
+
+    fn list_labels(&self, project_key: Option<&str>) -> DomainResult<Vec<LabelRef>> {
+        let labels: Vec<GitLabLabel> = self.get_all_pages_in(project_key, "/labels")?;
         Ok(labels.into_iter().map(gitlab_label_to_ref).collect())
     }
 
@@ -839,6 +1026,15 @@ impl CorePort for GitLabAdapter {
     }
 
     fn create_item(&self, cmd: &CreateWorkItem) -> DomainResult<WorkItem> {
+        self.create_item_with_checkpoint(cmd, None, &mut |_| Ok(()))
+    }
+
+    fn create_item_with_checkpoint(
+        &self,
+        cmd: &CreateWorkItem,
+        existing: Option<&str>,
+        checkpoint: &mut dyn FnMut(&str) -> DomainResult<()>,
+    ) -> DomainResult<WorkItem> {
         if cmd.kind.is_some() {
             return Err(DomainError::Unsupported(
                 "GitLab REST v4 issue creation does not support setting 'kind'".to_string(),
@@ -856,78 +1052,98 @@ impl CorePort for GitLabAdapter {
             .map(resolve_transition_event)
             .transpose()?;
 
-        let mut weight = None;
-        let mut due_date = None;
-        let mut confidential = None;
-        let mut milestone_from_attr = None;
-        for (name, val) in &cmd.attributes {
-            apply_gitlab_create_attr(
-                name,
-                val,
-                &mut weight,
-                &mut due_date,
-                &mut confidential,
-                &mut milestone_from_attr,
-            )?;
-        }
-
-        let milestone_id = match cmd.milestone.as_deref().or(milestone_from_attr.as_deref()) {
-            Some(m) => Some(self.resolve_milestone_id(m)?),
-            None => None,
-        };
-
-        let labels = (!cmd.labels.is_empty()).then(|| cmd.labels.join(","));
-        let assignee_ids = if cmd.assignees.is_empty() {
-            None
-        } else {
-            Some(self.resolve_assignee_ids(&cmd.assignees)?)
-        };
-        let parent_info = cmd
-            .parent_key
-            .as_deref()
-            .map(|parent| {
-                let iid = parse_issue_iid(parent)?;
-                let id = self.get_issue_raw(iid)?.id;
-                Ok::<_, DomainError>((id, format!("#{iid}")))
-            })
-            .transpose()?;
-
         let target_project =
             (!cmd.project_key.trim().is_empty()).then_some(cmd.project_key.as_str());
         let project_label = target_project
             .map(str::to_string)
             .unwrap_or_else(|| self.project_id_str());
 
-        let body = CreateGitLabIssue {
-            title: cmd.title.clone(),
-            description: cmd.body.clone(),
-            labels,
-            assignee_ids,
-            milestone_id,
-            issue_type: parent_info.as_ref().map(|_| "task".to_string()),
-            weight,
-            due_date,
-            confidential,
+        let parent_info = cmd
+            .parent_key
+            .as_deref()
+            .map(|parent| {
+                let iid = parse_issue_iid(parent)?;
+                let id = self.get_issue_in(target_project, iid)?.id;
+                Ok::<_, DomainError>((id, format!("#{iid}")))
+            })
+            .transpose()?;
+
+        let partial = |key: &str, step, err: DomainError| DomainError::PartialCreate {
+            key: key.to_owned(),
+            step,
+            message: err.to_string(),
         };
-        let mut created: GitLabIssue = self
-            .post_json(&self.project_url_for(target_project, "/issues")?, &body)
-            .map_err(|err| map_project_not_found(err, &project_label))?;
+        let mut created: GitLabIssue = if let Some(key) = existing {
+            self.get_issue_in(target_project, parse_issue_iid(key)?)
+                .map_err(|err| partial(key, "read-back", err))?
+        } else {
+            let mut weight = None;
+            let mut due_date = None;
+            let mut confidential = None;
+            let mut milestone_from_attr = None;
+            for (name, val) in &cmd.attributes {
+                apply_gitlab_create_attr(
+                    name,
+                    val,
+                    &mut weight,
+                    &mut due_date,
+                    &mut confidential,
+                    &mut milestone_from_attr,
+                )?;
+            }
+
+            let milestone_id = match cmd.milestone.as_deref().or(milestone_from_attr.as_deref()) {
+                Some(m) => Some(self.resolve_milestone_id(target_project, m)?),
+                None => None,
+            };
+
+            let labels = (!cmd.labels.is_empty()).then(|| cmd.labels.join(","));
+            let assignee_ids = if cmd.assignees.is_empty() {
+                None
+            } else {
+                Some(self.resolve_assignee_ids(target_project, &cmd.assignees)?)
+            };
+            let body = CreateGitLabIssue {
+                title: cmd.title.clone(),
+                description: cmd.body.clone(),
+                labels,
+                assignee_ids,
+                milestone_id,
+                issue_type: parent_info.as_ref().map(|_| "task".to_string()),
+                weight,
+                due_date,
+                confidential,
+            };
+            self.post_json(&self.project_url_for(target_project, "/issues")?, &body)
+                .map_err(|err| map_project_not_found(err, &project_label))?
+        };
+        let key = format!("#{}", created.iid);
+        if existing.is_none() {
+            checkpoint(&key).map_err(|err| partial(&key, "checkpoint", err))?;
+        }
 
         if let Some((parent_id, _)) = parent_info {
-            self.set_work_item_parent(created.id, Some(parent_id))?;
+            let already_linked = existing.is_some()
+                && self.fetch_work_item_hierarchy(created.id).iter().any(|r| {
+                    r.kind == RelationKind::ChildOf
+                        && r.target_id.as_deref().and_then(work_item_global_id) == Some(parent_id)
+                });
+            if !already_linked {
+                self.set_work_item_parent(created.id, Some(parent_id))
+                    .map_err(|err| partial(&key, "parent link", err))?;
+            }
         }
-        if let Some("close") = initial_event {
+        if initial_event == Some("close") && created.state != "closed" {
             let update = UpdateGitLabIssue {
                 state_event: Some("close".to_string()),
                 ..Default::default()
             };
-            let key = format!("#{}", created.iid);
             created = self
                 .put_json(
                     &self.project_url_for(target_project, &format!("/issues/{}", created.iid))?,
                     &update,
                 )
-                .map_err(|err| map_item_not_found(err, &key))?;
+                .map_err(|err| partial(&key, "initial transition", err))?;
         }
 
         let mut item = gitlab_issue_to_item(created, &project_label);
@@ -938,157 +1154,20 @@ impl CorePort for GitLabAdapter {
     }
 
     fn patch_item(&self, key: &str, patch: &WorkItemPatch) -> DomainResult<WorkItem> {
-        if !matches!(patch.kind, Patch::Unchanged) {
-            return Err(DomainError::Unsupported(
-                "GitLab REST v4 issue patch does not support setting 'kind'".to_string(),
-            ));
-        }
-        if !matches!(patch.priority, Patch::Unchanged) {
-            return Err(DomainError::Unsupported(
-                "GitLab issues do not support setting 'priority'".to_string(),
-            ));
-        }
+        self.update_fields(key, patch, None)
+    }
 
-        let iid = parse_issue_iid(key)?;
-        let need_existing = patch.expected_version.is_some()
-            || matches!(&patch.body, Patch::Set(BodyPatch::Append(_)))
-            || matches!(&patch.parent_key, Patch::Clear);
-        let existing = if need_existing {
-            let issue = self.get_issue_raw(iid)?;
-            check_expected_version(
-                patch.expected_version.as_deref(),
-                gitlab_issue_version(&issue).as_deref(),
-                key,
-            )?;
-            Some(issue)
-        } else {
-            None
-        };
-
-        let mut update = UpdateGitLabIssue {
-            title: patch.title.clone(),
-            ..Default::default()
-        };
-
-        if let Some(next_body) = patch
-            .body
-            .apply(existing.as_ref().and_then(|e| e.description.as_deref()))
-        {
-            update.description = Some(Some(next_body.unwrap_or_default()));
-        }
-
-        match &patch.labels {
-            LabelPatch::Unchanged => {}
-            LabelPatch::Replace(labels) => {
-                validate_no_commas_in_labels(labels)?;
-                update.labels = Some(labels.join(","));
-            }
-            LabelPatch::Modify { add, remove } => {
-                validate_no_commas_in_labels(add)?;
-                validate_no_commas_in_labels(remove)?;
-                if !add.is_empty() {
-                    update.add_labels = Some(add.join(","));
-                }
-                if !remove.is_empty() {
-                    update.remove_labels = Some(remove.join(","));
-                }
-            }
-        }
-
-        match &patch.assignees {
-            Patch::Unchanged => {}
-            Patch::Clear => update.assignee_ids = Some(Vec::new()),
-            Patch::Set(list) => update.assignee_ids = Some(self.resolve_assignee_ids(list)?),
-        }
-
-        match &patch.milestone {
-            Patch::Unchanged => {}
-            Patch::Clear => update.milestone_id = Some(0),
-            Patch::Set(m) => update.milestone_id = Some(self.resolve_milestone_id(m)?),
-        }
-
-        for (name, val) in &patch.attributes {
-            apply_gitlab_patch_attr(name, val.as_ref(), &mut update, |m| {
-                self.resolve_milestone_id(m)
-            })?;
-        }
-
-        let parent_op = match &patch.parent_key {
-            Patch::Unchanged => None,
-            Patch::Clear => Some((None, None)),
-            Patch::Set(parent) => {
-                let p_iid = parse_issue_iid(parent)?;
-                let p_id = self.get_issue_raw(p_iid)?.id;
-                Some((Some(p_id), Some(format!("#{p_iid}"))))
-            }
-        };
-
-        let has_rest_fields = update.title.is_some()
-            || update.description.is_some()
-            || update.labels.is_some()
-            || update.add_labels.is_some()
-            || update.remove_labels.is_some()
-            || update.state_event.is_some()
-            || update.assignee_ids.is_some()
-            || update.milestone_id.is_some()
-            || update.weight.is_some()
-            || update.due_date.is_some()
-            || update.confidential.is_some();
-
-        let updated = if has_rest_fields {
-            self.put_json(&self.project_url(&format!("/issues/{iid}"))?, &update)
-                .map_err(|err| map_item_not_found(err, key))?
-        } else if let Some(ex) = existing {
-            ex
-        } else {
-            self.get_issue_raw(iid)?
-        };
-
-        let mut parent_override = None;
-        if let Some((parent_id_opt, parent_key_opt)) = parent_op {
-            self.set_work_item_parent(updated.id, parent_id_opt)?;
-            parent_override = Some(parent_key_opt);
-        }
-
-        let mut item = gitlab_issue_to_item(updated, &self.project_id_str());
-        if let Some(p_override) = parent_override {
-            item.parent_key = p_override;
-        }
-        Ok(item)
+    fn patch_with_transition(
+        &self,
+        key: &str,
+        patch: &WorkItemPatch,
+        transition: &TransitionRequest,
+    ) -> Option<DomainResult<WorkItem>> {
+        Some(self.update_fields(key, patch, Some(transition)))
     }
 
     fn transition_item(&self, key: &str, req: &TransitionRequest) -> DomainResult<WorkItem> {
-        if !req.transition_attributes.is_empty() {
-            return Err(DomainError::Unsupported(
-                "GitLab does not support transition attributes".to_string(),
-            ));
-        }
-
-        let iid = parse_issue_iid(key)?;
-        let state_event = resolve_transition_event(&req.target)?;
-
-        if req.expected_version.is_some() {
-            let existing = self.get_issue_raw(iid)?;
-            check_expected_version(
-                req.expected_version.as_deref(),
-                gitlab_issue_version(&existing).as_deref(),
-                key,
-            )?;
-        }
-
-        let update = UpdateGitLabIssue {
-            state_event: Some(state_event.to_string()),
-            ..Default::default()
-        };
-        let updated: GitLabIssue = self
-            .put_json(&self.project_url(&format!("/issues/{iid}"))?, &update)
-            .map_err(|err| map_item_not_found(err, key))?;
-        if let Some(comment) = req.comment.as_deref()
-            && !comment.is_empty()
-        {
-            self.add_note_raw(iid, comment)?;
-        }
-        Ok(gitlab_issue_to_item(updated, &self.project_id_str()))
+        self.update_fields(key, &WorkItemPatch::default(), Some(req))
     }
 
     fn list_comments(&self, key: &str, page_req: PageReq) -> DomainResult<Page<Comment>> {
@@ -1196,6 +1275,34 @@ impl GraphPort for GitLabAdapter {
 
     fn remove_relation(&self, from: &str, relation_id: &str) -> DomainResult<()> {
         let iid = parse_issue_iid(from)?;
+        if relation_id.starts_with("hierarchy:") {
+            // Only detach an actual edge returned for this source. The target IID
+            // in a display key is project-local, not a GraphQL global ID.
+            let source = self.get_issue_raw(iid)?;
+            let mut edges = self
+                .fetch_work_item_hierarchy(source.id)
+                .into_iter()
+                .filter(|r| r.id == relation_id);
+            let edge = edges
+                .next()
+                .filter(|_| edges.next().is_none())
+                .ok_or_else(|| {
+                    DomainError::InvalidInput(format!(
+                        "Missing or ambiguous hierarchy link '{relation_id}' on {from}"
+                    ))
+                })?;
+            let child_id = if edge.kind == RelationKind::ChildOf {
+                source.id
+            } else {
+                edge.target_id
+                    .as_deref()
+                    .and_then(work_item_global_id)
+                    .ok_or_else(|| {
+                        DomainError::InvalidInput("Missing GitLab child global ID".into())
+                    })?
+            };
+            return self.set_work_item_parent(child_id, None);
+        }
         let link_id: u64 = relation_id.parse().map_err(|_| {
             DomainError::InvalidInput(format!(
                 "Invalid GitLab link ID '{relation_id}': must be a number"
@@ -1815,7 +1922,23 @@ fn resolve_transition_event(target: &TransitionTarget) -> DomainResult<&'static 
     }
 }
 
+// Report ignored filters once per CLI invocation, even when fetching many pages.
+pub(crate) fn native_query_warnings(query: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    parse_native_query(query, |key| {
+        warnings.push(format!(
+            "Ignoring unsupported filter '{}'",
+            key.escape_debug()
+        ));
+    });
+    warnings
+}
+
 fn convert_native_query_to_params(query: &str) -> GitLabQueryParams {
+    parse_native_query(query, |_| {})
+}
+
+fn parse_native_query(query: &str, mut unsupported: impl FnMut(&str)) -> GitLabQueryParams {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return GitLabQueryParams::default();
@@ -1837,17 +1960,30 @@ fn convert_native_query_to_params(query: &str) -> GitLabQueryParams {
                 .map(Cow::into_owned)
                 .unwrap_or_else(|_| v.to_string());
             match k {
-                "search" => params.search = decoded,
+                "search" | "assignee_username" | "assignee_username[]" | "order_by" | "sort"
+                    if decoded.is_empty() =>
+                {
+                    continue;
+                }
+                "search" => {
+                    if !params.search.is_empty() {
+                        params.search.push(' ');
+                    }
+                    params.search.push_str(&decoded);
+                }
                 "state" => params.state = Some(decoded),
                 "labels" => params.labels = Some(decoded),
                 "milestone" => params.milestone = Some(decoded),
                 "assignee_username" | "assignee_username[]" => {
                     params.assignee_username = Some(decoded);
                 }
+                "assignee_id" if decoded.eq_ignore_ascii_case("none") => {
+                    params.assignee_username = Some("none".into());
+                }
                 "updated_after" => params.updated_after = Some(decoded),
                 "order_by" => params.order_by = Some(decoded),
                 "sort" => params.sort = Some(decoded),
-                _ => {}
+                _ => unsupported(k),
             }
         }
         return params;
@@ -1858,12 +1994,13 @@ fn convert_native_query_to_params(query: &str) -> GitLabQueryParams {
     for token in trimmed.split_whitespace() {
         if let Some(tag) = token.strip_prefix('#') {
             match tag.to_ascii_lowercase().as_str() {
-                "open" | "unresolved" => params.state = Some("opened".to_string()),
+                "open" | "opened" | "unresolved" => params.state = Some("opened".to_string()),
                 "closed" | "resolved" => params.state = Some("closed".to_string()),
-                other => labels.push(other.to_string()),
+                _ => search_words.push(token.to_string()),
             }
         } else if let Some((k, v)) = token.split_once(':') {
             match k.to_ascii_lowercase().as_str() {
+                "project" => {} // Project is already scoped by the request URL.
                 "state" | "status" => params.state = Some(v.to_string()),
                 "label" | "labels" | "tag" => labels.push(v.to_string()),
                 "milestone" => params.milestone = Some(v.to_string()),
@@ -1970,6 +2107,13 @@ fn gitlab_link_to_relation(link: GitLabIssueLink) -> Relation {
     }
 }
 
+fn work_item_global_id(gid: &str) -> Option<u64> {
+    gid.strip_prefix("gid://gitlab/Issue/")
+        .or_else(|| gid.strip_prefix("gid://gitlab/WorkItem/"))?
+        .parse()
+        .ok()
+}
+
 fn graphql_hierarchy_node_to_relation(
     node: &Value,
     kind: RelationKind,
@@ -1997,6 +2141,48 @@ fn graphql_hierarchy_node_to_relation(
         target_id: Some(raw_id),
         target_title: title,
         native_type: Some("work_item_hierarchy".to_string()),
+    })
+}
+
+// Preserve user-facing GitLab fields that have no dedicated WorkItem slot.
+// Only flatten references with a single display value. Rich objects stay intact.
+fn extra_attribute(value: Value) -> Option<AttributeValue> {
+    Some(match value {
+        Value::Null => return None,
+        Value::String(text) => AttributeValue::Text(text),
+        Value::Bool(b) => AttributeValue::Bool(b),
+        Value::Number(n) => AttributeValue::Number(n),
+        Value::Object(obj) => {
+            if let Some(username) = obj.get("username").and_then(Value::as_str) {
+                AttributeValue::User(ActorRef {
+                    id: obj
+                        .get("id")
+                        .and_then(Value::as_u64)
+                        .map(|id| id.to_string()),
+                    handle: username.to_owned(),
+                    name: obj.get("name").and_then(Value::as_str).map(str::to_owned),
+                })
+            } else if obj.len() == 1
+                && let Some(display) = obj
+                    .get("name")
+                    .or_else(|| obj.get("title"))
+                    .and_then(Value::as_str)
+            {
+                AttributeValue::Enum(display.to_owned())
+            } else {
+                AttributeValue::Json(Value::Object(obj))
+            }
+        }
+        Value::Array(ref values) if !values.is_empty() && values.iter().all(Value::is_string) => {
+            AttributeValue::MultiEnum(
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        }
+        other => AttributeValue::Json(other),
     })
 }
 
@@ -2058,10 +2244,38 @@ fn gitlab_issue_to_item(issue: GitLabIssue, project_id: &str) -> WorkItem {
             AttributeValue::User(gitlab_user_to_actor(author)),
         );
     }
-    if let Some(ts) = issue.extra.get("time_stats")
-        && !ts.is_null()
-    {
-        attributes.insert("Time Stats".to_string(), AttributeValue::Json(ts.clone()));
+    let kind = issue
+        .extra
+        .get("issue_type")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    for (name, value) in issue.extra {
+        if matches!(
+            name.as_str(),
+            "_links"
+                | "references"
+                | "task_completion_status"
+                | "epic_iid"
+                | "subscribed"
+                | "user_notes_count"
+                | "blocking_issues_count"
+                | "upvotes"
+                | "downvotes"
+                | "merge_requests_count"
+                | "moved_to_id"
+                | "service_desk_reply_to"
+                | "imported"
+                | "imported_from"
+        ) {
+            continue;
+        }
+        if name == "time_stats" && !value.is_null() {
+            attributes.insert("Time Stats".into(), AttributeValue::Json(value));
+        } else if let Some(attr) = extra_attribute(value) {
+            attributes
+                .entry(canonical_field_name(&name))
+                .or_insert(attr);
+        }
     }
 
     let created_at = parse_rfc3339(&issue.created_at).unwrap_or_else(Utc::now);
@@ -2076,7 +2290,7 @@ fn gitlab_issue_to_item(issue: GitLabIssue, project_id: &str) -> WorkItem {
             key: project_id.to_string(),
             name: None,
         },
-        kind: None,
+        kind,
         milestone: issue.milestone.map(|m| m.title),
         title: issue.title,
         body: issue.description.filter(|s| !s.is_empty()),
