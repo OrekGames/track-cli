@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ureq::unversioned::multipart::Form;
 
@@ -87,8 +87,9 @@ pub struct YouTrackAdapter {
     capabilities: Capabilities,
     /// Maps lowercased project shortName -> `(canonical_short_name, internal_id)`.
     project_id_cache: Mutex<HashMap<String, (String, String)>>,
-    /// Assignee is a core field, so its native cardinality stays on this adapter.
-    assignee_kinds: Mutex<HashMap<String, YtFieldKind>>,
+    /// Native field types are more specific than the portable schema. Keep only
+    /// names and types for each project seen during this invocation.
+    field_kinds: Mutex<HashMap<String, Arc<ProjectFieldKinds>>>,
 }
 
 impl YouTrackAdapter {
@@ -108,7 +109,7 @@ impl YouTrackAdapter {
             link_types: LinkTypeMap::new(LINK_TYPE_DEFAULTS, HashMap::new()),
             capabilities: build_capabilities(),
             project_id_cache: Mutex::new(HashMap::new()),
-            assignee_kinds: Mutex::new(HashMap::new()),
+            field_kinds: Mutex::new(HashMap::new()),
         }
     }
 
@@ -240,10 +241,10 @@ impl YouTrackAdapter {
         )
     }
 
-    fn list_raw_project_fields(
+    fn load_project_fields(
         &self,
         project_id: &str,
-    ) -> DomainResult<Vec<YtProjectCustomFieldExt>> {
+    ) -> DomainResult<(Vec<YtProjectCustomFieldExt>, Arc<ProjectFieldKinds>)> {
         let enc_id = urlencoding::encode(project_id);
         let fields = self.get_all_pages(
             &format!("project '{project_id}' custom fields"),
@@ -252,25 +253,62 @@ impl YouTrackAdapter {
                 self.base_url
             ),
         )?;
-        let kind = find_project_field_kind(&fields, "Assignee").unwrap_or(YtFieldKind::SingleUser);
-        self.assignee_kinds
+        let kinds = Arc::new(ProjectFieldKinds::from_fields(&fields)?);
+        self.field_kinds
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(project_id.to_owned(), kind);
-        Ok(fields)
+            .insert(project_id.to_owned(), Arc::clone(&kinds));
+        Ok((fields, kinds))
     }
 
-    fn assignee_kind(&self, project_id: &str) -> DomainResult<YtFieldKind> {
-        if let Some(&kind) = self
-            .assignee_kinds
+    fn cached_field_kinds(&self, project_id: &str) -> Option<Arc<ProjectFieldKinds>> {
+        self.field_kinds
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(project_id)
-        {
-            return Ok(kind);
+            .cloned()
+    }
+
+    fn project_field_kinds(&self, project_id: &str) -> DomainResult<Arc<ProjectFieldKinds>> {
+        match self.cached_field_kinds(project_id) {
+            Some(kinds) => Ok(kinds),
+            None => Ok(self.load_project_fields(project_id)?.1),
         }
-        let fields = self.list_raw_project_fields(project_id)?;
-        Ok(find_project_field_kind(&fields, "Assignee").unwrap_or(YtFieldKind::SingleUser))
+    }
+
+    /// Issue field order can differ from project order. Use the schema's
+    /// primary workflow whenever the issue alone cannot identify it.
+    fn primary_state_name(&self, issue: &YtIssue) -> DomainResult<Option<String>> {
+        let state_names = || {
+            issue.custom_fields.iter().filter_map(|cf| match cf {
+                YtCustomField::State { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+        };
+        let mut names = state_names();
+        let Some(first) = names.next() else {
+            return Ok(None);
+        };
+        let id = &issue.project.id;
+        let primary = if names.next().is_some() {
+            self.project_field_kinds(id)?.primary_state.clone()
+        } else {
+            self.cached_field_kinds(id)
+                .and_then(|kinds| kinds.primary_state.clone())
+                .or_else(|| Some(first.to_string()))
+        };
+        if let Some(name) = primary
+            && state_names()
+                .filter(|candidate| unicode_eq_ignore_case(candidate, &name))
+                .count()
+                == 1
+        {
+            return Ok(Some(name));
+        }
+        Err(DomainError::Conflict(format!(
+            "Cannot identify the primary YouTrack workflow for '{}'",
+            issue.id_readable
+        )))
     }
 
     fn list_raw_projects(&self) -> DomainResult<Vec<YtProject>> {
@@ -465,7 +503,7 @@ impl YouTrackAdapter {
         Ok(())
     }
 
-    fn post_item(&self, cmd: &CreateWorkItem) -> DomainResult<WorkItem> {
+    fn post_item(&self, cmd: &CreateWorkItem) -> DomainResult<YtIssue> {
         if cmd.milestone.is_some() {
             return Err(DomainError::Unsupported(
                 "YouTrack does not support a built-in milestone field".to_string(),
@@ -488,23 +526,28 @@ impl YouTrackAdapter {
                 value: Some(YtNameInput { name: kind.clone() }),
             });
         }
-        let project_fields_opt = if cmd.assignees.len() > 1 && !cmd.attributes.is_empty() {
-            Some(self.list_raw_project_fields(&project_id)?)
-        } else {
-            None
-        };
-        if !cmd.assignees.is_empty() {
-            custom_fields.push(assignee_update(
-                self.assignee_kind(&project_id)?,
-                &cmd.assignees,
-            )?);
-        }
-        for (name, val) in &cmd.attributes {
-            let kind = project_fields_opt
-                .as_deref()
-                .and_then(|pf| find_project_field_kind(pf, name));
-            if let Some(cf) = attribute_to_yt_update(name, Some(val), kind) {
-                custom_fields.push(cf);
+        if !cmd.assignees.is_empty() || !cmd.attributes.is_empty() {
+            let kinds = self.project_field_kinds(&project_id)?;
+            if !cmd.assignees.is_empty() {
+                custom_fields.push(assignee_update(kinds.assignee(), &cmd.assignees)?);
+            }
+            for (name, val) in &cmd.attributes {
+                let kind = kinds.get(name);
+                if kind.is_none()
+                    && matches!(
+                        val,
+                        AttributeValue::Enum(_)
+                            | AttributeValue::MultiEnum(_)
+                            | AttributeValue::User(_)
+                    )
+                {
+                    return Err(DomainError::Conflict(format!(
+                        "Cannot determine the native YouTrack type for field '{name}'"
+                    )));
+                }
+                if let Some(cf) = attribute_to_yt_update(name, Some(val), kind) {
+                    custom_fields.push(cf);
+                }
             }
         }
 
@@ -521,11 +564,10 @@ impl YouTrackAdapter {
                 .collect(),
         };
 
-        let raw: YtIssue = self.post_json(
+        self.post_json(
             &format!("{}/api/issues?fields={DEFAULT_ISSUE_FIELDS}", self.base_url),
             &create,
-        )?;
-        Ok(self.issue_to_work_item(raw))
+        )
     }
 
     fn link_subtask(&self, child: &str, parent: &str) -> DomainResult<()> {
@@ -599,7 +641,7 @@ impl YouTrackAdapter {
                 };
                 let schema = if needs_schema && let Some(ref project) = spec.project {
                     let project_id = self.resolve_project_id_internal(project)?;
-                    let raw_fields = self.list_raw_project_fields(&project_id)?;
+                    let (raw_fields, _) = self.load_project_fields(&project_id)?;
                     collect_priorities(&raw_fields);
                     Some(extract_state_schema(&raw_fields))
                 } else {
@@ -657,18 +699,20 @@ impl YouTrackAdapter {
         compiled.map(Some)
     }
 
-    fn issue_to_work_item(&self, issue: YtIssue) -> WorkItem {
+    fn issue_to_work_item(&self, issue: YtIssue) -> DomainResult<WorkItem> {
+        let primary = self.primary_state_name(&issue)?;
         let mut status: Option<WorkflowStatus> = None;
         let mut priority: Option<Priority> = None;
         let mut kind: Option<String> = None;
         let mut assignees: Vec<ActorRef> = Vec::new();
         let mut attributes: BTreeMap<String, AttributeValue> = BTreeMap::new();
 
-        let mut saw_state = false;
         for cf in issue.custom_fields {
             // Keep known, unset attributes selectable. Core fields have dedicated slots.
             let core = match &cf {
-                YtCustomField::State { .. } => !saw_state,
+                YtCustomField::State { name, .. } => primary
+                    .as_deref()
+                    .is_some_and(|p| unicode_eq_ignore_case(name, p)),
                 YtCustomField::SingleEnum { name, .. } => {
                     unicode_eq_ignore_case(name, "Priority") || unicode_eq_ignore_case(name, "Type")
                 }
@@ -682,8 +726,7 @@ impl YouTrackAdapter {
             }
             match cf {
                 YtCustomField::State { name, value } => {
-                    if !saw_state {
-                        saw_state = true;
+                    if core {
                         if let Some(sv) = value {
                             let stage = infer_youtrack_stage(&sv.name, sv.is_resolved);
                             status = Some(WorkflowStatus {
@@ -830,7 +873,7 @@ impl YouTrackAdapter {
             .and_then(|p| p.issues.into_iter().find_map(|i| i.id_readable));
         let url = Some(format!("{}/issue/{}", self.base_url, issue.id_readable));
 
-        WorkItem {
+        Ok(WorkItem {
             id: issue.id,
             key: issue.id_readable,
             project: ProjectRef {
@@ -864,7 +907,7 @@ impl YouTrackAdapter {
             created_at: issue.created,
             updated_at: issue.updated,
             resolved_at: issue.resolved,
-        }
+        })
     }
 
     fn article_to_doc(&self, a: YtArticle) -> Document {
@@ -989,7 +1032,7 @@ impl Backend for YouTrackAdapter {
     fn check_assignee_count(&self, project: &str, count: usize) -> DomainResult<()> {
         if count > 1 {
             let id = self.resolve_project_id_internal(project)?;
-            validate_assignee_count(self.assignee_kind(&id)?, count)?;
+            validate_assignee_count(self.project_field_kinds(&id)?.assignee(), count)?;
         }
         Ok(())
     }
@@ -1090,10 +1133,9 @@ impl CorePort for YouTrackAdapter {
     fn project_schema(&self, project_key: &str) -> DomainResult<ProjectSchema> {
         let project_id = self.resolve_project_id_internal(project_key)?;
         let enc_id = urlencoding::encode(&project_id);
-        let raw_fields = self.list_raw_project_fields(&project_id)?;
+        let (raw_fields, _) = self.load_project_fields(&project_id)?;
 
-        let mut status_field_name = "State".to_string();
-        let mut states: Vec<StatusSchemaDef> = Vec::new();
+        let (status_field_name, states) = extract_state_schema(&raw_fields);
         let mut priorities: Vec<Priority> = Vec::new();
         let mut kinds: Vec<KindSchemaDef> = Vec::new();
         let mut fields: Vec<FieldSchemaDef> = Vec::new();
@@ -1111,29 +1153,11 @@ impl CorePort for YouTrackAdapter {
                 .as_ref()
                 .and_then(|ft| ft.presentation.as_deref())
                 .unwrap_or(ft_id);
+            let is_state = native_field_kind(&rf) == Some(YtFieldKind::State);
             let bundle_values = rf.bundle.map(|b| b.values).unwrap_or_default();
 
-            if ft_id.starts_with("state") || ft_pres.starts_with("state") {
-                if states.is_empty() {
-                    status_field_name = rf.field.name.clone();
-                    states = bundle_values
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            let stage =
-                                infer_youtrack_stage(&v.name, v.is_resolved.unwrap_or(false));
-                            StatusSchemaDef {
-                                name: v.name,
-                                aliases: vec![],
-                                stage,
-                                ordinal: v.ordinal.unwrap_or(i as i32),
-                                is_default_for_stage: false,
-                                allowed_from: None,
-                                required_attributes: vec![],
-                            }
-                        })
-                        .collect();
-                    mark_default_stage_statuses(&mut states);
+            if is_state {
+                if unicode_eq_ignore_case(&rf.field.name, &status_field_name) {
                     continue;
                 }
             } else if unicode_eq_ignore_case(&rf.field.name, "Priority") && priorities.is_empty() {
@@ -1216,7 +1240,7 @@ impl CorePort for YouTrackAdapter {
 
     fn get_item(&self, key: &str) -> DomainResult<WorkItem> {
         let raw = self.get_raw_issue(key)?;
-        Ok(self.issue_to_work_item(raw))
+        self.issue_to_work_item(raw)
     }
 
     fn search_items(&self, query: &QueryInput, page: PageReq) -> DomainResult<Page<WorkItem>> {
@@ -1241,7 +1265,7 @@ impl CorePort for YouTrackAdapter {
         let items: Vec<WorkItem> = raw
             .into_iter()
             .map(|i| self.issue_to_work_item(i))
-            .collect();
+            .collect::<DomainResult<_>>()?;
 
         if count < limit {
             let total = if skip > 0 && count == 0 {
@@ -1315,9 +1339,11 @@ impl CorePort for YouTrackAdapter {
             }
             item
         } else {
-            let item = self.post_item(cmd)?;
-            checkpoint(&item.key).map_err(|err| partial(&item.key, "checkpoint", err))?;
-            item
+            let raw = self.post_item(cmd)?;
+            let key = raw.id_readable.clone();
+            checkpoint(&key).map_err(|err| partial(&key, "checkpoint", err))?;
+            self.issue_to_work_item(raw)
+                .map_err(|err| partial(&key, "created issue metadata", err))?
         };
 
         if let Some(ref parent_key) = cmd.parent_key
@@ -1381,8 +1407,7 @@ impl CorePort for YouTrackAdapter {
             None
         };
 
-        let mut cached_project_fields: Option<Vec<YtProjectCustomFieldExt>> = None;
-        let mut resolve_field_kind = |name: &str| -> DomainResult<Option<YtFieldKind>> {
+        let resolve_field_kind = |name: &str| -> DomainResult<Option<YtFieldKind>> {
             if let Some(ref raw) = existing
                 && let Some(cf) = raw
                     .custom_fields
@@ -1393,12 +1418,7 @@ impl CorePort for YouTrackAdapter {
                 return Ok(Some(kind));
             }
             if let Some(ref raw) = existing {
-                if cached_project_fields.is_none() {
-                    cached_project_fields = Some(self.list_raw_project_fields(&raw.project.id)?);
-                }
-                if let Some(ref pf) = cached_project_fields {
-                    return Ok(find_project_field_kind(pf, name));
-                }
+                return Ok(self.project_field_kinds(&raw.project.id)?.get(name));
             }
             Ok(None)
         };
@@ -1500,7 +1520,11 @@ impl CorePort for YouTrackAdapter {
                     &update,
                 )
                 .map_err(|err| map_item_404(key, err))?;
-            self.issue_to_work_item(raw)
+            self.issue_to_work_item(raw).map_err(|err| {
+                DomainError::Conflict(format!(
+                    "YouTrack updated '{key}' but could not resolve its workflow: {err}"
+                ))
+            })?
         } else {
             self.get_item(key)?
         };
@@ -1537,15 +1561,6 @@ impl CorePort for YouTrackAdapter {
             key,
         )?;
 
-        let state_field_name = current
-            .custom_fields
-            .iter()
-            .find_map(|cf| match cf {
-                YtCustomField::State { name, .. } => Some(name.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| "State".to_string());
-
         let target_state_name = match &req.target {
             TransitionTarget::StatusName(name) => name.clone(),
             TransitionTarget::Stage { stage } => {
@@ -1567,6 +1582,9 @@ impl CorePort for YouTrackAdapter {
             }
         };
 
+        let state_field_name = self.primary_state_name(&current)?.ok_or_else(|| {
+            DomainError::Conflict(format!("No YouTrack workflow field found on '{key}'"))
+        })?;
         if [&state_field_name, &target_state_name]
             .iter()
             .any(|s| s.trim().is_empty() || s.contains(['{', '}']) || s.contains(char::is_control))
@@ -2767,21 +2785,62 @@ fn split_yt_sort_by(query: &str) -> (&str, Option<&str>) {
     (query.trim(), None)
 }
 
+#[derive(Default)]
+struct ProjectFieldKinds {
+    kinds: HashMap<String, YtFieldKind>,
+    primary_state: Option<String>,
+}
+
+impl ProjectFieldKinds {
+    fn from_fields(fields: &[YtProjectCustomFieldExt]) -> DomainResult<Self> {
+        let mut result = Self::default();
+        for field in fields {
+            let Some(kind) = native_field_kind(field) else {
+                continue;
+            };
+            let name = &field.field.name;
+            if result.kinds.insert(case_key(name), kind).is_some() {
+                return Err(DomainError::Conflict(format!(
+                    "Ambiguous YouTrack field '{name}' in project schema"
+                )));
+            }
+            if kind == YtFieldKind::State && result.primary_state.is_none() {
+                result.primary_state = Some(name.clone());
+            }
+        }
+        Ok(result)
+    }
+
+    fn get(&self, name: &str) -> Option<YtFieldKind> {
+        self.kinds.get(&case_key(name)).copied()
+    }
+
+    fn assignee(&self) -> YtFieldKind {
+        self.get("Assignee").unwrap_or(YtFieldKind::SingleUser)
+    }
+}
+
+fn native_field_kind(field: &YtProjectCustomFieldExt) -> Option<YtFieldKind> {
+    let ty = field.field.field_type.as_ref()?;
+    YtFieldKind::from_type_id(&ty.id)
+        .or_else(|| {
+            ty.presentation
+                .as_deref()
+                .and_then(YtFieldKind::from_type_id)
+        })
+        .or_else(|| {
+            (ty.id.starts_with("state")
+                || ty
+                    .presentation
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("state")))
+            .then_some(YtFieldKind::State)
+        })
+}
+
 fn extract_state_schema(raw_fields: &[YtProjectCustomFieldExt]) -> (String, Vec<StatusSchemaDef>) {
     for rf in raw_fields {
-        let ft_id = rf
-            .field
-            .field_type
-            .as_ref()
-            .map(|ft| ft.id.as_str())
-            .unwrap_or("");
-        let ft_pres = rf
-            .field
-            .field_type
-            .as_ref()
-            .and_then(|ft| ft.presentation.as_deref())
-            .unwrap_or(ft_id);
-        if ft_id.starts_with("state") || ft_pres.starts_with("state") {
+        if native_field_kind(rf) == Some(YtFieldKind::State) {
             let mut states: Vec<StatusSchemaDef> = rf
                 .bundle
                 .as_ref()
@@ -2833,17 +2892,6 @@ fn assignee_update(kind: YtFieldKind, logins: &[String]) -> DomainResult<YtCusto
             value: logins.first().map(user),
         }
     })
-}
-
-fn find_project_field_kind(
-    raw_fields: &[YtProjectCustomFieldExt],
-    name: &str,
-) -> Option<YtFieldKind> {
-    let rf = raw_fields
-        .iter()
-        .find(|f| unicode_eq_ignore_case(&f.field.name, name))?;
-    let ft_id = rf.field.field_type.as_ref()?.id.as_str();
-    YtFieldKind::from_type_id(ft_id)
 }
 
 fn looks_like_youtrack_id(s: &str) -> bool {
@@ -2944,6 +2992,12 @@ fn attribute_to_yt_update(
                 }),
             },
         }),
+        AttributeValue::Text(t) if kind == Some(YtFieldKind::Simple) => {
+            Some(YtCustomFieldUpdate::Simple {
+                name: name_owned,
+                value: Some(Value::String(t.clone())),
+            })
+        }
         AttributeValue::Text(t) => Some(YtCustomFieldUpdate::Text {
             name: name_owned,
             value: Some(YtTextInput { text: t.clone() }),

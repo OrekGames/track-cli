@@ -446,6 +446,11 @@ fn resume_checkpoints_before_link_and_transition_and_never_creates_a_second_item
 #[test]
 fn workflow_commands_preserve_spaces_and_reject_control_characters() {
     let server = MockHttp::start(24, move |req| match req.path() {
+        "/api/admin/projects/0-5/customFields" => {
+            let mut schema = fields();
+            schema[0]["field"]["name"] = json!("Workflow Stage");
+            Response::ok(schema.to_string())
+        }
         "/api/issues/LAB-7" => {
             let mut item = issue("Backlog");
             item["customFields"][0]["name"] = json!("Workflow Stage");
@@ -749,4 +754,335 @@ fn unsupported_milestones_never_leave_a_status_or_earlier_patch_behind() {
         }
     }
     assert!(server.requests().iter().all(|r| r.method == "GET"));
+}
+
+/// The server returns its primary workflow second in issue payloads.
+fn reordered_issue(primary_status: &str) -> Value {
+    let mut item = issue(primary_status);
+    let custom = item["customFields"].as_array_mut().unwrap();
+    custom[0]["name"] = json!("Workflow");
+    custom[1]["name"] = json!("Stage");
+    custom[1]["value"] = json!({"name":"Closed","isResolved":true});
+    custom.swap(0, 1);
+    item
+}
+
+fn reordered_fields() -> Value {
+    let mut schema = fields();
+    schema[0]["field"]["name"] = json!("Workflow");
+    schema[3]["field"]["name"] = json!("Stage");
+    let list = schema.as_array_mut().unwrap();
+    for (name, kind) in [
+        ("Release", "version[1]"),
+        ("Versions", "version[*]"),
+        ("Build", "build[1]"),
+        ("Reviewers", "user[*]"),
+        ("Notes", "string"),
+        ("Builds", "build[*]"),
+        ("Team", "ownedField[1]"),
+        ("Assignee", "user[1]"),
+    ] {
+        list.push(json!({"id":format!("1-{}", list.len()+1),"canBeEmpty":true,
+            "field":{"name":name,"fieldType":{"id":kind}}}));
+    }
+    schema
+}
+
+fn reordered_server() -> MockHttp {
+    let mut state = "Backlog";
+    MockHttp::start(100, move |req| {
+        let response = match (req.method.as_str(), req.path()) {
+            ("GET", "/api/admin/projects/0-5/customFields") => reordered_fields(),
+            ("GET", "/api/issues/LAB-7") | ("POST", "/api/issues") => reordered_issue(state),
+            ("GET", "/api/issues") => json!([reordered_issue(state), reordered_issue(state)]),
+            ("POST", "/api/commands") => {
+                if req.body_json()["query"] == "Workflow: Done" {
+                    state = "Done";
+                }
+                return Response::ok("");
+            }
+            _ => return fixture(req),
+        };
+        Response::ok(response.to_string())
+    })
+}
+
+#[test]
+fn native_create_kinds_survive_direct_and_plan_preparation() {
+    let dir = temp_dir();
+    let server = reordered_server();
+    let args = [
+        "i",
+        "new",
+        "-p",
+        "LAB",
+        "-s",
+        "QA",
+        "-f",
+        "Stage=Closed",
+        "-f",
+        "Release=v2",
+        "-f",
+        "Versions=a,b",
+        "-f",
+        "Build=one",
+        "-f",
+        "Reviewers=alex",
+        "-f",
+        "Builds=one,two",
+        "-f",
+        "Team=QA",
+        "-f",
+        "Notes=trial",
+    ];
+    let plan = json!({"version":3,"operations":[{
+        "op":"create_item","project":"LAB","title":"QA",
+        "attributes":{"Stage":"Closed","Release":"v2","Reviewers":["alex"],
+        "Versions":["a","b"], "Build":"one",
+        "Builds":["one","two"],"Team":"QA","Notes":"trial"}
+    }]});
+    cli(&dir, &server)
+        .args(args)
+        .args(["--dry-run", "--validate"])
+        .assert()
+        .success();
+    cli(&dir, &server)
+        .args(["apply", "-", "--dry-run", "--validate"])
+        .write_stdin(plan.to_string())
+        .assert()
+        .success();
+    assert!(server.requests().iter().all(|r| r.method == "GET"));
+
+    cli(&dir, &server).args(args).assert().success();
+    cli(&dir, &server)
+        .args(args)
+        .args(["--assignee", "alex", "--no-validate"])
+        .assert()
+        .success();
+    cli(&dir, &server)
+        .args(["apply", "-", "--validate"])
+        .write_stdin(plan.to_string())
+        .assert()
+        .success();
+
+    let requests = server.requests();
+    let writes: Vec<_> = requests.iter().filter(|r| r.method == "POST").collect();
+    assert_eq!(writes.len(), 3);
+    for req in writes {
+        assert_eq!(req.path(), "/api/issues");
+        let body = req.body_json();
+        let custom = body["customFields"].as_array().unwrap();
+        for (name, kind, value) in [
+            ("Stage", "StateIssueCustomField", json!({"name":"Closed"})),
+            (
+                "Release",
+                "SingleVersionIssueCustomField",
+                json!({"name":"v2"}),
+            ),
+            (
+                "Versions",
+                "MultiVersionIssueCustomField",
+                json!([{"name":"a"},{"name":"b"}]),
+            ),
+            (
+                "Build",
+                "SingleBuildIssueCustomField",
+                json!({"name":"one"}),
+            ),
+            (
+                "Reviewers",
+                "MultiUserIssueCustomField",
+                json!([{"login":"alex"}]),
+            ),
+            (
+                "Builds",
+                "MultiBuildIssueCustomField",
+                json!([{"name":"one"},{"name":"two"}]),
+            ),
+            ("Team", "SingleOwnedIssueCustomField", json!({"name":"QA"})),
+            ("Notes", "SimpleIssueCustomField", json!("trial")),
+        ] {
+            let field = custom.iter().find(|f| f["name"] == name).unwrap();
+            assert_eq!(field, &json!({"name":name,"$type":kind,"value":value}));
+        }
+    }
+    // One live metadata read per process already needed for coercion.
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.path().ends_with("/customFields"))
+            .count(),
+        5
+    );
+}
+
+#[test]
+fn native_transition_and_read_back_use_schema_order_not_issue_order() {
+    let dir = temp_dir();
+    for args in [
+        &[
+            "i", "done", "LAB-7", "--field", "Workflow", "--state", "Done",
+        ][..],
+        &["i", "u", "LAB-7", "-f", "Workflow=Done"],
+        &["i", "u", "LAB-7", "--status", "Done", "--no-validate"],
+        &["apply", "-"],
+    ] {
+        let server = reordered_server();
+        let mut command = cli(&dir, &server);
+        command.args(args);
+        if args[0] == "apply" {
+            command.write_stdin(
+                json!({"version":3,"operations":[
+                    {"op":"transition_item","item":"LAB-7","target":"Done"}
+                ]})
+                .to_string(),
+            );
+        }
+        let result = command.assert().success();
+        let writes: Vec<_> = server
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "POST")
+            .collect();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].path(), "/api/commands");
+        assert_eq!(writes[0].body_json()["query"], "Workflow: Done");
+        if args[0] != "apply" {
+            let row = common::parse_json_stdout(result.get_output());
+            assert_eq!(row["status"]["name"], "Done");
+            if args[1] == "u" {
+                assert_eq!(row["attributes"]["Stage"]["value"], "Closed");
+            }
+        }
+        let output = cli(&dir, &server).arg("LAB-7").assert().success();
+        let row = common::parse_json_stdout(output.get_output());
+        assert_eq!(row["status"]["name"], "Done");
+        assert_eq!(row["attributes"]["Stage"]["value"], "Closed");
+    }
+}
+
+#[test]
+fn native_search_uses_one_schema_for_reordered_issues_in_a_project() {
+    let server = reordered_server();
+    let output = cli(&temp_dir(), &server)
+        .args(["i", "s", "qa"])
+        .assert()
+        .success();
+    let rows = common::parse_jsonl_stdout(output.get_output());
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["status"]["name"], "Backlog");
+        assert_eq!(row["attributes"]["Stage"]["value"], "Closed");
+    }
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.path().ends_with("/customFields"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn native_ambiguous_workflows_do_not_write_without_matching_metadata() {
+    for problem in [
+        "forbidden",
+        "missing",
+        "duplicate schema",
+        "duplicate issue",
+    ] {
+        let server = MockHttp::start(12, move |req| {
+            let body = match req.path() {
+                "/api/admin/projects/0-5/customFields" if problem == "forbidden" => {
+                    return Response::status(403, r#"{"error":"forbidden"}"#);
+                }
+                "/api/admin/projects/0-5/customFields" => {
+                    let mut schema = reordered_fields();
+                    if problem == "missing" {
+                        schema[0]["field"]["name"] = json!("Other");
+                    } else if problem == "duplicate schema" {
+                        schema[3]["field"]["name"] = json!("workflow");
+                    }
+                    schema
+                }
+                "/api/issues/LAB-7" => {
+                    let mut item = reordered_issue("Backlog");
+                    if problem == "duplicate issue" {
+                        item["customFields"][0]["name"] = json!("workflow");
+                    }
+                    item
+                }
+                _ => return fixture(req),
+            };
+            Response::ok(body.to_string())
+        });
+        cli(&temp_dir(), &server)
+            .args(["i", "u", "LAB-7", "--no-validate", "--status", "Done"])
+            .assert()
+            .failure();
+        assert!(server.requests().iter().all(|r| r.method == "GET"));
+    }
+}
+
+#[test]
+fn native_create_metadata_failure_prevents_writes_or_reports_the_created_key() {
+    let server = MockHttp::start(24, |req| {
+        if req.path().ends_with("/customFields") {
+            return Response::status(403, r#"{"error":"forbidden"}"#);
+        }
+        fixture(req)
+    });
+    let dir = temp_dir();
+    let args = ["i", "new", "-p", "LAB", "-s", "QA", "--no-validate"];
+    cli(&dir, &server)
+        .args(args)
+        .args(["-f", "TestBugStatus=Closed"])
+        .assert()
+        .failure();
+    cli(&dir, &server)
+        .args(["apply", "-", "--no-validate"])
+        .write_stdin(
+            json!({"version":3,"operations":[{
+                "op":"create_item","project":"LAB","title":"QA",
+                "attributes":{"TestBugStatus":"Closed"}
+            }]})
+            .to_string(),
+        )
+        .assert()
+        .failure();
+    assert!(server.requests().iter().all(|r| r.method == "GET"));
+
+    // A plain unvalidated create needs no metadata until the response reveals
+    // more than one state. Preserve the created key so a retry cannot duplicate it.
+    let output = cli(&dir, &server).args(args).assert().code(6);
+    let report: Value = serde_json::from_slice(&output.get_output().stderr).unwrap();
+    assert_eq!(report["error"]["code"], "partial_failure");
+    assert_eq!(report["error"]["key"], "LAB-7");
+    assert_eq!(report["error"]["retryable"], false);
+    assert_eq!(report["error"]["step"], "created issue metadata");
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn native_single_state_read_needs_no_project_metadata() {
+    let server = MockHttp::start(3, |req| {
+        assert_eq!(req.path(), "/api/issues/LAB-7");
+        let mut one = issue("Backlog");
+        one["customFields"].as_array_mut().unwrap().remove(1);
+        Response::ok(one.to_string())
+    });
+    let out = cli(&temp_dir(), &server).arg("LAB-7").assert().success();
+    assert_eq!(
+        common::parse_json_stdout(out.get_output())["status"]["name"],
+        "Backlog"
+    );
+    assert_eq!(server.requests().len(), 1);
 }
