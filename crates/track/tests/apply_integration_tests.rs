@@ -272,6 +272,118 @@ to = "DEMO-101"
 }
 
 #[test]
+fn ordinary_graph_uses_default_aliases_for_direct_and_planned_links() {
+    for (name, expected) in [
+        ("depends", "blocks"),
+        ("required", "blocked_by"),
+        ("Custom Link", "Custom Link"),
+    ] {
+        for direct in [true, false] {
+            let dir = temp_dir();
+            let manifest = r#"
+[[responses]]
+method = "add_relation"
+file = "ok.json"
+"#;
+            let scenario = write_scenario(&dir, manifest, &[("ok.json", json!({}))]);
+            let mut command = track_mock(&dir, &scenario);
+            if direct {
+                command.args(["issue", "link", "DEMO-1", "DEMO-2", "-t", name]);
+            } else {
+                let plan = json!({"version":3,"operations":[
+                    {"op":"link","from":"DEMO-1","to":"DEMO-2","kind":name}
+                ]});
+                command.args(["apply", "-"]).write_stdin(plan.to_string());
+            }
+            command.assert().success();
+            let writes = log_entries(&scenario, "add_relation");
+            assert_eq!(writes.len(), 1);
+            assert_eq!(
+                writes[0]["args"],
+                json!({"from":"DEMO-1","to":"DEMO-2","kind":expected})
+            );
+        }
+    }
+}
+
+#[test]
+fn closed_graph_rejects_custom_names_before_contacting_the_server() {
+    let dir = temp_dir();
+    let server = common::http::MockHttp::json("{}".to_string());
+    let config = dir.join("github.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"[github]
+token = "fixture"
+owner = "test"
+repo = "repo"
+api_url = "{}"
+"#,
+            server.url()
+        ),
+    )
+    .unwrap();
+    let plan = json!({"version":3, "operations":[
+        {"op":"link","from":"1","kind":"parent_of","to":"2"},
+        {"op":"link","from":"2","kind":"custom","to":"3"}
+    ]});
+    let output = common::track_in(&dir)
+        .args(["-b", "github", "-o", "jsonl", "--config"])
+        .arg(config)
+        .args(["apply", "-"])
+        .write_stdin(plan.to_string())
+        .assert()
+        .failure();
+    let result = parse_json_bytes(&output.get_output().stdout);
+    assert_eq!(result["results"][0]["index"], 1);
+    assert!(
+        result["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("custom")
+    );
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn unsupported_later_link_stops_the_entire_plan_before_any_writes() {
+    for dry_run in [false, true] {
+        let dir = temp_dir();
+        let manifest = r#"
+[capabilities]
+relation_kinds = ["blocks"]
+
+[[responses]]
+method = "add_relation"
+file = "ok.json"
+"#;
+        let scenario = write_scenario(&dir, manifest, &[("ok.json", json!({}))]);
+        let plan = json!({"version":3,"operations":[
+            {"op":"link","from":"DEMO-1","kind":"depends","to":"DEMO-2"},
+            {"op":"link","from":"DEMO-2","kind":"required","to":"DEMO-3"}
+        ]});
+        let mut command = track_mock(&dir, &scenario);
+        command
+            .args(["-o", "jsonl", "apply", "-"])
+            .write_stdin(plan.to_string());
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        let output = command.assert().failure();
+        let result = parse_json_bytes(&output.get_output().stdout);
+        assert_eq!(result["results"][0]["index"], 1);
+        assert!(
+            result["results"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("blocked_by")
+        );
+        assert!(log_entries(&scenario, "add_relation").is_empty());
+    }
+}
+
+#[test]
 fn apply_dry_run_does_not_call_mutating_methods() {
     let dir = temp_dir();
     let scenario = write_scenario(&dir, &base_manifest(""), &standard_responses());

@@ -179,6 +179,17 @@ pub trait DeletablePort: Send + Sync {
 
 /// Work item dependency/hierarchy relationships.
 pub trait GraphPort: Send + Sync {
+    /// Legacy spellings whose meaning differs from the portable defaults.
+    /// These are input aliases, independent of canonical-to-native type mappings.
+    fn relation_aliases(&self) -> &[(&str, RelationKind)] {
+        &[]
+    }
+
+    /// Open graphs can pass administrator-defined names to the server.
+    fn supports_custom_relations(&self) -> bool {
+        true
+    }
+
     fn list_link_types(&self) -> DomainResult<Vec<LinkTypeDef>>;
     fn list_relations(&self, key: &str) -> DomainResult<Vec<Relation>>;
     fn add_relation(&self, from: &str, kind: &RelationKind, to: &str) -> DomainResult<()>;

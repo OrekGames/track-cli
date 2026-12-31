@@ -73,6 +73,16 @@ const USER_FIELDS: &str = "id name displayName email";
 const LABEL_FIELDS: &str = "id name color description";
 const PROJECT_FIELDS: &str = "id name slugId description";
 
+// In v2 these aliases described whether the source needed the target.
+const LINK_ALIASES: &[(&str, RelationKind)] = &[
+    ("depends", RelationKind::BlockedBy),
+    ("depend", RelationKind::BlockedBy),
+    ("dep", RelationKind::BlockedBy),
+    ("required", RelationKind::Blocks),
+    ("duplicated-by", RelationKind::DuplicatedBy),
+    ("relates", RelationKind::RelatesTo),
+];
+
 const LINK_TYPE_DEFAULTS: &[(&str, &str)] = &[
     ("relates", "related"),
     ("relates_to", "related"),
@@ -178,14 +188,9 @@ impl LinearAdapter {
     }
 
     pub fn with_link_mappings(mut self, mut mappings: HashMap<String, String>) -> Self {
-        for (alias, canonical) in [
-            ("depends", "blocked_by"),
-            ("required", "blocks"),
-            ("duplicated-by", "duplicated_by"),
-            ("relates", "relates_to"),
-        ] {
-            if let Some(value) = mappings.get(alias).cloned() {
-                mappings.entry(canonical.to_owned()).or_insert(value);
+        for (alias, kind) in LINK_ALIASES {
+            if let Some(value) = mappings.get(*alias).cloned() {
+                mappings.entry(kind.as_str().to_owned()).or_insert(value);
             }
         }
         self.link_types = LinkTypeMap::new(LINK_TYPE_DEFAULTS, mappings);
@@ -1383,6 +1388,10 @@ impl DeletablePort for LinearAdapter {
 }
 
 impl GraphPort for LinearAdapter {
+    fn relation_aliases(&self) -> &[(&str, RelationKind)] {
+        LINK_ALIASES
+    }
+
     fn list_link_types(&self) -> DomainResult<Vec<LinkTypeDef>> {
         Ok(linear_link_types())
     }

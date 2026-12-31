@@ -1,7 +1,6 @@
 //! `track issue` subcommand handlers wired over `crate::app` services and `crate::ports`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::str::FromStr;
 
 use anyhow::{Result, anyhow};
 use serde::Serialize;
@@ -16,7 +15,7 @@ use crate::cli::{
 };
 use crate::domain::{
     AttributeInput, BodyPatch, CreateWorkItem, DomainError, FilterSpec, LabelPatch, PageReq, Patch,
-    RelationKind, StageCategory, TransitionTarget, WorkItem, WorkItemPatch, fetch_cursor_pages,
+    StageCategory, TransitionTarget, WorkItem, WorkItemPatch, fetch_cursor_pages,
 };
 use crate::errors::{self, CliCode, CliError};
 use crate::output::{Fetched, PageTotal, Presenter, clean_inline, item_ack};
@@ -792,24 +791,7 @@ fn handle_link(
     link_type: &str,
     presenter: &Presenter<'_>,
 ) -> Result<()> {
-    let graph = ctx.require_graph()?;
-    // Linear's v2 depends/required aliases describe the source issue.
-    // Other backends use their own historical direction for these names.
-    let name = link_type.trim();
-    let kind = if ctx.backend.capabilities().backend_kind == "linear"
-        && matches!(
-            name.to_ascii_lowercase().as_str(),
-            "depends" | "depend" | "dep"
-        ) {
-        RelationKind::BlockedBy
-    } else if ctx.backend.capabilities().backend_kind == "linear"
-        && name.eq_ignore_ascii_case("required")
-    {
-        RelationKind::Blocks
-    } else {
-        RelationKind::from_str(name).map_err(|e| CliError::new(CliCode::InvalidInput, e))?
-    };
-    graph.add_relation(source, &kind, target)?;
+    let kind = ctx.add_relation(source, link_type, target)?;
 
     if presenter.is_json() {
         return presenter.render_json(&serde_json::json!({

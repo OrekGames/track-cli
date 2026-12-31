@@ -174,6 +174,25 @@ impl<'a> AppContext<'a> {
             .ok_or_else(|| self.unsupported("work item relations"))
     }
 
+    fn check_relation(&self, kind: &RelationKind) -> DomainResult<&dyn GraphPort> {
+        let graph = self.require_graph()?;
+        if self.backend.capabilities().relation_kinds.contains(kind)
+            || (matches!(kind, RelationKind::Custom(_)) && graph.supports_custom_relations())
+        {
+            Ok(graph)
+        } else {
+            Err(self.unsupported(&format!("relation kind '{kind}'")))
+        }
+    }
+
+    /// Resolve and check the requested direction before any native write.
+    pub fn add_relation(&self, from: &str, input: &str, to: &str) -> DomainResult<RelationKind> {
+        let kind = RelationKind::resolve(input, self.require_graph()?.relation_aliases())
+            .map_err(DomainError::InvalidInput)?;
+        self.check_relation(&kind)?.add_relation(from, &kind, to)?;
+        Ok(kind)
+    }
+
     pub fn require_knowledge(&self) -> DomainResult<&dyn KnowledgePort> {
         self.backend
             .as_knowledge()

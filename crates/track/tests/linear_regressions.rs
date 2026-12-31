@@ -347,57 +347,129 @@ fn labels_in_team_schema_have_the_v2_display_names() {
     assert_eq!(labels["allowed_values"], json!(["Bug", "User Interface"]));
 }
 
-#[test]
-fn dependency_aliases_preserve_v2_direction_without_changing_canonical_links() {
-    let dir = temp_dir();
-    let server = MockHttp::start(18, fixture);
-    for (name, from, to) in [
-        ("depends", "LAB-2", "LAB-1"),
-        ("required", "LAB-1", "LAB-2"),
-        ("blocks", "LAB-1", "LAB-2"),
-        ("blocked_by", "LAB-2", "LAB-1"),
-    ] {
-        cli(&dir, &server)
-            .args(["i", "link", "LAB-1", "LAB-2", "-t", name])
-            .assert()
-            .success();
-        let inputs = mutations(&server);
+fn check_link(
+    name: Option<&str>,
+    canonical: &str,
+    native: &str,
+    from: &str,
+    to: &str,
+    config: Option<&str>,
+) {
+    for path in ["direct", "apply", "dry-run"] {
+        let dir = temp_dir();
+        let server = MockHttp::start(6, fixture);
+        let mut command = cli(&dir, &server);
+        if let Some(config) = config {
+            let file = dir.join("linear.toml");
+            std::fs::write(&file, config).unwrap();
+            command.arg("--config").arg(file);
+        }
+        if path == "direct" {
+            command.args(["issue", "link", "LAB-1", "LAB-2"]);
+            if let Some(name) = name {
+                command.args(["-t", name]);
+            }
+        } else {
+            let mut op = json!({"op":"link", "from":"LAB-1", "to":"LAB-2"});
+            if let Some(name) = name {
+                op["kind"] = json!(name);
+            }
+            command
+                .args(["apply", "-"])
+                .write_stdin(json!({"version":3, "operations":[op]}).to_string());
+            if path == "dry-run" {
+                command.arg("--dry-run");
+            }
+        }
+        let output = command.assert().success();
+        let result: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        if path == "direct" {
+            assert_eq!(result["kind"], canonical);
+        } else if path == "dry-run" {
+            assert_eq!(result["results"][0]["status"], "planned");
+            assert!(mutations(&server).is_empty());
+            continue;
+        } else {
+            assert_eq!(result["results"][0]["status"], "linked");
+        }
         assert_eq!(
-            inputs.last().unwrap(),
-            &json!({"issueId":format!("id-{from}"),"relatedIssueId":format!("id-{to}"),"type":"blocks"})
+            mutations(&server),
+            [
+                json!({"issueId":format!("id-{from}"), "relatedIssueId":format!("id-{to}"), "type":native})
+            ],
+            "{path} with {name:?}"
         );
     }
 }
 
 #[test]
+fn dependency_aliases_preserve_v2_direction() {
+    for name in ["depends", "depend", "dep", " DePeNdS "] {
+        check_link(Some(name), "blocked_by", "blocks", "LAB-2", "LAB-1", None);
+    }
+}
+
+#[test]
+fn required_alias_preserves_v2_direction() {
+    for name in ["required", " ReQuIrEd "] {
+        check_link(Some(name), "blocks", "blocks", "LAB-1", "LAB-2", None);
+    }
+}
+
+#[test]
+fn canonical_custom_and_omitted_kinds_agree_across_entry_points() {
+    check_link(Some("blocks"), "blocks", "blocks", "LAB-1", "LAB-2", None);
+    check_link(
+        Some("blocked_by"),
+        "blocked_by",
+        "blocks",
+        "LAB-2",
+        "LAB-1",
+        None,
+    );
+    check_link(
+        Some("similar"),
+        "similar",
+        "similar",
+        "LAB-1",
+        "LAB-2",
+        None,
+    );
+    check_link(None, "relates_to", "related", "LAB-1", "LAB-2", None);
+}
+
+#[test]
 fn legacy_link_mappings_apply_to_the_correct_direction() {
-    let dir = temp_dir();
-    let server = MockHttp::start(12, fixture);
-    let config = dir.join("linear.toml");
-    std::fs::write(
-        &config,
-        r#"[linear.link_mappings]
+    let config = r#"[linear.link_mappings]
 depends = "related"
 required = "duplicate"
 blocks = "blocks"
-"#,
-    )
-    .unwrap();
-    for name in ["depends", "required"] {
-        cli(&dir, &server)
-            .arg("--config")
-            .arg(&config)
-            .args(["i", "link", "LAB-1", "LAB-2", "-t", name])
-            .assert()
-            .success();
-    }
+design-related = "similar"
+"#;
+    check_link(
+        Some("depends"),
+        "blocked_by",
+        "related",
+        "LAB-2",
+        "LAB-1",
+        Some(config),
+    );
+    check_link(
+        Some("design-related"),
+        "design-related",
+        "similar",
+        "LAB-1",
+        "LAB-2",
+        Some(config),
+    );
     // A canonical override takes precedence over the alias.
-    assert_eq!(
-        mutations(&server),
-        [
-            json!({"issueId":"id-LAB-2","relatedIssueId":"id-LAB-1","type":"related"}),
-            json!({"issueId":"id-LAB-1","relatedIssueId":"id-LAB-2","type":"blocks"}),
-        ]
+    check_link(
+        Some("required"),
+        "blocks",
+        "blocks",
+        "LAB-1",
+        "LAB-2",
+        Some(config),
     );
 }
 

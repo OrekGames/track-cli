@@ -1006,6 +1006,10 @@ impl CorePort for GitHubAdapter {
 }
 
 impl GraphPort for GitHubAdapter {
+    fn supports_custom_relations(&self) -> bool {
+        false
+    }
+
     fn list_link_types(&self) -> DomainResult<Vec<LinkTypeDef>> {
         Ok(vec![LinkTypeDef {
             id: "sub_issue".to_string(),

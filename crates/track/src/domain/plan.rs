@@ -24,6 +24,58 @@ pub struct DeclarativePlan {
     pub operations: Vec<PlanOp>,
 }
 
+impl DeclarativePlan {
+    /// The public plan and RelationKind deserializers canonicalize aliases.
+    /// For graphs with their own aliases, project just the original spellings
+    /// from the same bytes *after* strict typed parsing has checked every field.
+    /// Never round-trip a JSON object map, which would hide duplicate keys.
+    pub(crate) fn resolve_link_inputs(
+        &mut self,
+        raw_bytes: &[u8],
+        aliases: &[(&str, RelationKind)],
+    ) -> Result<(), (usize, String)> {
+        if aliases.is_empty() {
+            return Ok(());
+        }
+        let Some(first) = self
+            .operations
+            .iter()
+            .position(|op| matches!(op, PlanOp::Link { .. }))
+        else {
+            return Ok(());
+        };
+
+        #[derive(Deserialize)]
+        struct Inputs {
+            operations: Vec<Operation>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum Operation {
+            Link {
+                kind: Option<String>,
+            },
+            #[serde(other)]
+            Other,
+        }
+
+        let inputs: Inputs =
+            serde_json::from_slice(raw_bytes).map_err(|err| (first, err.to_string()))?;
+        for (idx, (op, input)) in self
+            .operations
+            .iter_mut()
+            .zip(inputs.operations)
+            .enumerate()
+        {
+            if let (PlanOp::Link { kind, .. }, Operation::Link { kind: Some(raw) }) = (op, input) {
+                *kind = RelationKind::resolve(&raw, aliases).map_err(|err| (idx, err))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Default settings applied to operations in a [`DeclarativePlan`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

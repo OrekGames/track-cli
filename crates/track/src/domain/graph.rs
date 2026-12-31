@@ -24,6 +24,29 @@ pub enum RelationKind {
 }
 
 impl RelationKind {
+    /// Resolve a user's spelling from the source item's perspective. A canonical
+    /// name is never an alias, even if an adapter accidentally lists it.
+    pub(crate) fn resolve(input: &str, aliases: &[(&str, Self)]) -> Result<Self, String> {
+        let input = input.trim();
+        let fallback = input.parse::<Self>()?;
+        if !matches!(fallback, Self::Custom(_)) && input.eq_ignore_ascii_case(fallback.as_str()) {
+            return Ok(fallback);
+        }
+        let mut matches = aliases
+            .iter()
+            .filter(|(alias, _)| input.eq_ignore_ascii_case(alias))
+            .map(|(_, kind)| kind);
+        let Some(kind) = matches.next() else {
+            return Ok(fallback);
+        };
+        if matches.any(|other| other != kind) {
+            return Err(format!(
+                "Ambiguous relation kind '{input}', use a canonical name"
+            ));
+        }
+        Ok(kind.clone())
+    }
+
     pub fn as_str(&self) -> &str {
         match self {
             Self::Blocks => "blocks",
@@ -192,6 +215,23 @@ mod tests {
             "relates".parse::<RelationKind>().unwrap(),
             RelationKind::RelatesTo
         );
+    }
+
+    #[test]
+    fn canonical_directions_win_over_aliases_and_custom_names_keep_case() {
+        let aliases = [
+            ("blocks", RelationKind::BlockedBy),
+            ("blocked_by", RelationKind::Blocks),
+            ("waits", RelationKind::BlockedBy),
+        ];
+        for (name, kind) in [
+            (" Blocks ", RelationKind::Blocks),
+            ("BLOCKED_BY", RelationKind::BlockedBy),
+            (" WaItS ", RelationKind::BlockedBy),
+            (" Custom Name ", RelationKind::Custom("Custom Name".into())),
+        ] {
+            assert_eq!(RelationKind::resolve(name, &aliases).unwrap(), kind);
+        }
     }
 
     #[test]

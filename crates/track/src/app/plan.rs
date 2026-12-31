@@ -141,28 +141,9 @@ impl<'a> PlanApplyService<'a> {
                     }
                 }
                 PlanOp::Link { kind, .. } => {
-                    if self.ctx.backend.as_graph().is_none() {
-                        return Err((
-                            idx,
-                            op.op_name(),
-                            format!(
-                                "Backend '{}' does not support work item relations",
-                                caps.backend_kind
-                            ),
-                        ));
-                    }
-                    if !matches!(kind, RelationKind::Custom(_))
-                        && !caps.relation_kinds.contains(kind)
-                    {
-                        return Err((
-                            idx,
-                            op.op_name(),
-                            format!(
-                                "Backend '{}' does not support relation kind '{kind}'",
-                                caps.backend_kind
-                            ),
-                        ));
-                    }
+                    self.ctx
+                        .check_relation(kind)
+                        .map_err(|err| (idx, op.op_name(), err.to_string()))?;
                 }
                 PlanOp::Unlink { .. } => {
                     if !caps.unlink || self.ctx.backend.as_graph().is_none() {
@@ -211,7 +192,7 @@ impl<'a> PlanApplyService<'a> {
     /// Execute a raw v3.0 declarative plan JSON payload.
     pub fn execute(&self, raw_bytes: &[u8], opts: &PlanExecOpts) -> DomainResult<PlanOutput> {
         let checksum = Self::plan_checksum(raw_bytes);
-        let plan = Self::parse_plan(raw_bytes)?;
+        let mut plan = Self::parse_plan(raw_bytes)?;
         let (mut journal, resumed) = load_resume_journal(opts.resume_path.as_deref(), &checksum)?;
 
         if let Err((index, op_name, msg)) = Self::validate_ref_order(&plan) {
@@ -226,7 +207,18 @@ impl<'a> PlanApplyService<'a> {
             ));
         }
 
-        if let Err((index, op_name, msg)) = self.preflight_check(&plan, opts) {
+        // Prepare links once. Dry run, sequential writes, and the atomic batch
+        // all consume the same canonical operations checked by preflight.
+        let aliases = self
+            .ctx
+            .backend
+            .as_graph()
+            .map_or(&[][..], GraphPort::relation_aliases);
+        let preflight = plan
+            .resolve_link_inputs(raw_bytes, aliases)
+            .map_err(|(idx, msg)| (idx, "link", msg))
+            .and_then(|()| self.preflight_check(&plan, opts));
+        if let Err((index, op_name, msg)) = preflight {
             return Ok(preflight_failure_output(
                 &plan,
                 opts.dry_run,
@@ -1114,6 +1106,7 @@ mod unit_tests {
     use super::*;
     use crate::adapters::cache_fs::InMemoryMetadataCache;
     use chrono::Utc;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tempfile::TempDir;
 
@@ -1121,11 +1114,85 @@ mod unit_tests {
         caps: Capabilities,
         schema: ProjectSchema,
         fail_comment_once: AtomicBool,
+        writes: Mutex<Vec<ResolvedPlanOp>>,
     }
 
     impl Backend for PlanStubBackend {
         fn capabilities(&self) -> &Capabilities {
             &self.caps
+        }
+
+        fn as_graph(&self) -> Option<&dyn GraphPort> {
+            Some(self)
+        }
+
+        fn as_batch(&self) -> Option<&dyn BatchPort> {
+            self.caps.atomic_batch.then_some(self)
+        }
+    }
+
+    impl GraphPort for PlanStubBackend {
+        fn relation_aliases(&self) -> &[(&str, RelationKind)] {
+            &[
+                ("depends", RelationKind::BlockedBy),
+                ("required", RelationKind::Blocks),
+                ("ambiguous", RelationKind::Blocks),
+                ("AMBIGUOUS", RelationKind::BlockedBy),
+            ]
+        }
+
+        fn supports_custom_relations(&self) -> bool {
+            false
+        }
+
+        fn list_link_types(&self) -> DomainResult<Vec<LinkTypeDef>> {
+            unreachable!()
+        }
+
+        fn list_relations(&self, _: &str) -> DomainResult<Vec<Relation>> {
+            unreachable!()
+        }
+
+        fn add_relation(&self, from: &str, kind: &RelationKind, to: &str) -> DomainResult<()> {
+            assert!(!self.caps.atomic_batch);
+            self.writes.lock().unwrap().push(ResolvedPlanOp::Link {
+                from: from.to_owned(),
+                kind: kind.clone(),
+                to: to.to_owned(),
+            });
+            Ok(())
+        }
+
+        fn remove_relation(&self, _: &str, _: &str) -> DomainResult<()> {
+            unreachable!()
+        }
+    }
+
+    impl BatchPort for PlanStubBackend {
+        fn apply_atomic(&self, ops: &[ResolvedPlanOp]) -> DomainResult<Vec<PlanOpOutcome>> {
+            self.writes.lock().unwrap().extend_from_slice(ops);
+            Ok(ops
+                .iter()
+                .enumerate()
+                .map(|(index, op)| {
+                    let (name, status, ref_name) = match op {
+                        ResolvedPlanOp::CreateItem { ref_name, .. } => {
+                            ("create_item", PlanOpStatus::Created, ref_name.clone())
+                        }
+                        ResolvedPlanOp::Link { .. } => ("link", PlanOpStatus::Linked, None),
+                        _ => unreachable!(),
+                    };
+                    PlanOpOutcome {
+                        index,
+                        op: name.into(),
+                        status,
+                        key: Some("PROJ-1".into()),
+                        ref_name,
+                        error: None,
+                        warnings: vec![],
+                    }
+                })
+                .collect())
         }
     }
 
@@ -1161,6 +1228,14 @@ mod unit_tests {
             Ok(None)
         }
         fn create_item(&self, cmd: &CreateWorkItem) -> DomainResult<WorkItem> {
+            assert!(!self.caps.atomic_batch);
+            self.writes
+                .lock()
+                .unwrap()
+                .push(ResolvedPlanOp::CreateItem {
+                    ref_name: None,
+                    command: cmd.clone(),
+                });
             Ok(WorkItem {
                 id: "1".into(),
                 key: format!("{}-1", cmd.project_key),
@@ -1235,6 +1310,143 @@ mod unit_tests {
         }
     }
 
+    fn graph_backend(atomic_batch: bool) -> PlanStubBackend {
+        PlanStubBackend {
+            caps: Capabilities {
+                relation_kinds: BTreeSet::from([RelationKind::BlockedBy]),
+                atomic_batch,
+                ..Default::default()
+            },
+            schema: test_schema(),
+            writes: Mutex::default(),
+            fail_comment_once: AtomicBool::new(false),
+        }
+    }
+
+    #[test]
+    fn prepared_link_reaches_dry_run_sequential_and_atomic_paths_with_local_refs() {
+        let raw = br#"{"version":3,"operations":[
+            {"op":"create_item","project":"PROJ","title":"Test","ref":"task","kind":"Story"},
+            {"op":"link","from":"$task","to":"PROJ-2","kind":" DePeNdS "}
+        ]}"#;
+        for atomic in [false, true] {
+            let backend = graph_backend(atomic);
+            let cache = InMemoryMetadataCache::new("stub", "scope");
+            let ctx = AppContext::new(&backend, &cache, "stub", "https://stub.local", "scope");
+
+            let dry = ctx
+                .plan()
+                .execute(
+                    raw,
+                    &PlanExecOpts {
+                        dry_run: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(dry.success, "{dry:?}");
+            assert_eq!(dry.results[1].status, PlanOpStatus::Planned);
+            assert!(backend.writes.lock().unwrap().is_empty());
+
+            let result = ctx.plan().execute(raw, &PlanExecOpts::default()).unwrap();
+            assert!(result.success, "{result:?}");
+            assert_eq!(result.refs["task"], "PROJ-1");
+            let writes = backend.writes.lock().unwrap();
+            assert_eq!(writes.len(), 2);
+            let ResolvedPlanOp::CreateItem { command, ref_name } = &writes[0] else {
+                panic!()
+            };
+            assert_eq!(command.kind.as_deref(), Some("Story"));
+            if atomic {
+                assert_eq!(ref_name.as_deref(), Some("task"));
+            }
+            assert_eq!(
+                writes[1],
+                ResolvedPlanOp::Link {
+                    // Batch adapters receive the local reference alongside its defining create.
+                    from: if atomic { "$task" } else { "PROJ-1" }.into(),
+                    kind: RelationKind::BlockedBy,
+                    to: "PROJ-2".into(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn preflight_rejects_resolved_unsupported_and_ambiguous_names_before_writing() {
+        for atomic in [true, false] {
+            let backend = graph_backend(atomic);
+            let cache = InMemoryMetadataCache::new("stub", "scope");
+            let ctx = AppContext::new(&backend, &cache, "stub", "https://stub.local", "scope");
+            for (input, error) in [
+                ("required", "blocks"),
+                ("ambiguous", "Ambiguous"),
+                ("unknown", "unknown"),
+            ] {
+                let plan = serde_json::json!({"version":3,"operations":[
+                    {"op":"link","from":"A","to":"B","kind":"depends"},
+                    {"op":"link","from":"A","to":"C","kind":input},
+                ]});
+                let result = ctx
+                    .plan()
+                    .execute(plan.to_string().as_bytes(), &PlanExecOpts::default())
+                    .unwrap();
+                assert!(!result.success);
+                assert_eq!(result.results[0].index, 1);
+                assert!(
+                    result.results[0].error.as_ref().unwrap().contains(error),
+                    "{result:?}"
+                );
+                assert!(backend.writes.lock().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn resume_checksum_binds_the_original_alias_spelling() {
+        let backend = graph_backend(false);
+        let cache = InMemoryMetadataCache::new("stub", "scope");
+        let ctx = AppContext::new(&backend, &cache, "stub", "https://stub.local", "scope");
+        let dir = TempDir::new().unwrap();
+        let opts = PlanExecOpts {
+            resume_path: Some(dir.path().join("resume.json")),
+            ..Default::default()
+        };
+        let raw =
+            r#"{"version":3,"operations":[{"op":"link","from":"A","to":"B","kind":"depends"}]}"#;
+        assert!(ctx.plan().execute(raw.as_bytes(), &opts).unwrap().success);
+        assert!(ctx.plan().execute(raw.as_bytes(), &opts).unwrap().resumed);
+        let equivalent = raw.replace("depends", "blocked_by");
+        assert!(matches!(
+            ctx.plan().execute(equivalent.as_bytes(), &opts),
+            Err(DomainError::Conflict(_))
+        ));
+        assert_eq!(backend.writes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn invalid_link_inputs_are_rejected_before_any_mutation() {
+        let backend = graph_backend(false);
+        let cache = InMemoryMetadataCache::new("stub", "scope");
+        let ctx = AppContext::new(&backend, &cache, "stub", "https://stub.local", "scope");
+        for fields in [
+            r#""kind":"depends","kind":"blocked_by""#,
+            r#""kind":"depends","unknown":true"#,
+            r#""kind":"   ""#,
+            r#""kind":null"#,
+        ] {
+            let raw = format!(
+                r#"{{"version":3,"operations":[{{"op":"link","from":"A","to":"B",{fields}}}]}}"#
+            );
+            let result = ctx.plan().execute(raw.as_bytes(), &PlanExecOpts::default());
+            assert!(
+                matches!(result, Err(DomainError::InvalidInput(_))),
+                "{result:?}"
+            );
+        }
+        assert!(backend.writes.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn resume_journal_retry_after_failure_never_persists_failed_or_skipped_outcomes() {
         let dir = TempDir::new().unwrap();
@@ -1242,6 +1454,7 @@ mod unit_tests {
         let backend = PlanStubBackend {
             caps: Capabilities::default(),
             schema: test_schema(),
+            writes: Mutex::default(),
             fail_comment_once: AtomicBool::new(true),
         };
         let cache = InMemoryMetadataCache::new("stub", "scope");
@@ -1298,6 +1511,7 @@ mod unit_tests {
         let backend = PlanStubBackend {
             caps: Capabilities::default(),
             schema: test_schema(),
+            writes: Mutex::default(),
             fail_comment_once: AtomicBool::new(false),
         };
         let cache = InMemoryMetadataCache::new("stub", "scope");
