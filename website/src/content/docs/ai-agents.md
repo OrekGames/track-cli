@@ -24,6 +24,10 @@ track -o jsonl PROJ-123
 track -o jsonl i s "project: PROJ #Unresolved" --all
 ```
 
+For existing automation, see [upgrading scripts from Track 2](/track-cli/commands/#upgrading-scripts-from-track-2).
+In particular, use `key` and `title` for `issue get` and `issue search`, and keep
+`success` and `code` when projecting `issue inspect` results.
+
 ## Session briefing
 
 `track prime` is the cheapest way to make an agent accurate. It prints the
@@ -151,25 +155,21 @@ track i ix --query "project: PROJ #Unresolved" --all --include comments,links -o
 track i ix --ids - --include all -o jsonl < ids.txt
 ```
 
-Unlike a shell loop around `track issue get --full`, `inspect` handles multiple
-items in one invocation: `-o text` prints `---`-separated item detail blocks
-ending with `# inspected N (S ok, F failed)`, while `-o jsonl` streams one
-compact JSON object per item (`{"success": true, ...}` or
-`{"success": false, "key", "error", "code?"}`). Individual issue failures do
-not abort the run unless `--strict` is passed, so agents can report partial
-results without losing successful context. Requested include context is explicit
-via `--include comments,links,subtasks,history,all`; unsupported include
-capabilities are recorded in `warnings`, while real include fetch failures are
-per-issue errors.
+In `-o text`, inspect prints `---`-separated detail blocks ending with
+`# inspected N (S ok, F failed)`. With `-o jsonl`, check `success` on each
+line. A failed lookup carries `key`, `error` and `code`. With `--strict`,
+any failures cause exit 6 after all results are emitted. The
+`--include` flag adds comments, links, subtasks or history. Unsupported
+sections appear in `warnings`. Fetch failures become per-item errors.
 
 ### Plan files (`track apply`)
 
-For larger changes, `track apply` runs a JSON plan file of issue operations:
-create, update, comment, link, and delete (which also needs `--allow-delete`).
-`--dry-run` checks the whole plan without changing anything, and `--resume`
-keeps progress in a state file so a run that stopped part way can continue. See
-the [agent guide](https://github.com/OrekGames/track-cli/blob/main/docs/agent_guide.md)
-for the plan format and examples.
+Use `track apply` for a version 3 JSON plan of creates, patches, transitions,
+comments, links, unlinks and deletes. Real deletes also require
+`--allow-delete`. Check the plan with `--dry-run` and use `--resume` to keep
+a journal. Track 3 rejects version 1 plans and journals. [Reconcile partial
+writes before migrating](/track-cli/commands/#migrating-apply-plans) to avoid
+duplicate creates. Run `track guide apply` for the schema and examples.
 
 ## Avoiding shell-escaping problems
 

@@ -93,3 +93,35 @@ track -o jsonl i g PROJ-1 --select 'key,attributes."Story Points".value'
 - Array selections return `null` for non-matching elements, and fail with `select_no_match` if no element matches.
 - A selection matching nothing on a read command exits 5 (`select_no_match`). After a write command it warns on stderr, prints the full JSONL result, and exits 0.
 - Text output (`-o text`) rejects `--select`.
+
+## Upgrading Track 2 scripts
+
+Use `-o jsonl` for all projections. Update both `--select` and the consuming
+code. Flag aliases such as `--summary` still work on writes, but JSON paths
+use the new names.
+
+| Output | Track 2 | Track 3 |
+| --- | --- | --- |
+| Get, search, single create or update | `id_readable,summary,description` | `key,title,body` |
+| Project and priority | `project.short_name,fields.Priority` | `project.key,priority.name` |
+| Full get | `issue.id_readable,issue.summary,links,comments` | `item.key,item.title,relations,comments.items` |
+| Inspect summary | `issues.id_readable,errors.id` | Project each line with `success,key,title,code` |
+| Batch update | `results.id_readable` | `items.key,errors.key` |
+| Link | `source,linkType,target` | `from,kind,to` |
+
+A Track 2 search with `-o json` returned an array. Read JSONL search results
+one line at a time. Track 2's `inspect -o jsonl` emitted one summary unless
+`--jsonl` was set. Drop that flag. Track 3 streams per-item results with
+`-o jsonl`. With `--select success,key,title,code`, inspecting `LAB-1,LAB-404`
+on Linear can yield these two lines.
+
+```jsonl
+{"key":"LAB-1","success":true,"title":"QA"}
+{"code":"item_not_found","key":"LAB-404","success":false}
+```
+
+Check stdout for item failures even when exit status is 0. With `--strict`
+this example exits 6 after both lines and reports `error.code` as
+`partial_failure` on stderr. A direct get of the missing issue exits 3 with
+`error.code` set to `item_not_found` (formerly `issue_not_found`). Keep text
+warnings on stderr separate from JSONL results.

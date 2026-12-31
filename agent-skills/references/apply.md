@@ -8,9 +8,7 @@ Read when a task needs several ordered, dependent writes: `track apply plan.json
 
 ```bash
 track apply plan.json --dry-run
-track apply plan.json --validate --resume /tmp/track-apply-state.json
-track -o jsonl apply plan.json
-track apply delete-plan.json --allow-delete
+track -o jsonl apply plan.json --validate --resume plan.journal.json
 ```
 
 ## Key Rules
@@ -122,4 +120,35 @@ track apply delete-plan.json --allow-delete
 
 Valid `status` values (`PlanOpStatus`): `created`, `reused`, `updated`, `transitioned`, `commented`, `linked`, `unlinked`, `deleted`, `planned`, `skipped`, `failed`.
 
-Results use `key` (not `issue`). Sequential execution stops on the first failed operation; re-running with `--resume <path>` skips completed operations when `plan_checksum` matches.
+Sequential execution stops on the first failure. Retrying with the same
+`--resume <path>` and matching plan checksum skips completed operations.
+
+## Upgrading from Track 2
+
+Track 2 reads version 1 plans. For example, this Linear plan makes `LAB-2` block `LAB-1`.
+
+```json
+{"version":1,"operations":[{"op":"link","source":"LAB-1","type":"depends","target":"LAB-2"}]}
+```
+
+The equivalent version 3 plan uses a canonical direction.
+
+```json
+{"version":3,"operations":[{"op":"link","from":"LAB-1","kind":"blocked_by","to":"LAB-2"}]}
+```
+
+For the reverse direction use `blocks` (Linear's legacy `required`). Convert
+`create_issue` to `create_item` and `summary` to `title`. For `update_issue`,
+use `patch_item` for field changes and `transition_item` for status changes.
+Convert `issue` references to `item`. Result entries now identify items with
+`key`, and dry-run operations report status `planned` instead of `dry_run`.
+
+**Check partial writes first.** Compare Track 2's resume file and results with
+the server, including the last attempted operation. Finish with Track 2, the
+unchanged plan and original resume file if safe. Otherwise migrate only
+outstanding work, substituting real keys for refs to finished creates.
+Replaying completed creates can produce duplicates.
+
+Track 3 rejects version 1 plans and journals. Changing the version field
+alone cannot convert either file. Dry-run the converted plan and use a fresh
+`--resume` path. Keep that file and the exact plan bytes for retries.

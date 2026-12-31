@@ -1015,7 +1015,13 @@ pub enum IssueCommands {
     Link {
         source: String,
         target: String,
-        /// Relation kind: relates_to (relates), blocks (depends), duplicates, parent_of (parent), child_of (subtask), or custom
+        /// Use blocks if SOURCE blocks TARGET or blocked_by if TARGET blocks SOURCE.
+        ///
+        /// Other kinds include relates_to, duplicates, duplicated_by, parent_of,
+        /// child_of and custom names where supported.
+        ///
+        /// Legacy aliases vary by backend. On Linear, depends means blocked_by
+        /// and required means blocks.
         #[arg(long = "type", short = 't', default_value = "relates_to")]
         link_type: String,
     },

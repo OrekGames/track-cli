@@ -14,7 +14,7 @@ Read for less common work item operations: structured search, multi-line text, `
 | Search (structured) | `track i s --stage todo` | `track -b j i s --stage todo` | `track -b gh i s --stage todo` | `track -b gl i s --stage todo` | `track -b lin i s --stage todo` |
 | Search (native) | `track i s "project: PROJ #Unresolved"` | `track -b j i s "project = PROJ"` | `track -b gh i s "is:open"` | `track -b gl i s "state=opened"` | `track -b lin i s "project: ORE #Unresolved"` |
 | Comment | `track i cmt PROJ-123 -m "Text"` | `track -b j i cmt PROJ-123 -m "Text"` | `track -b gh i cmt 42 -m "Text"` | `track -b gl i cmt 42 -m "Text"` | `track -b lin i cmt ORE-123 -m "Text"` |
-| Link | `track i link PROJ-1 PROJ-2` | `track -b j i link PROJ-1 PROJ-2` | `parent_of` only | `track -b gl i link 1 2` | `track -b lin i link ORE-1 ORE-2` |
+| Link | `track i link PROJ-1 PROJ-2` | `track -b j i link PROJ-1 PROJ-2` | `parent_of` / `child_of` | `track -b gl i link 1 2` | `track -b lin i link ORE-1 ORE-2` |
 | Unlink | `track i ul PROJ-1 <rel-id>` | `track -b j i ul PROJ-1 <rel-id>` | Not supported | `track -b gl i ul 42 <rel-id>` | `track -b lin i ul ORE-1 <rel-id>` |
 | Start / Done | `track i start PROJ-123` / `done` | same | same (reopen/close) | same (reopen/close) | same |
 | History | `track i history PROJ-123` | `track -b j i history PROJ-123 --field status --since 7d` | `track -b gh i history 42` | `track -b gl i history 42` | `track -b lin i history ORE-123` |
@@ -32,6 +32,22 @@ Read for less common work item operations: structured search, multi-line text, `
 - `--expected-version <TOKEN>` (optimistic concurrency check on update where supported)
 
 Passing `""` clears `--kind`, `--milestone`, `--priority`, `--parent`, or `--assignee` (also `"0"` for assignee).
+
+## Link direction
+
+Read `track issue link SOURCE TARGET -t KIND` as “SOURCE KIND TARGET”. The
+same order applies to `from`, `kind`, `to` in a version 3 `link` operation.
+Use canonical kinds for new scripts. The following alternatives show Linear's
+default directions for `LAB-1` as source and `LAB-2` as target.
+
+| Canonical kind | Legacy Linear alias | Result |
+| --- | --- | --- |
+| `blocks` | `required` | LAB-1 blocks LAB-2 |
+| `blocked_by` | `depends`, `depend`, `dep` | LAB-2 blocks LAB-1 |
+
+Other services can interpret the legacy aliases differently. Use `parent_of`
+if the source is the parent or `child_of` if the target is the parent. GitHub
+supports both through sub-issues. See `track guide apply` for plan migration.
 
 ## Transition-Before-Patch Ordering
 

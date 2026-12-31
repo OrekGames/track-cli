@@ -84,80 +84,53 @@ track config backend linear
 
 ### Link type mappings
 
-`track issue link` accepts a small set of canonical link names, so the same
-names work with every service that supports issue links:
+Use the same canonical kind with `issue link -t` and the `kind` field of
+a version 3 `link` operation. The first item is the source (`from`), the
+second the target (`to`). With `blocks`, the source blocks the target.
+With `blocked_by`, the target blocks the source. Prefer these names over
+legacy aliases such as `depends` and `required`, whose meanings vary by
+service. On Linear they mean `blocked_by` and `blocks` respectively.
 
-`relates`, `depends`, `required`, `duplicates`, `duplicated-by`, `subtask`, and
-`parent`.
-
-`track` then translates each name into the link type the service's API expects.
-This matters when the admins of your project management or issue tracking tool
-rename issue link types, add custom relationship names, or use different words
-for the same workflow. For example, one Jira instance might call a dependency
-link `Blocks`, while another calls it `Requires`.
-
-`subtask` and `parent` use the service's own parent/subtask API where it has
-one. Link type mappings apply to the other link types: `relates`, `depends`,
-`required`, `duplicates`, `duplicated-by`, and any custom type name you pass with
-`-t`. GitHub supports only `subtask` and `parent` (as sub-issues) and has no
-other issue links, so it has no column below.
+`parent_of` and `child_of` use each service's hierarchy features. GitHub
+supports these two kinds through sub-issues and has no general link types.
 
 #### Defaults
 
-| CLI link type | YouTrack | Jira | GitLab | Linear |
+An API may use the same name for both directions. Track chooses the correct
+order for the two items. For example, Linear stores `blocked_by` as a
+`blocks` link with the target first.
+
+| Canonical kind | YouTrack | Jira | GitLab | Linear |
 | --- | --- | --- | --- | --- |
-| `relates` | `Relates` | `Relates` | `relates_to` | `related` |
-| `depends` | `Depend` | `Blocks` | `blocks` | `blocks` |
-| `required` | `Depend` | `Blocks` | `is_blocked_by` | `blocks` |
+| `relates_to` | `Relates` | `Relates` | `relates_to` | `related` |
+| `blocks` | `Depend` | `Blocks` | `blocks` | `blocks` |
+| `blocked_by` | `Depend` | `Blocks` | `is_blocked_by` | `blocks` |
 | `duplicates` | `Duplicate` | `Duplicate` | `relates_to` | `duplicate` |
-| `duplicated-by` | `Duplicate` | `Duplicate` | `relates_to` | `duplicate` |
+| `duplicated_by` | `Duplicate` | `Duplicate` | `relates_to` | `duplicate` |
 
 #### Override mappings
 
-To change a mapping, add a `link_mappings` table under that service's name to
-`.track.toml`, such as `[jira.link_mappings]`. Keys are the CLI link type names
-you want to use; values are the names the service itself uses.
+To map a canonical or custom name, add `link_mappings` under the service's
+name in `.track.toml`. Use the CLI name as the key and a native type
+supported by your service as the value. For example, a team can refer
+to Linear's `similar` type as `design-related`.
 
 ```toml
-[jira.link_mappings]
-depends = "Requires"
-required = "Requires"
-duplicates = "Cloners"
-
-[youtrack.link_mappings]
-depends = "Is required for"
-
-[gitlab.link_mappings]
-duplicates = "blocks"
-
-[linear.link_mappings]
-relates = "similar"
-```
-
-With that config, scripts and interactive use keep the same command shape:
-
-```bash
-track -b j  i link PROJ-10 PROJ-11 -t depends
-track -b yt i link PROJ-10 PROJ-11 -t depends
-track -b gl i link 42 43 -t duplicates
-track -b lin i link ORE-10 ORE-11 -t relates
-```
-
-You can also create local aliases for custom relationship names. Unrecognized
-types are passed through by default, but a mapping lets your team expose a stable
-CLI vocabulary even if the service's own name for the link type is awkward:
-
-```toml
-[jira.link_mappings]
-qa-blocker = "Blocks"
-
 [linear.link_mappings]
 design-related = "similar"
 ```
 
 ```bash
-track -b j   i link PROJ-20 PROJ-21 -t qa-blocker
-track -b lin i link ORE-20 ORE-21 -t design-related
+track -b lin i link LAB-1 LAB-2 -t design-related
+```
+
+If a Jira administrator has renamed the native `Blocks` type to `Requires`,
+map both canonical directions to the new type name.
+
+```toml
+[jira.link_mappings]
+blocks = "Requires"
+blocked_by = "Requires"
 ```
 
 ## Workflow packs

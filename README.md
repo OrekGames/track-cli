@@ -230,7 +230,8 @@ token = "your-api-token"
 
 # Optional: override link type name mappings per backend
 # [jira.link_mappings]
-# depends = "Requires"
+# blocks = "Requires"
+# blocked_by = "Requires"
 ```
 
 With this setup, you can use the default backend (YouTrack) or switch to another backend:
@@ -512,10 +513,10 @@ label-change history is not yet included.)
 ### Links
 
 ```bash
-track issue link PROJ-1 PROJ-2              # Relates (default)
-track issue link PROJ-1 PROJ-2 -t depends   # Depends on
-track issue link PROJ-1 PROJ-2 -t subtask   # Subtask
-track issue link PROJ-1 PROJ-2 -t clones    # Custom/admin-defined type
+track issue link PROJ-1 PROJ-2                # Relates (default)
+track issue link PROJ-1 PROJ-2 -t blocked_by  # PROJ-2 blocks PROJ-1
+track issue link PROJ-1 PROJ-2 -t child_of    # PROJ-2 is the parent
+track issue link PROJ-1 PROJ-2 -t clones      # Custom/admin-defined type
 
 # Unlink (remove a link by its ID — get link IDs from `track i g PROJ-1 --full`)
 track issue unlink PROJ-1 "142-3t/PROJ-2"   # YouTrack (composite ID)
@@ -524,35 +525,24 @@ track -b gl issue unlink 42 789              # GitLab (numeric link ID)
 track -b lin issue unlink ORE-1 <link-id>    # Linear (relation ID or linear-parent/child ID)
 ```
 
-**Built-in link types**: `relates`, `depends`, `required`, `duplicates`, `duplicated-by`, `subtask`, `parent`
+Read the relation from the first item to the second. Use `blocks` when the first
+item blocks the second and `blocked_by` when the second blocks the first. Other
+canonical kinds are `relates_to` (default), `duplicates`, `duplicated_by`,
+`parent_of` and `child_of`. GitHub supports only the two hierarchy kinds.
 
-Unrecognized type names are passed through to the backend as-is, so admin-defined link types (e.g., `clones`, `causes`) work without CLI changes.
+Use canonical kinds in scripts and `track apply` plans. Legacy aliases vary by
+backend. On Linear, `depends` means `blocked_by` and `required` means `blocks`.
 
 #### Custom Link Type Mappings
 
-Each backend maps canonical link type names (like `depends`) to its native name (e.g., `"Blocks"` on Jira, `"Depend"` on YouTrack). You can override these mappings in your config file:
+Use `link_mappings` in your config file to map a custom name to a native link
+type where the service supports it. For example, this lets a Linear user pass
+`-t design-related` for a `similar` link.
 
 ```toml
-# Override Jira's default mapping for "depends" (default: "Blocks")
-[jira.link_mappings]
-depends = "Requires"
-duplicates = "Cloners"
-
-# Override YouTrack's default mapping
-[youtrack.link_mappings]
-depends = "Is required for"
-
-# Override GitLab's default mapping
-[gitlab.link_mappings]
-depends = "is_blocked_by"
-
-# Override Linear's default mapping
 [linear.link_mappings]
-relates = "similar"
+design-related = "similar"
 ```
-
-This is useful when your instance has custom or renamed link types.
-
 
 ### Projects
 
@@ -993,21 +983,84 @@ Per-issue failures in batch results (`issue update A,B`, `issue inspect`) carry 
 
 ## Upgrading to 3.0
 
-3.0 unifies output around two strict formats (`-o text` compact plain text by default and `-o jsonl` compact JSON Lines) and builds on the 2.0 exit-code and error contracts:
+**Check for unfinished `track apply` runs before upgrading.** Keep the v2 binary,
+plan and resume file until you have [reconciled any partial writes](#migrating-apply-plans).
 
-| Change | Before | Now | If you depended on it |
-|--------|--------|-----|-----------------------|
-| Output formats | Four output modes plus ANSI color toggle | `text` (default compact plain text) and `jsonl` (1 JSON object per line) | Use `-o text` (or omit `-o`) for text and `-o jsonl` (optionally piped to `jq`) for JSON |
-| `issue inspect` JSON | Pretty JSON summary or separate streaming flag | `-o jsonl` always streams 1 JSON object per item (`{"success": bool, ...}`) | Pass `-o jsonl` directly to `track issue inspect` |
-| Exit codes | `1` for every failure (1.x) | `1`-`7` by kind (see [Errors](#errors)) | Test for non-zero, or for the specific code |
-| Errors in JSONL mode | Plain text on stderr (1.x) | One JSON object on stderr | Pass `--error-format text`, or set `TRACK_ERROR_FORMAT=text` |
+### Updating scripts
 
-Additional notes:
+Use `-o jsonl` or `TRACK_OUTPUT=jsonl` for scripts. Track 3 supports compact
+plain `text` (default) and `jsonl`. Remove `--color` and replace `agent` with
+`text`. If you used `-o json` for a search, read one object per line instead of
+a JSON array. An empty search produces zero lines.
 
-- Field validation is on by default; `--no-validate` sends fields verbatim.
-- `issue start` / `complete` fail before writing when the default state does not exist in the
-  project, and list the states that do.
-- The cache lives in `.tracker-cache/<backend>/{snapshot.json, runtime.json}` (`version: 4`, 2-file flat JSON layout).
+| Command with `-o jsonl` | Track 2 | Track 3 |
+| --- | --- | --- |
+| `issue get`, single `create` or `update` | One issue with `id_readable`, `summary`, `description` | One work item with `key`, `title`, `body` |
+| `issue get --full` | One object with `issue`, `links`, `comments` | One object with `item`, `relations`, `comments.items`, `comments.capped` |
+| `issue search` | One issue per line | One work item per line |
+| `issue inspect` | One summary with `issues` and `errors`. The separate `--jsonl` flag streamed results. | One line per item with `success` and either work item fields or `key`, `code`, `error`. Drop `--jsonl`. |
+| Batch `issue update` | One summary with `results` | One summary with `items` and `errors` |
+| `issue link` | One result with `source`, `linkType`, `target` | One result with `from`, `kind`, `to` |
+
+Update `--select` paths as well as your parser. Use `key` for subsequent
+commands and treat `id` as opaque. The first command reads a Linear issue
+with Track 2 and the second reads the same issue with Track 3.
+
+```console
+$ track -b lin -o jsonl issue get LAB-1 --select id_readable,summary,fields.Priority
+{"fields":{"Priority":"High"},"id_readable":"LAB-1","summary":"QA"}
+$ track -b lin -o jsonl issue get LAB-1 --select key,title,priority.name
+{"key":"LAB-1","priority":{"name":"High"},"title":"QA"}
+```
+
+For `--full`, select `item.key,item.title`. For non-core fields, use
+`attributes.<name>.value`. A read that matches no paths exits 5. After a
+successful write, a complete miss prints the full result and warns on stderr.
+Avoid retrying that write.
+
+Keep stderr separate. In JSONL mode command errors default to a JSON object on
+stderr with `error.code`. A missing Linear issue still exits 3, with
+`item_not_found` replacing `issue_not_found`. Inspect reports per-item errors
+on stdout. With `--strict`, a partial inspection now exits 6 (`partial_failure`)
+after all results. Track 2 exited 1. See [Errors](#errors) and `track guide json`.
+
+### Migrating apply plans
+
+Compare the recorded results and refs with the server, including the last
+attempted write. If safe, finish with Track 2, the unchanged plan and its
+original `--resume` file. Otherwise convert only the remaining operations.
+Replace references to completed creates with their actual keys.
+Replaying a create can duplicate an item.
+
+These two plans are alternatives for a fresh Linear run. Both create a
+prerequisite that blocks `LAB-1`. Track 2 accepts this version 1 plan.
+
+```json
+{"version":1,"operations":[
+  {"op":"create_issue","ref":"prep","project":"LAB","summary":"Prepare"},
+  {"op":"link","source":"LAB-1","type":"depends","target":"$prep"}
+]}
+```
+
+Track 3 requires version 3 and uses the explicit direction `blocked_by`.
+
+```json
+{"version":3,"operations":[
+  {"op":"create_item","ref":"prep","project":"LAB","title":"Prepare"},
+  {"op":"link","from":"LAB-1","kind":"blocked_by","to":"$prep"}
+]}
+```
+
+Changing only `version` cannot migrate the operations or journal. Track 3
+rejects version 1 plans and resume files. Check the converted plan with
+`track -b lin apply plan.json --dry-run`, then use a **new** `--resume` path
+for its first run. See `track guide apply` for the operation and result fields.
+
+### Validation and cache
+
+Field validation stays on by default. If `issue start` or `issue complete` cannot
+resolve a default, specify the project status with `--status`. Track 3 stores
+cache version 4 in `.tracker-cache/<backend>/snapshot.json` and `runtime.json`.
 
 ## Backend-Specific Notes
 
@@ -1032,7 +1085,7 @@ Additional notes:
 - **Labels**: Map to `labels` with color support
 - **No Issue Deletion**: GitHub does not support deleting issues (close them instead)
 - **Subtasks**: Supported via the sub-issues API (`--parent`, `issue link -t parent_of`)
-- **No General Issue Links**: Only `parent_of` sub-issues; reference other issues via `#number` in comments
+- **No General Issue Links**: GitHub supports `parent_of` and `child_of` for sub-issues. Reference other issues via `#number` in comments
 - **Wiki**: Synced via the system `git` binary with scoped header auth (`GIT_CONFIG_COUNT`)
 - **Pull Requests**: Automatically filtered out from issue lists
 

@@ -370,7 +370,7 @@ track -b gh i link 42 43 -t subtask</code></pre>
   <aside class="backend-command-panel" aria-label="GitLab examples">
     <pre><code>track -b gl i g 42 --full
 track -b gl i s "state=opened" --all
-track -b gl i link 42 43 -t depends</code></pre>
+track -b gl i link 42 43 -t blocks</code></pre>
   </aside>
 </section>
 
@@ -406,7 +406,7 @@ track -b gl i link 42 43 -t depends</code></pre>
       </div>
       <div>
         <h3>Links</h3>
-        <p>Parent-child uses Linear parent IDs. Relation links support <code>related</code>, <code>blocks</code>, <code>duplicate</code>, and <code>similar</code>.</p>
+        <p>Use <code>parent_of</code> or <code>child_of</code> for the hierarchy. For dependencies, Linear's legacy <code>depends</code> means <code>blocked_by</code>, and <code>required</code> means <code>blocks</code>. Use the canonical directions in scripts and plans.</p>
       </div>
     </div>
   </div>

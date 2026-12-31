@@ -13,6 +13,36 @@ variable. Both take `youtrack`, `jira`, `github`, `gitlab` or `linear`. The flag
 also takes the short forms `yt`, `j`, `gh`, `gl` and `lin`, for example
 `-b gh`; the environment variable and the config key do not.
 
+## Upgrading scripts from Track 2
+
+Track 3 offers compact `text` and `jsonl`. Remove `--color`, replace `agent`
+with `text` and migrate `-o json` to `-o jsonl`. Update `--select` and the code
+that reads stdout. The first command reads a Linear issue with Track 2 and
+the second reads the same issue with Track 3.
+
+```text
+$ track -b lin -o jsonl issue get LAB-1 --select id_readable,summary,fields.Priority
+{"fields":{"Priority":"High"},"id_readable":"LAB-1","summary":"QA"}
+$ track -b lin -o jsonl issue get LAB-1 --select key,title,priority.name
+{"key":"LAB-1","priority":{"name":"High"},"title":"QA"}
+```
+
+- Use `key` and `title` on get, search, single create and single update.
+  For `get --full`, change `issue.id_readable` to `item.key`, `issue.summary`
+  to `item.title`, `links` to `relations` and `comments` to `comments.items`.
+- Read search results one object per line, with zero lines for an empty
+  search. Drop the separate `inspect --jsonl` flag. In Track 3, `inspect -o jsonl`
+  streams one result per item in place of Track 2's single summary.
+- Batch updates still emit one line. Use `items` and `errors` in place of
+  `results`. Link results now use `from`, `kind` and `to`.
+- Keep stderr separate. A missing Linear issue exits 3 on get with
+  `error.code` set to `item_not_found`, formerly `issue_not_found`.
+  Inspect reports per-item errors on stdout. With `--strict`, a partial
+  inspection exits 6 after the last result. Track 2 exited 1.
+
+Before moving an unfinished `track apply` run, [check its resume file and
+outstanding operations](/track-cli/commands/#migrating-apply-plans).
+
 ## Issue shortcuts
 
 ```bash
@@ -159,10 +189,10 @@ events, populate `from` only for `status`.
 ## Links
 
 ```bash
-track issue link PROJ-1 PROJ-2              # Relates (default)
-track issue link PROJ-1 PROJ-2 -t depends   # Depends on
-track issue link PROJ-1 PROJ-2 -t subtask   # Subtask
-track issue link PROJ-1 PROJ-2 -t clones    # Custom/admin-defined type
+track issue link PROJ-1 PROJ-2                # Relates (default)
+track issue link PROJ-1 PROJ-2 -t blocked_by  # PROJ-2 blocks PROJ-1
+track issue link PROJ-1 PROJ-2 -t child_of    # PROJ-2 is the parent
+track issue link PROJ-1 PROJ-2 -t clones      # Custom/admin-defined type
 
 # Unlink (remove a link by its ID — get link IDs from `track i g PROJ-1 --full`)
 track issue unlink PROJ-1 "142-3t/PROJ-2"   # YouTrack (composite ID)
@@ -170,31 +200,41 @@ track -b j  issue unlink PROJ-1 12345        # Jira (numeric link ID)
 track -b gl issue unlink 42 789              # GitLab (numeric link ID)
 ```
 
-**Built-in link types:** `relates`, `depends`, `required`, `duplicates`,
-`duplicated-by`, `subtask`, `parent`. Unrecognized type names are passed
-to the service as-is, so link types your administrator has defined work
-without any change to `track`. GitHub has no general issue links: there only
-`subtask` and `parent` work, through GitHub sub-issues.
+With `-t blocks`, the first item blocks the second. With `-t blocked_by`,
+the second blocks the first. Other canonical kinds are `relates_to` (default),
+`duplicates`, `duplicated_by`, `parent_of` and `child_of`. GitHub supports
+only `parent_of` and `child_of` through sub-issues.
 
-### Custom link type mappings
+Use canonical kinds in shared scripts. Legacy aliases vary by service.
+On Linear, `depends` means `blocked_by` and `required` means `blocks`.
+See [link type mappings](/track-cli/configuration/#link-type-mappings)
+to configure custom names.
 
-`track` translates its built-in link types into each service's own names (for
-example `"Blocks"` on Jira). Override these mappings in your config:
+## Migrating apply plans
 
-```toml
-[jira.link_mappings]
-depends = "Requires"
-duplicates = "Cloners"
+Track 2 takes version 1 plans. For a partially completed run, compare the
+resume file and results with the server, including the last attempted write.
+Finish with Track 2, the original plan and its `--resume` file if safe.
+Otherwise convert only unfinished operations and replace refs to completed
+creates with the actual keys. Replaying a create can duplicate an item.
 
-[youtrack.link_mappings]
-depends = "Is required for"
+For a fresh Linear run, this version 1 plan makes `LAB-2` block `LAB-1`.
 
-[gitlab.link_mappings]
-depends = "is_blocked_by"
-
-[linear.link_mappings]
-relates = "similar"
+```json
+{"version":1,"operations":[{"op":"link","source":"LAB-1","type":"depends","target":"LAB-2"}]}
 ```
+
+The equivalent Track 3 plan uses the canonical `blocked_by` direction.
+
+```json
+{"version":3,"operations":[{"op":"link","from":"LAB-1","kind":"blocked_by","to":"LAB-2"}]}
+```
+
+Track 3 rejects version 1 plans and journals. Editing the version number
+alone cannot convert either. Check the new plan with
+`track -b lin apply plan.json --dry-run`. Start with a fresh `--resume` path
+and keep the file and exact plan bytes for retries. Run `track guide apply`
+for all operations and result fields.
 
 ## Projects
 
