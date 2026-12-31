@@ -59,6 +59,68 @@ fn cli(dir: &Path, server: &MockHttp) -> assert_cmd::Command {
 }
 
 #[test]
+fn native_issue_ids_use_the_owning_project_for_direct_and_planned_edits() {
+    let dir = temp_dir();
+    for plan in [false, true] {
+        for (priority, preview, accepted) in [
+            ("Major", true, true),
+            ("Unknown", false, false),
+            ("Major", false, true),
+        ] {
+            let server = MockHttp::start(24, |req| {
+                if req.path() == "/api/issues/2-7" {
+                    let mut item = issue("Backlog");
+                    if req.method == "POST" {
+                        item["customFields"][3]["value"]["name"] = json!("Major");
+                    }
+                    return Response::ok(item.to_string());
+                }
+                fixture(req)
+            });
+            let mut cmd = cli(&dir, &server);
+            if plan {
+                cmd.args(["apply", "-", "--validate"]).write_stdin(
+                    json!({
+                        "version":3, "defaults":{"project":"OTHER"},
+                        "operations":[{"op":"patch_item","item":"2-7","priority":priority}]
+                    })
+                    .to_string(),
+                );
+            } else {
+                cmd.args(["i", "u", "2-7", "--priority", priority, "--validate"]);
+            }
+            if preview {
+                cmd.arg("--dry-run");
+            }
+            if accepted {
+                cmd.assert().success();
+            } else {
+                let output = cmd.assert().failure().get_output().clone();
+                let error = [output.stdout, output.stderr].concat();
+                assert!(String::from_utf8_lossy(&error).contains("Unknown"));
+            }
+            let requests = server.requests();
+            assert!(
+                requests
+                    .iter()
+                    .any(|r| r.path() == "/api/admin/projects/0-5/customFields")
+            );
+            let writes: Vec<_> = requests.iter().filter(|r| r.method != "GET").collect();
+            if preview || !accepted {
+                assert!(writes.is_empty());
+            } else {
+                assert_eq!(writes.len(), 1);
+                assert_eq!(writes[0].path(), "/api/issues/2-7");
+                assert_eq!(
+                    writes[0].body_json()["customFields"][0]["value"]["name"],
+                    priority
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn defaulted_fields_are_optional_but_empty_defaults_still_require_input() {
     let dir = temp_dir();
     for (defaults, expected) in [(json!([{"id":"3-4"}]), 0), (json!([]), 5), (Value::Null, 5)] {

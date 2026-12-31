@@ -184,10 +184,9 @@ impl<'a> SchemaLookup<'a> {
         Ok((fresh, fresh_value, fresh_report))
     }
 
-    /// Resolve a plan-local project hint before considering the key or a default.
-    /// Project-independent trackers accept an empty schema key. Otherwise an
-    /// opaque identifier needs a read, so it gets the same validation as any
-    /// other issue. Never let a failed lookup silently disable validation.
+    /// A plan-local hint or a readable key identifies the owning project.
+    /// A default is only sufficient when the schema is project-independent.
+    /// Otherwise read the item, even when a different project is configured.
     pub(crate) fn resolve_target_schema_key(
         &self,
         item_key: &str,
@@ -200,9 +199,6 @@ impl<'a> SchemaLookup<'a> {
         if let Some(derived) = Self::derive_project_key(item_key) {
             return Ok(derived);
         }
-        if let Some(default) = default_project {
-            return Ok(default.to_owned());
-        }
         if let Some(project) = self
             .memo
             .item_projects
@@ -212,8 +208,9 @@ impl<'a> SchemaLookup<'a> {
         {
             return Ok(project.clone());
         }
-        if self.schema("").is_ok_and(|s| s.is_project_independent) {
-            return Ok(String::new());
+        let scope = default_project.unwrap_or_default();
+        if self.schema(scope).is_ok_and(|s| s.is_project_independent) {
+            return Ok(scope.to_owned());
         }
         let project = self.backend.get_item(item_key)?.project.key;
         if project.trim().is_empty() {
@@ -296,7 +293,8 @@ impl<'a> SchemaLookup<'a> {
     }
 
     /// Derive a project key from a work item key (`"PROJ-123"` -> `"PROJ"`,
-    /// `"owner/repo#42"` -> `"owner/repo"`). Excludes 36-char hex UUIDs.
+    /// `"owner/repo#42"` -> `"owner/repo"`). UUIDs and purely numeric ID
+    /// pairs are ambiguous. Neither identifies a readable project prefix.
     pub fn derive_project_key(item_key: &str) -> Option<String> {
         let trimmed = item_key.trim();
         if is_uuid(trimmed) {
@@ -310,7 +308,7 @@ impl<'a> SchemaLookup<'a> {
             return Some(repo.to_string());
         }
         if let Some((prefix, suffix)) = trimmed.rsplit_once('-')
-            && !prefix.is_empty()
+            && prefix.chars().any(|c| !c.is_ascii_digit())
             && suffix.chars().all(|c| c.is_ascii_digit())
             && !suffix.is_empty()
         {
@@ -1133,6 +1131,11 @@ mod tests {
             None
         );
         assert_eq!(SchemaLookup::derive_project_key("not-a-key"), None);
+        assert_eq!(SchemaLookup::derive_project_key("2-47"), None);
+        assert_eq!(
+            SchemaLookup::derive_project_key("A2-47").as_deref(),
+            Some("A2")
+        );
     }
 
     #[test]

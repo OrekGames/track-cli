@@ -75,10 +75,11 @@ original name and the same normalized stage in either project.
   edits, selecting a default status and merging workflow packs, cached server
   templates and defaults in that order. Keep the same rules across entry points.
 
-For a project-scoped write, the service considers plan-local project hints, the
-issue key, and the configured default. When an unfamiliar key has no scope and
-no project-independent schema applies, Track reads the issue to obtain its
-project. A failed lookup stops the write. Before turning a named assignment
+For a project-scoped write, the service uses a plan-local hint or the project
+in a readable issue key. For an opaque ID, including a pair of numbers,
+Track reads the issue to obtain its project. Only a project-independent schema
+can rely on the configured default in this case. A failed lookup stops the write.
+Before turning a named assignment
 into a transition, the service confirms the field role against the current
 project schema once per command.
 
