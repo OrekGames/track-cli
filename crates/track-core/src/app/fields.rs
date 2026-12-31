@@ -31,7 +31,9 @@ impl WorkItemService<'_> {
     ) -> DomainResult<bool> {
         let lookup = self.ctx.lookup();
         match scope {
-            FieldTarget::Project(project) => Ok(matches(lookup.schema(project)?.as_ref())),
+            FieldTarget::Project(project) => {
+                Ok(matches(lookup.schema_for_field_roles(project)?.as_ref()))
+            }
             FieldTarget::Items(ids) => {
                 let mut answer = None;
                 for id in *ids {
@@ -40,7 +42,7 @@ impl WorkItemService<'_> {
                         None,
                         self.ctx.default_project.as_deref(),
                     )?;
-                    let value = matches(lookup.schema(&project)?.as_ref());
+                    let value = matches(lookup.schema_for_field_roles(&project)?.as_ref());
                     if answer.replace(value).is_some_and(|prev| prev != value) {
                         return Err(DomainError::InvalidInput(
                             "Field has different roles across projects".into(),

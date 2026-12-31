@@ -101,6 +101,20 @@ impl<'a> SchemaLookup<'a> {
         Ok(schema)
     }
 
+    /// Resolving a name to a transition discards the original field name.
+    /// Confirm that decision against current project metadata before a write,
+    /// reusing the live result for all other fields and items in this run.
+    pub(super) fn schema_for_field_roles(
+        &self,
+        project_key: &str,
+    ) -> DomainResult<Arc<ProjectSchema>> {
+        let (schema, live) = self.schema_with_origin(project_key)?;
+        if live || schema.is_project_independent {
+            return Ok(schema);
+        }
+        self.schema_live(project_key)
+    }
+
     fn schema_with_origin(&self, project_key: &str) -> DomainResult<(Arc<ProjectSchema>, bool)> {
         let folded = case_key(project_key);
         if let Some(entry) = self
@@ -866,6 +880,13 @@ mod tests {
     }
 
     impl Backend for StubBackend {
+        fn issue_policy(&self) -> IssuePolicy {
+            IssuePolicy {
+                named_state_fields: true,
+                ..Default::default()
+            }
+        }
+
         fn capabilities(&self) -> &Capabilities {
             &self.caps
         }
@@ -952,10 +973,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn stale_cached_schema_retries_live_before_rejecting() {
-        let stale = schema_with_values(&["Old"]);
-        let live = schema_with_values(&["Old", "New"]);
+    fn cache_with_schema(stale: ProjectSchema) -> InMemoryMetadataCache {
         let cache = InMemoryMetadataCache::new("stub", "scope");
         cache
             .save_snapshot(
@@ -982,7 +1000,63 @@ mod tests {
                 false,
             )
             .unwrap();
+        cache
+    }
 
+    #[test]
+    fn workflow_role_changes_ignore_cached_names_but_reuse_one_live_lookup() {
+        use crate::app::{FieldTarget, IssueFields};
+        let mut stale = schema_with_values(&[]);
+        stale.status_field_name = "Workflow".into();
+        let cache = cache_with_schema(stale);
+        let mut live = schema_with_values(&[]);
+        live.status_field_name = "Phase".into();
+        live.fields[0].name = "Workflow".into();
+        live.fields[0].value_type = FieldValueType::SingleEnum;
+        let backend = StubBackend {
+            caps: Capabilities::default(),
+            live_schema: live,
+            schema_calls: AtomicUsize::new(0),
+        };
+        let ctx = AppContext::new(&backend, &cache, "stub", "https://stub.local", "scope");
+        assert_eq!(
+            ctx.lookup().schema("PROJ").unwrap().status_field_name,
+            "Workflow"
+        );
+        assert_eq!(backend.schema_calls.load(Ordering::SeqCst), 0);
+
+        for scope in [
+            FieldTarget::Project("PROJ"),
+            FieldTarget::Items(&["PROJ-1".into(), "PROJ-2".into()]),
+        ] {
+            let fields = ctx
+                .items()
+                .resolve_fields(
+                    scope,
+                    IssueFields::default(),
+                    vec![
+                        ("Workflow".into(), "Open".into()),
+                        ("Phase".into(), "Ready".into()),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(
+                fields.status,
+                Some(TransitionTarget::StatusName("Ready".into()))
+            );
+            assert_eq!(
+                fields.custom.get("Workflow").map(String::as_str),
+                Some("Open")
+            );
+        }
+        assert_eq!(backend.schema_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stale_cached_schema_retries_live_before_rejecting() {
+        let stale = schema_with_values(&["Old"]);
+        let live = schema_with_values(&["Old", "New"]);
+        let cache = cache_with_schema(stale);
         let backend = StubBackend {
             caps: Capabilities::default(),
             live_schema: live,
