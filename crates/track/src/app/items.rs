@@ -191,6 +191,14 @@ impl<T> BatchSummary<T> {
     }
 }
 
+pub(crate) struct PreparedUpdate {
+    schema: Option<Arc<ProjectSchema>>,
+    pub(crate) patch_attrs: BTreeMap<String, Option<AttributeValue>>,
+    pub(crate) transition_attrs: BTreeMap<String, AttributeValue>,
+    warnings: Vec<String>,
+    destination: Option<TransitionDraft>,
+}
+
 /// Pure application service for work item workflows.
 pub struct WorkItemService<'a> {
     ctx: &'a AppContext<'a>,
@@ -645,19 +653,13 @@ impl<'a> WorkItemService<'a> {
 
     /// Validate and coerce patch and/or transition drafts once against the
     /// resolved project schema (including project-independent fallback).
-    #[allow(clippy::type_complexity)]
     pub(crate) fn prepare_update(
         &self,
         key: &str,
         patch_draft: Option<&WorkItemPatchDraft>,
         transition_draft: Option<&TransitionDraft>,
         project_hint: Option<&str>,
-    ) -> DomainResult<(
-        Option<Arc<ProjectSchema>>,
-        BTreeMap<String, Option<AttributeValue>>,
-        BTreeMap<String, AttributeValue>,
-        Vec<String>,
-    )> {
+    ) -> DomainResult<PreparedUpdate> {
         let lookup = self.ctx.lookup();
         let validation_mode = self.ctx.validation_mode;
         let mut warnings = Vec::new();
@@ -673,7 +675,7 @@ impl<'a> WorkItemService<'a> {
         };
 
         if let Some(ref pkey) = project_key {
-            let (schema, (coerced_patch, coerced_trans), report) = lookup
+            let (schema, (coerced_patch, coerced_trans), mut report) = lookup
                 .validate_with_live_retry(pkey, |s| {
                     let mut combined = ValidationReport::default();
                     let kind_hint = patch_draft.and_then(|p| p.kind.as_set().map(String::as_str));
@@ -730,11 +732,49 @@ impl<'a> WorkItemService<'a> {
                     ((patch_attrs, trans_attrs), combined)
                 })?;
 
+            // Jira workflow actions can differ from their destination status.
+            // Validate and verify the destination, but execute the original action:
+            // multiple actions may lead to the same status.
+            let mut destination = None;
+            if report
+                .errors
+                .iter()
+                .any(|p| matches!(p, FieldProblem::InvalidState { .. }))
+                && let Some(td) = transition_draft
+                && let TransitionTarget::StatusName(name) = &td.target
+                && !key.starts_with(['<', '$'])
+                && let Some(status) = self.ctx.backend.transition_destination(key, name)?
+            {
+                let target = TransitionTarget::StatusName(status);
+                let kind = patch_draft.and_then(|p| p.kind.as_set().map(String::as_str));
+                let resolved = SchemaLookup::validate_transition(
+                    &schema,
+                    kind,
+                    &target,
+                    None,
+                    validation_mode,
+                );
+                report
+                    .errors
+                    .retain(|p| !matches!(p, FieldProblem::InvalidState { .. }));
+                report.errors.extend(resolved.errors);
+                report.warnings.extend(resolved.warnings);
+                destination = Some(TransitionDraft {
+                    target,
+                    ..td.clone()
+                });
+            }
             warnings.extend(report.warnings.iter().map(ToString::to_string));
             if !report.is_ok() {
                 return Err(DomainError::Validation(report));
             }
-            Ok((Some(schema), coerced_patch, coerced_trans, warnings))
+            Ok(PreparedUpdate {
+                schema: Some(schema),
+                patch_attrs: coerced_patch,
+                transition_attrs: coerced_trans,
+                warnings,
+                destination,
+            })
         } else {
             let mut coerced_patch_attrs = BTreeMap::new();
             let mut coerced_trans_attrs = BTreeMap::new();
@@ -748,7 +788,13 @@ impl<'a> WorkItemService<'a> {
                     coerced_trans_attrs.insert(k.clone(), AttributeValue::from(v));
                 }
             }
-            Ok((None, coerced_patch_attrs, coerced_trans_attrs, warnings))
+            Ok(PreparedUpdate {
+                schema: None,
+                patch_attrs: coerced_patch_attrs,
+                transition_attrs: coerced_trans_attrs,
+                warnings,
+                destination: None,
+            })
         }
     }
 
@@ -826,8 +872,13 @@ impl<'a> WorkItemService<'a> {
         project_hint: Option<&str>,
     ) -> DomainResult<MutationReceipt<WorkItem>> {
         let has_patch = patch_draft.is_some_and(|p| !p.is_empty());
-        let (schema_opt, coerced_patch_attrs, coerced_trans_attrs, mut warnings) =
-            self.prepare_update(key, patch_draft, transition_draft, project_hint)?;
+        let PreparedUpdate {
+            schema: schema_opt,
+            patch_attrs: coerced_patch_attrs,
+            transition_attrs: coerced_trans_attrs,
+            mut warnings,
+            destination,
+        } = self.prepare_update(key, patch_draft, transition_draft, project_hint)?;
 
         if mode == ExecMode::DryRun {
             return Ok(MutationReceipt {
@@ -914,7 +965,7 @@ impl<'a> WorkItemService<'a> {
         verify_post_write_update(
             patch_draft,
             requested_attrs.as_ref(),
-            transition_draft,
+            destination.as_ref().or(transition_draft),
             &item,
             schema_opt.as_deref(),
             &mut warnings,

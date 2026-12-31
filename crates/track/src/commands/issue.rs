@@ -147,17 +147,55 @@ fn parse_field_pairs(fields: &[String]) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
-// YouTrack exposes core fields alongside custom fields in its UI and v2 CLI.
+// YouTrack and Jira expose core fields alongside custom fields in the v2 CLI.
 // Route them before attribute coercion so they get normal validation and writes.
 struct IssueFields {
     priority: Option<String>,
     status: Option<String>,
     kind: Option<String>,
+    assignee: Option<String>,
+    labels: Option<String>,
     custom: Vec<(String, String)>,
+}
+
+impl IssueFields {
+    fn assignees(&self, dedicated: &[String]) -> Result<Vec<String>> {
+        match &self.assignee {
+            Some(_) if !dedicated.is_empty() => {
+                Err(DomainError::InvalidInput("Specify Assignee only once".into()).into())
+            }
+            Some(value) => Ok(vec![value.clone()]),
+            None => Ok(dedicated.to_vec()),
+        }
+    }
+
+    fn labels(&self, dedicated: &[String]) -> Result<Vec<String>> {
+        match &self.labels {
+            Some(_) if !dedicated.is_empty() => {
+                Err(DomainError::InvalidInput("Specify Labels only once".into()).into())
+            }
+            Some(value) => Ok(value
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect()),
+            None => Ok(dedicated.to_vec()),
+        }
+    }
+}
+
+fn has_custom_stage(ctx: &AppContext<'_>, project: Option<&str>) -> Result<bool> {
+    let Some(project) = project.or(ctx.default_project.as_deref()) else {
+        return Ok(false);
+    };
+    let schema = ctx.lookup().schema(project)?;
+    Ok(schema.find_field("Stage", None).is_some())
 }
 
 fn issue_fields(
     ctx: &AppContext<'_>,
+    project: Option<&str>,
     fields: &[String],
     priority: &Option<String>,
     status: &Option<String>,
@@ -168,14 +206,29 @@ fn issue_fields(
         priority: priority.clone(),
         status: status.clone(),
         kind: kind.clone(),
+        assignee: None,
+        labels: None,
         custom: Vec::new(),
     };
+    let backend = ctx.backend.capabilities().backend_kind.as_ref();
     for (name, value) in parse_field_pairs(fields)? {
-        let slot = if ctx.backend.capabilities().backend_kind != "youtrack" {
+        // A real Jira custom field named Stage takes precedence over this legacy alias.
+        let custom_stage = backend == "jira"
+            && name.eq_ignore_ascii_case("Stage")
+            && has_custom_stage(ctx, project)?;
+        let slot = if !matches!(backend, "youtrack" | "jira") || custom_stage {
             None
+        } else if backend == "jira" && name.eq_ignore_ascii_case("Assignee") {
+            Some(&mut parsed.assignee)
+        } else if backend == "jira" && name.eq_ignore_ascii_case("Labels") {
+            Some(&mut parsed.labels)
         } else if name.eq_ignore_ascii_case("Priority") {
             Some(&mut parsed.priority)
-        } else if name.eq_ignore_ascii_case("Type") {
+        } else if name.eq_ignore_ascii_case("Type")
+            || (backend == "jira"
+                && (name.eq_ignore_ascii_case("issuetype")
+                    || name.eq_ignore_ascii_case("Issue Type")))
+        {
             Some(&mut parsed.kind)
         } else if crate::domain::is_state_field_name(&name) {
             if stage.is_some() || value.trim().is_empty() {
@@ -237,6 +290,7 @@ fn handle_create(
 
         let fields = issue_fields(
             ctx,
+            Some(&project_key),
             &args.fields,
             &args.priority,
             &args.status,
@@ -252,6 +306,8 @@ fn handle_create(
                 .map(|s| TransitionTarget::StatusName(s.clone()))
         };
 
+        let assignees = fields.assignees(&args.assignees)?;
+        let labels = fields.labels(&args.labels)?;
         let mut attributes = BTreeMap::new();
         for (k, v) in fields.custom {
             attributes.insert(k, AttributeInput::Text(v));
@@ -265,8 +321,8 @@ fn handle_create(
             body,
             initial_status,
             priority: fields.priority,
-            assignees: args.assignees.clone(),
-            labels: args.labels.clone(),
+            assignees,
+            labels,
             parent_key: args.parent.clone(),
             attributes,
         }
@@ -480,18 +536,34 @@ fn handle_update(
             Some(v) => Patch::Set(v.clone()),
         };
 
-        let assignees = if args.assignees.is_empty() {
+        let fields = issue_fields(
+            ctx,
+            crate::app::SchemaLookup::derive_project_key(&ids[0]).as_deref(),
+            &args.fields,
+            &args.priority,
+            &args.status,
+            args.stage,
+            &args.kind,
+        )?;
+        let assignees = fields.assignees(&args.assignees)?;
+        let assignees = if assignees.is_empty() {
             Patch::Unchanged
-        } else if args.assignees.len() == 1
-            && (args.assignees[0].is_empty() || args.assignees[0] == "0")
-        {
+        } else if assignees.len() == 1 && (assignees[0].is_empty() || assignees[0] == "0") {
             Patch::Clear
         } else {
-            Patch::Set(args.assignees.clone())
+            Patch::Set(assignees)
         };
 
-        let labels = if !args.labels.is_empty() {
-            LabelPatch::Replace(args.labels.clone())
+        if fields.labels.is_some()
+            && (!args.add_labels.is_empty() || !args.remove_labels.is_empty())
+        {
+            return Err(DomainError::InvalidInput(
+                "Cannot replace and modify labels together".into(),
+            )
+            .into());
+        }
+        let labels = if fields.labels.is_some() || !args.labels.is_empty() {
+            LabelPatch::Replace(fields.labels(&args.labels)?)
         } else if !args.add_labels.is_empty() || !args.remove_labels.is_empty() {
             LabelPatch::Modify {
                 add: args.add_labels.clone(),
@@ -502,14 +574,6 @@ fn handle_update(
         };
 
         let mut attributes = BTreeMap::new();
-        let fields = issue_fields(
-            ctx,
-            &args.fields,
-            &args.priority,
-            &args.status,
-            args.stage,
-            &args.kind,
-        )?;
         for (k, v) in fields.custom {
             if v.is_empty() {
                 attributes.insert(k, None);
@@ -914,9 +978,12 @@ fn handle_transition_shortcut(
     let ids = clean_batch_ids(raw_ids)?;
     let mut patch = None;
     if let Some(field) = field {
-        if ctx.backend.capabilities().backend_kind != "youtrack" {
+        if ctx.backend.capabilities().backend_kind != "youtrack"
+            && !(ctx.backend.capabilities().backend_kind == "jira"
+                && crate::domain::is_state_field_name(field))
+        {
             return Err(DomainError::Unsupported(
-                "--field on start/complete requires YouTrack".into(),
+                "--field on start/complete requires a YouTrack state field or Jira Status".into(),
             )
             .into());
         }

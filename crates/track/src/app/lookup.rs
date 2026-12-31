@@ -634,7 +634,9 @@ fn check_field_exists_and_writable<'a>(
         report
             .errors
             .push(FieldProblem::read_only(&def.name, hint.clone()));
-    } else if is_state_field_name(&def.name) || is_state_field_name(raw_name) {
+    } else if (is_state_field_name(&def.name) || is_state_field_name(raw_name))
+        && !(def.name.eq_ignore_ascii_case("Stage") && def.id.starts_with("customfield_"))
+    {
         report.errors.push(FieldProblem::read_only(
             &def.name,
             "Use --status or --stage",

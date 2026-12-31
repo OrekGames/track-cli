@@ -488,10 +488,9 @@ fn test_jira_issue_get_not_found() {
         .args(["issue", "get", "SMS-99999"])
         .timeout(Duration::from_secs(30))
         .assert()
-        .failure()
-        .stderr(
-            predicate::str::contains("Not found").or(predicate::str::contains("does not exist")),
-        );
+        .code(3)
+        .stderr(predicate::str::contains("item_not_found"))
+        .stderr(predicate::str::contains("SMS-99999"));
 }
 
 // ============================================================================
@@ -1327,8 +1326,9 @@ fn test_jira_project_create_not_supported() {
         .args(["project", "create", "-n", "Test Project", "-s", "TEST"])
         .timeout(Duration::from_secs(30))
         .assert()
-        .failure()
-        .stderr(predicate::str::contains("not supported"));
+        .code(5)
+        .stderr(predicate::str::contains("unsupported"))
+        .stderr(predicate::str::contains("schema administration"));
 }
 
 // ============================================================================
@@ -1708,6 +1708,10 @@ fn test_jira_link_depends_json_output() {
     assert_eq!(json["from"], "PROJ-1");
     assert_eq!(json["to"], "PROJ-2");
     assert_eq!(json["kind"], "blocks");
+    let body = server.requests()[0].body_json();
+    assert_eq!(body["type"]["name"], "Blocks");
+    assert_eq!(body["outwardIssue"]["key"], "PROJ-2");
+    assert_eq!(body["inwardIssue"]["key"], "PROJ-1");
 }
 
 #[test]
@@ -1820,6 +1824,7 @@ fn test_jira_link_with_config_mappings() {
     let json: Value = serde_json::from_str(&String::from_utf8(output).unwrap()).unwrap();
     assert_eq!(json["success"], true);
     assert_eq!(json["kind"], "blocks");
+    assert_eq!(server.requests()[0].body_json()["type"]["name"], "Requires");
 }
 
 // ============================================================================
@@ -1859,7 +1864,7 @@ fn test_jira_live_link_depends() {
     let key1 = issue1["key"].as_str().unwrap().to_string();
     let key2 = issue2["key"].as_str().unwrap().to_string();
 
-    // Link with "depends" — creates a "Blocks" link (canonical RelationKind::Blocks -> "blocks")
+    // The canonical kind and the relation stored in Jira should agree.
     track()
         .args(["-b", "jira", "--config"])
         .arg(live_config_path())
@@ -1868,6 +1873,14 @@ fn test_jira_live_link_depends() {
         .assert()
         .success()
         .stdout(predicate::str::contains("blocks"));
+
+    let fetched = track()
+        .args(["-b", "jira", "-o", "jsonl", "--config"])
+        .arg(live_config_path())
+        .args(["issue", "get", &key1, "--full"])
+        .timeout(Duration::from_secs(30))
+        .output()
+        .unwrap();
 
     // Clean up
     for key in [&key1, &key2] {
@@ -1879,6 +1892,17 @@ fn test_jira_live_link_depends() {
             .assert()
             .success();
     }
+    assert!(fetched.status.success());
+    let full: Value = serde_json::from_slice(&fetched.stdout).unwrap();
+    assert!(
+        full["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["target_key"] == key2
+                && r["kind"] == "blocks"
+                && r["direction"] == "outward")
+    );
 }
 
 #[test]

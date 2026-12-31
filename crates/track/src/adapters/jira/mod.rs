@@ -21,6 +21,8 @@ use crate::domain::query::{MAX_PAGES, parse_offset_cursor};
 use crate::domain::*;
 use crate::ports::*;
 
+const DEFAULT_PRIORITIES: [&str; 5] = ["Highest", "High", "Medium", "Low", "Lowest"];
+
 /// Built-in Jira link type names, by canonical name (see [`LinkTypeMap`]).
 const LINK_TYPE_DEFAULTS: &[(&str, &str)] = &[
     ("relates_to", "Relates"),
@@ -130,7 +132,12 @@ impl JiraAdapter {
     }
 
     /// Override canonical -> native Jira link type mappings.
-    pub fn with_link_mappings(mut self, mappings: HashMap<String, String>) -> Self {
+    pub fn with_link_mappings(mut self, mut mappings: HashMap<String, String>) -> Self {
+        for (alias, canonical) in [("depends", "blocks"), ("required", "blocked_by")] {
+            if let Some(value) = mappings.remove(alias) {
+                mappings.entry(canonical.to_string()).or_insert(value);
+            }
+        }
         self.link_overrides = mappings.clone();
         self.link_types = LinkTypeMap::new(LINK_TYPE_DEFAULTS, mappings);
         self
@@ -234,6 +241,16 @@ impl JiraAdapter {
         }
     }
 
+    fn priority_names(&self) -> Vec<String> {
+        let names = self.get_priorities_cached();
+        if names.is_empty() {
+            // Keep the schema and JQL consistent when metadata is inaccessible.
+            DEFAULT_PRIORITIES.into_iter().map(String::from).collect()
+        } else {
+            names
+        }
+    }
+
     fn project_statuses(
         &self,
         project_key: &str,
@@ -296,18 +313,27 @@ impl JiraAdapter {
         Ok((states, kinds))
     }
 
-    fn compile_query_input(&self, query: &QueryInput) -> DomainResult<String> {
+    fn compile_query_input(&self, query: &QueryInput) -> DomainResult<Option<String>> {
         let jql = match query {
             QueryInput::Filter(spec) => {
                 let needs_statuses = spec.project.is_some()
                     && (!is_category_exact(&spec.stages_in)
                         || !is_category_exact(&spec.stages_not_in));
-                if needs_statuses && let Some(ref project) = spec.project {
-                    let (states, _) = self.project_statuses(project)?;
-                    compile_filter_to_jql_with_schema(spec, Some(&states))?
+                let states = if needs_statuses && let Some(ref project) = spec.project {
+                    Some(self.project_statuses(project)?.0)
                 } else {
-                    compile_filter_to_jql_with_schema(spec, None)?
+                    None
+                };
+                let priorities = if spec.priorities_in.is_empty() {
+                    Vec::new()
+                } else {
+                    matching_priority_names(spec, self.priority_names())
+                };
+                let jql = compile_filter_to_jql_with_schema(spec, states.as_deref(), &priorities)?;
+                if !spec.priorities_in.is_empty() && priorities.is_empty() {
+                    return Ok(None);
                 }
+                jql
             }
             QueryInput::Native { query, project } => {
                 let q = query.trim();
@@ -337,7 +363,57 @@ impl JiraAdapter {
             ));
         }
 
-        Ok(jql)
+        Ok(Some(jql))
+    }
+
+    fn post_item(&self, cmd: &CreateWorkItem) -> DomainResult<String> {
+        let jira_fields = self.get_fields_cached();
+        let mut fields = Map::new();
+        fields.insert("project".into(), json!({ "key": cmd.project_key }));
+        fields.insert("summary".into(), Value::String(cmd.title.clone()));
+        fields.insert(
+            "issuetype".into(),
+            json!({ "name": cmd.kind.as_deref().unwrap_or("Task") }),
+        );
+        if let Some(ref body) = cmd.body {
+            fields.insert("description".into(), adf::markdown_to_adf(body));
+        }
+        if let Some(ref priority) = cmd.priority {
+            fields.insert("priority".into(), json!({ "name": priority }));
+        }
+        if let Some(assignee) = cmd.assignees.first() {
+            fields.insert("assignee".into(), json!({ "accountId": assignee }));
+        }
+        if !cmd.labels.is_empty() {
+            fields.insert("labels".into(), json!(cmd.labels));
+        }
+        if let Some(ref parent) = cmd.parent_key {
+            fields.insert("parent".into(), json!({ "key": parent }));
+        }
+        if let Some(ref milestone) = cmd.milestone {
+            fields.insert("fixVersions".into(), json!([{ "name": milestone }]));
+        }
+
+        for (attr_name, attr_val) in &cmd.attributes {
+            insert_attribute_into_jira_fields(
+                &mut fields,
+                attr_name,
+                Some(attr_val),
+                &jira_fields,
+            )?;
+        }
+
+        let response = self.send_json(
+            self.http.agent().post(&self.api_url("/issue")),
+            &json!({ "fields": fields }),
+        )?;
+
+        #[derive(Deserialize)]
+        struct CreateResponse {
+            key: String,
+        }
+        let created: CreateResponse = self.http.read_json(response)?;
+        Ok(created.key)
     }
 
     fn list_transitions(&self, key: &str) -> DomainResult<Vec<JiraTransition>> {
@@ -683,24 +759,14 @@ impl CorePort for JiraAdapter {
             mark_default_stage_statuses(&mut states);
         }
 
-        let priority_names = self.get_priorities_cached();
-        let priorities: Vec<Priority> = if priority_names.is_empty() {
-            ["Highest", "High", "Medium", "Low", "Lowest"]
-                .into_iter()
-                .map(|n| Priority {
-                    name: n.to_string(),
-                    level: infer_priority_level(n),
-                })
-                .collect()
-        } else {
-            priority_names
-                .into_iter()
-                .map(|n| Priority {
-                    level: infer_priority_level(&n),
-                    name: n,
-                })
-                .collect()
-        };
+        let priorities = self
+            .priority_names()
+            .into_iter()
+            .map(|name| Priority {
+                level: infer_priority_level(&name),
+                name,
+            })
+            .collect();
 
         let mut fields: Vec<FieldSchemaDef> = Vec::new();
         let component_values: Vec<String> = match self.get_json::<Vec<JiraComponent>>(
@@ -766,9 +832,9 @@ impl CorePort for JiraAdapter {
                 continue;
             }
             fields.push(FieldSchemaDef {
+                aliases: vec![jf.id.clone()],
                 id: jf.id,
                 name: jf.name,
-                aliases: vec![],
                 value_type: jira_schema_to_value_type(jf.schema.as_ref()),
                 required_on_create: false,
                 read_only_hint: None,
@@ -852,7 +918,13 @@ impl CorePort for JiraAdapter {
     }
 
     fn search_items(&self, query: &QueryInput, page: PageReq) -> DomainResult<Page<WorkItem>> {
-        let jql = self.compile_query_input(query)?;
+        let Some(jql) = self.compile_query_input(query)? else {
+            return Ok(Page {
+                items: Vec::new(),
+                total: Some(0),
+                next_cursor: None,
+            });
+        };
         let target_limit = if page.limit == 0 { 50 } else { page.limit };
 
         let mut raw_issues: Vec<JiraIssue> = Vec::new();
@@ -935,7 +1007,9 @@ impl CorePort for JiraAdapter {
     }
 
     fn count_items(&self, query: &QueryInput) -> DomainResult<Option<u64>> {
-        let jql = self.compile_query_input(query)?;
+        let Some(jql) = self.compile_query_input(query)? else {
+            return Ok(Some(0));
+        };
         #[derive(Deserialize)]
         struct ApproxCountResponse {
             count: u64,
@@ -951,67 +1025,61 @@ impl CorePort for JiraAdapter {
     }
 
     fn create_item(&self, cmd: &CreateWorkItem) -> DomainResult<WorkItem> {
-        let jira_fields = self.get_fields_cached();
-        let mut fields = Map::new();
-        fields.insert("project".into(), json!({ "key": cmd.project_key }));
-        fields.insert("summary".into(), Value::String(cmd.title.clone()));
-        fields.insert(
-            "issuetype".into(),
-            json!({ "name": cmd.kind.as_deref().unwrap_or("Task") }),
-        );
-        if let Some(ref body) = cmd.body {
-            fields.insert("description".into(), adf::markdown_to_adf(body));
-        }
-        if let Some(ref priority) = cmd.priority {
-            fields.insert("priority".into(), json!({ "name": priority }));
-        }
-        if let Some(assignee) = cmd.assignees.first() {
-            fields.insert("assignee".into(), json!({ "accountId": assignee }));
-        }
-        if !cmd.labels.is_empty() {
-            fields.insert("labels".into(), json!(cmd.labels));
-        }
-        if let Some(ref parent) = cmd.parent_key {
-            fields.insert("parent".into(), json!({ "key": parent }));
-        }
-        if let Some(ref milestone) = cmd.milestone {
-            fields.insert("fixVersions".into(), json!([{ "name": milestone }]));
-        }
+        self.create_item_with_checkpoint(cmd, None, &mut |_| Ok(()))
+    }
 
-        for (attr_name, attr_val) in &cmd.attributes {
-            insert_attribute_into_jira_fields(
-                &mut fields,
-                attr_name,
-                Some(attr_val),
-                &jira_fields,
-            )?;
+    fn create_item_with_checkpoint(
+        &self,
+        cmd: &CreateWorkItem,
+        existing: Option<&str>,
+        checkpoint: &mut dyn FnMut(&str) -> DomainResult<()>,
+    ) -> DomainResult<WorkItem> {
+        let key = match existing {
+            Some(key) => key.to_owned(),
+            None => self.post_item(cmd)?,
+        };
+        let partial = |step, err: DomainError| DomainError::PartialCreate {
+            key: key.clone(),
+            step,
+            message: err.to_string(),
+        };
+        // Jira returns only the key on creation. Both read-back and transition
+        // can fail after the issue exists, including on a lost response.
+        if existing.is_none() {
+            checkpoint(&key).map_err(|err| partial("checkpoint", err))?;
         }
-
-        let response = self.send_json(
-            self.http.agent().post(&self.api_url("/issue")),
-            &json!({ "fields": fields }),
-        )?;
-
-        #[derive(Deserialize)]
-        struct CreateResponse {
-            key: String,
+        let item = self
+            .get_item(&key)
+            .map_err(|err| partial("read-back", err))?;
+        if existing.is_some()
+            && !unicode_eq_ignore_case(&item.project.key, &cmd.project_key)
+            && item.project.id != cmd.project_key
+        {
+            return Err(partial(
+                "resume",
+                DomainError::Conflict("project changed".into()),
+            ));
         }
-        let created: CreateResponse = self.http.read_json(response)?;
-
-        if let Some(ref target) = cmd.initial_status {
-            return self.transition_item(
-                &created.key,
-                &TransitionRequest {
-                    target: target.clone(),
-                    transition_attributes: BTreeMap::new(),
-                    comment: None,
-                    expected_version: None,
-                },
-            );
+        let Some(target) = &cmd.initial_status else {
+            return Ok(item);
+        };
+        let satisfied = match target {
+            TransitionTarget::StatusName(name) => unicode_eq_ignore_case(&item.status.name, name),
+            TransitionTarget::Stage { stage } => item.status.stage == *stage,
+        };
+        if satisfied {
+            return Ok(item);
         }
-
-        let raw = self.get_raw_issue(&created.key)?;
-        Ok(self.issue_to_work_item(raw, &jira_fields))
+        self.transition_item(
+            &key,
+            &TransitionRequest {
+                target: target.clone(),
+                transition_attributes: BTreeMap::new(),
+                comment: None,
+                expected_version: None,
+            },
+        )
+        .map_err(|err| partial("initial transition", err))
     }
 
     fn patch_item(&self, key: &str, patch: &WorkItemPatch) -> DomainResult<WorkItem> {
@@ -1159,6 +1227,14 @@ impl CorePort for JiraAdapter {
 
         let updated = self.get_raw_issue(key)?;
         Ok(self.issue_to_work_item(updated, &jira_fields))
+    }
+
+    fn transition_destination(&self, key: &str, name: &str) -> DomainResult<Option<String>> {
+        Ok(self
+            .list_transitions(key)?
+            .into_iter()
+            .find(|t| unicode_eq_ignore_case(&t.name, name.trim()))
+            .map(|t| t.to.name))
     }
 
     fn transition_item(&self, key: &str, req: &TransitionRequest) -> DomainResult<WorkItem> {
@@ -1375,23 +1451,23 @@ impl GraphPort for JiraAdapter {
             }
             _ => {
                 let jira_link_type = self.link_types.resolve(kind.as_str());
+                // From the source issue Jira shows outwardIssue as the *other*
+                // issue for a forward link, e.g. A blocks B has outwardIssue B.
                 let (outward, inward) = match kind {
-                    RelationKind::BlockedBy | RelationKind::DuplicatedBy => (to, from),
+                    RelationKind::BlockedBy | RelationKind::DuplicatedBy => (from, to),
                     RelationKind::Custom(s)
                         if matches!(
                             s.trim().to_ascii_lowercase().as_str(),
-                            "depends"
-                                | "depend"
-                                | "dep"
+                            "required"
                                 | "blocked-by"
                                 | "blocked_by"
                                 | "duplicated-by"
                                 | "duplicated_by"
                         ) =>
                     {
-                        (to, from)
+                        (from, to)
                     }
-                    _ => (from, to),
+                    _ => (to, from),
                 };
                 self.send_json(
                     self.http.agent().post(&self.api_url("/issueLink")),
@@ -1580,10 +1656,21 @@ impl DocAttachmentPort for JiraAdapter {
 // Filter Compilation (FilterSpec -> JQL) & Helpers
 // ============================================================================
 
+fn matching_priority_names(spec: &FilterSpec, names: Vec<String>) -> Vec<String> {
+    names
+        .into_iter()
+        .filter(|name| spec.priorities_in.contains(&infer_priority_level(name)))
+        .collect()
+}
+
 /// Compile a portable [`FilterSpec`] into a JQL query string without project status context.
 #[cfg(test)]
 pub(crate) fn compile_filter_to_jql(spec: &FilterSpec) -> DomainResult<String> {
-    compile_filter_to_jql_with_schema(spec, None)
+    let priorities = matching_priority_names(
+        spec,
+        DEFAULT_PRIORITIES.into_iter().map(String::from).collect(),
+    );
+    compile_filter_to_jql_with_schema(spec, None, &priorities)
 }
 
 fn jql_stage_category(stage: StageCategory) -> &'static str {
@@ -1613,6 +1700,7 @@ fn is_category_exact(stages: &[StageCategory]) -> bool {
 fn compile_filter_to_jql_with_schema(
     spec: &FilterSpec,
     states: Option<&[StatusSchemaDef]>,
+    priority_names: &[String],
 ) -> DomainResult<String> {
     if spec.is_ready.is_some() {
         return Err(DomainError::UnsupportedFilter(
@@ -1717,19 +1805,9 @@ fn compile_filter_to_jql_with_schema(
         }
     }
 
-    if !spec.priorities_in.is_empty() {
-        let mut names = Vec::new();
-        for level in &spec.priorities_in {
-            for &name in priority_level_to_jira_names(*level) {
-                if !names.contains(&name) {
-                    names.push(name);
-                }
-            }
-        }
-        if !names.is_empty() {
-            let list: Vec<String> = names.into_iter().map(jql_string).collect();
-            clauses.push(format!("priority IN ({})", list.join(", ")));
-        }
+    if !priority_names.is_empty() {
+        let list: Vec<_> = priority_names.iter().map(|name| jql_string(name)).collect();
+        clauses.push(format!("priority IN ({})", list.join(", ")));
     }
 
     if !spec.kinds_in.is_empty() {
@@ -1802,16 +1880,6 @@ fn stages_to_jql_categories(stages: &[StageCategory]) -> Vec<&'static str> {
         }
     }
     out
-}
-
-fn priority_level_to_jira_names(level: PriorityLevel) -> &'static [&'static str] {
-    match level {
-        PriorityLevel::Urgent => &["Highest", "Blocker", "Critical"],
-        PriorityLevel::High => &["High", "Major"],
-        PriorityLevel::Normal => &["Medium", "Normal"],
-        PriorityLevel::Low => &["Low", "Minor"],
-        PriorityLevel::None => &["Lowest", "Trivial"],
-    }
 }
 
 fn jql_string(value: &str) -> String {
@@ -3299,12 +3367,12 @@ mod tests {
         assert_eq!(atts.len(), 1);
         assert_eq!(atts[0].name, "note.txt");
 
-        // Verify Blocks link placed outward=PROJ-1, inward=PROJ-2
+        // The outward issue is the one blocked by PROJ-1.
         let reqs = server.requests();
         let link_body = reqs[0].body_json();
         assert_eq!(link_body["type"]["name"], "Blocks");
-        assert_eq!(link_body["outwardIssue"]["key"], "PROJ-1");
-        assert_eq!(link_body["inwardIssue"]["key"], "PROJ-2");
+        assert_eq!(link_body["outwardIssue"]["key"], "PROJ-2");
+        assert_eq!(link_body["inwardIssue"]["key"], "PROJ-1");
     }
 
     #[test]
@@ -3448,7 +3516,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            scoped,
+            scoped.unwrap(),
             r#"project = "MY-PROJ" AND (summary ~ "project status") ORDER BY updated DESC"#
         );
 
@@ -3459,7 +3527,10 @@ mod tests {
                 ..Default::default()
             })))
             .unwrap();
-        assert_eq!(no_canceled, r#"project = PROJ AND status != "Canceled""#);
+        assert_eq!(
+            no_canceled.unwrap(),
+            r#"project = PROJ AND status != "Canceled""#
+        );
 
         let page = adapter
             .search_items(
@@ -3548,8 +3619,8 @@ mod tests {
         let reqs = server.requests();
         assert_eq!(reqs[1].body_json()["outwardIssue"]["key"], "PROJ-30");
         assert_eq!(reqs[1].body_json()["inwardIssue"]["key"], "PROJ-10");
-        assert_eq!(reqs[2].body_json()["outwardIssue"]["key"], "PROJ-31");
-        assert_eq!(reqs[2].body_json()["inwardIssue"]["key"], "PROJ-10");
+        assert_eq!(reqs[2].body_json()["outwardIssue"]["key"], "PROJ-10");
+        assert_eq!(reqs[2].body_json()["inwardIssue"]["key"], "PROJ-31");
     }
 
     #[test]

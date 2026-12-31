@@ -93,7 +93,7 @@ pub trait Backend: CorePort + Send + Sync {
     }
 }
 
-/// Required baseline port implemented by every tracker backend (15 methods).
+/// Required baseline port implemented by every tracker backend.
 pub trait CorePort: Send + Sync {
     fn identity(&self) -> DomainResult<Option<ActorRef>>;
 
@@ -128,6 +128,11 @@ pub trait CorePort: Send + Sync {
     }
     fn patch_item(&self, key: &str, patch: &WorkItemPatch) -> DomainResult<WorkItem>;
     fn transition_item(&self, key: &str, req: &TransitionRequest) -> DomainResult<WorkItem>;
+
+    /// Resolve a workflow action name that is absent from the project status list.
+    fn transition_destination(&self, _key: &str, _name: &str) -> DomainResult<Option<String>> {
+        Ok(None)
+    }
 
     fn list_comments(&self, key: &str, page: PageReq) -> DomainResult<Page<Comment>>;
     fn add_comment(&self, key: &str, body: &str) -> DomainResult<Comment>;

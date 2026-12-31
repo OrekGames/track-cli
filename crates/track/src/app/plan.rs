@@ -939,8 +939,9 @@ fn resolve_plan_op_for_batch(
                 attributes: attributes.clone(),
                 expected_version: expected_version.clone(),
             };
-            let (_, coerced_attrs, _, _) =
-                item_svc.prepare_update(item, Some(&draft), None, project_hint)?;
+            let coerced_attrs = item_svc
+                .prepare_update(item, Some(&draft), None, project_hint)?
+                .patch_attrs;
             Ok(ResolvedPlanOp::PatchItem {
                 key: item.clone(),
                 patch: WorkItemPatch {
@@ -973,8 +974,9 @@ fn resolve_plan_op_for_batch(
                 comment: comment.as_deref().map(|c| expand_refs_in_text(c, refs)),
                 expected_version: expected_version.clone(),
             };
-            let (_, _, coerced_trans_attrs, _) =
-                item_svc.prepare_update(item, None, Some(&draft), project_hint)?;
+            let coerced_trans_attrs = item_svc
+                .prepare_update(item, None, Some(&draft), project_hint)?
+                .transition_attrs;
             Ok(ResolvedPlanOp::TransitionItem {
                 key: item.clone(),
                 request: TransitionRequest {
