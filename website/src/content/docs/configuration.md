@@ -175,9 +175,11 @@ Rules:
   search and `workflow` commands.
 - `track config set` keeps the section when it rewrites the file, but cannot
   edit it. Packs are not written into `.tracker-cache/`.
-- Universal built-in templates (`unresolved`, `in_progress`, `my_issues`,
-  `high_priority`, `bugs`, `recent`) use portable `FilterSpec` predicates and
-  are always available offline.
+- Run `track workflow list` offline to see the selected backend's built-in
+  templates and any overrides. GitHub and GitLab add `no_assignee`.
+  GitHub also provides `enhancements` for open issues labeled `enhancement`.
+  On GitHub, `recent` sorts all issues by last update. On GitLab, it sorts
+  open issues. Both omit the usual seven-day cutoff.
 
 ## Environment variables
 

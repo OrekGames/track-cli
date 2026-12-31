@@ -35,6 +35,7 @@ use crate::ports::Backend as BackendPort;
 /// Register the same templates as the online adapter without creating a client.
 pub(crate) fn template_overrides(backend: Backend) -> Vec<crate::domain::WorkflowQueryDef> {
     match backend {
+        Backend::GitHub => crate::adapters::github::template_overrides(),
         Backend::GitLab => crate::adapters::gitlab::template_overrides(),
         _ => Vec::new(),
     }

@@ -43,6 +43,12 @@ Read when searching across backends, filtering portably, or configuring `[workfl
    - `bugs`: `kinds_in: ["Bug"], stages_not_in: ["done", "canceled"]`
    - `recent`: `updated_since: now - 7d, sort: "updated_desc"`
 
+Run `track workflow list` with the selected backend to see its defaults.
+GitHub and GitLab add `no_assignee` and sort `recent` without a date cutoff.
+GitHub includes closed issues in `recent` and adds `enhancements`. GitLab
+limits `recent` to open issues and uses the `priority::high` label for
+`high_priority`. A search that needs an unsupported filter fails explicitly.
+
 ```bash
 track workflow list             # Effective pack + server templates + built-ins (offline)
 track workflow show             # Selected pack, source, and queries

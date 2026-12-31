@@ -762,10 +762,19 @@ fn workflow_list_keeps_universal_builtins_and_pack_queries() {
 
 #[test]
 fn gitlab_workflow_and_prime_share_defaults_without_credentials() {
+    check_forge_templates("gitlab", "high_priority", "priority::high");
+}
+
+#[test]
+fn github_workflow_and_prime_share_defaults_without_credentials() {
+    check_forge_templates("github", "enhancements", "enhancement");
+}
+
+fn check_forge_templates(backend: &str, label_template: &str, label: &str) {
     let dir = temp_dir();
     let run = |args: &[&str]| {
         track_in(&dir)
-            .args(["-b", "gitlab", "-o", "jsonl"])
+            .args(["-b", backend, "-o", "jsonl"])
             .args(args)
             .assert()
             .success()
@@ -774,11 +783,7 @@ fn gitlab_workflow_and_prime_share_defaults_without_credentials() {
     let prime = parse_json_stdout(run(&["prime"]).get_output());
     for (name, field, expected) in [
         ("recent", "sort", serde_json::json!("updated_desc")),
-        (
-            "high_priority",
-            "labels_all",
-            serde_json::json!(["priority::high"]),
-        ),
+        (label_template, "labels_all", serde_json::json!([label])),
         ("no_assignee", "assignee", serde_json::json!("unassigned")),
     ] {
         let entry = listed
@@ -817,6 +822,48 @@ query = "state=closed"
     assert_eq!(report["warnings"][0]["query"], "no_assignee");
     // Automatic hooks remain silent without a configured account.
     run(&["prime", "--hook"]).stdout("{}\n");
+}
+
+#[test]
+fn github_search_preserves_v2_template_filters_and_recent_scope() {
+    use common::http::{MockHttp, Response};
+    let cases = [
+        (
+            "enhancements",
+            "repo:o/r is:issue is:open label:enhancement",
+        ),
+        ("no_assignee", "repo:o/r is:issue is:open no:assignee"),
+        ("recent", "repo:o/r is:issue"),
+    ];
+    let dir = temp_dir();
+    let server = MockHttp::start(cases.len(), |_| {
+        Response::ok(r#"{"total_count":0,"incomplete_results":false,"items":[]}"#)
+    });
+    for (name, expected) in cases {
+        track_in(&dir)
+            .env("GITHUB_API_URL", server.url())
+            .env("GITHUB_OWNER", "o")
+            .env("GITHUB_REPO", "r")
+            .env("GITHUB_TOKEN", "fixture")
+            .args(["-b", "github", "issue", "search", "-T", name])
+            .assert()
+            .success();
+        let request = server.requests().pop().unwrap();
+        assert_eq!(request.path(), "/search/issues");
+        assert_eq!(
+            urlencoding::decode(request.query_param("q").unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            request.query_param("sort"),
+            (name == "recent").then_some("updated")
+        );
+        assert_eq!(
+            request.query_param("order"),
+            (name == "recent").then_some("desc")
+        );
+    }
+    assert_eq!(server.join().len(), cases.len());
 }
 
 #[test]

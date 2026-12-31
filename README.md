@@ -706,16 +706,16 @@ only trust a cache written for the same instance (API endpoint, plus the reposit
 for GitHub and GitLab): `prime` says to refresh any other, `context` fetches afresh, and
 `--if-stale` refreshes it however recent it is.
 
-Built-in templates are fitted to each project whose schema is cached (YouTrack and Jira): they
-use the project's own state field name, and `high_priority`, `in_progress` and `bugs` are built
-from the values the project really has. A template with no fitting value is left out for that
-project, and `-T` says so instead of running a query that matches nothing.
+Run `track workflow list` to see the selected backend's templates offline. A workflow pack
+in `.track.toml` takes precedence over cached server templates, which take precedence over
+the built-ins. Track never writes pack queries into the cache. Each backend keeps its own
+cache directory, so run `track cache refresh` once per backend.
 
-Cached built-in templates are backend-scoped: the cache records which backend wrote it, and
-`workflow list` / template resolution only expose templates whose backend matches the selected
-one. A repository workflow pack (`[workflow_pack]` in `.track.toml`) takes precedence over
-cache-built-ins on name collision (shadowing); pack queries are never written into the cache.
-Each backend keeps its own cache directory, so run `track cache refresh` once per backend.
+The portable `recent` template selects issues updated in the last seven days. GitHub
+sorts all issues by last update, and GitLab sorts open issues, both without a date cutoff.
+Both provide `no_assignee`. GitHub also provides `enhancements` for open issues labeled
+`enhancement`. If a template requires an unsupported filter, such as native priority on
+GitHub, the search fails explicitly.
 
 ### Workflow Packs
 

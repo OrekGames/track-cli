@@ -102,9 +102,10 @@ JSON files: `snapshot.json` (projects, schemas, labels, link types, docs) and `r
 (resolved project keys and recent items LRU). Files from older cache versions or another instance
 scope are ignored and rebuilt on `track cache refresh`.
 
-Universal built-in templates (`unresolved`, `in_progress`, `my_issues`, `high_priority`, `bugs`,
-`recent`) use portable `FilterSpec` predicates and work across backends without requiring cached
-project-specific query syntax.
+Use `track workflow list` to inspect the selected backend's templates offline.
+The built-ins use portable `FilterSpec` predicates. A search fails explicitly if
+the backend cannot express a required filter. For example, GitHub has no native
+priority filter. Use the repository's priority label when one is available.
 
 ## Capability audit
 

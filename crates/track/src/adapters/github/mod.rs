@@ -25,10 +25,11 @@ use ureq::typestate::{WithBody, WithoutBody};
 use crate::adapters::http::{self, AuthedHttp, RawPage, Response, fetch_pages_to_end};
 use crate::domain::query::{NumberedPage, paginate_numbered_pages, parse_offset_cursor};
 use crate::domain::{
-    ActorRef, Attachment, AttachmentUpload, BodyPatch, Comment, CreateDoc, CreateWorkItem,
-    DocPatch, DocRef, Document, DomainError, DomainResult, FieldProblem, HistoryEvent, LabelRef,
-    LinkTypeDef, Page, PageReq, Patch, Project, ProjectRef, ProjectSchema, QueryInput, Relation,
-    RelationKind, TransitionRequest, UpsertLabel, ValidationReport, WorkItem, WorkItemPatch,
+    ActorRef, AssigneeFilter, Attachment, AttachmentUpload, BodyPatch, Comment, CreateDoc,
+    CreateWorkItem, DocPatch, DocRef, Document, DomainError, DomainResult, FieldProblem,
+    FilterSpec, HistoryEvent, LabelRef, LinkTypeDef, Page, PageReq, Patch, Project, ProjectRef,
+    ProjectSchema, QueryInput, Relation, RelationKind, SortOrder, StageCategory, TransitionRequest,
+    UpsertLabel, ValidationReport, WorkItem, WorkItemPatch, WorkflowQueryDef,
     check_expected_version, unicode_eq_ignore_case,
 };
 use crate::ports::{
@@ -711,7 +712,45 @@ impl GitHubAdapter {
 // Port Implementations
 // ============================================================================
 
+/// On GitHub, v2 sorted all issues for `recent`, including closed ones.
+pub(crate) fn template_overrides() -> Vec<WorkflowQueryDef> {
+    let open = FilterSpec {
+        stages_not_in: vec![StageCategory::Done, StageCategory::Canceled],
+        ..Default::default()
+    };
+    vec![
+        WorkflowQueryDef {
+            name: "recent".into(),
+            description: "All issues by last update".into(),
+            query: QueryInput::Filter(Box::new(FilterSpec {
+                sort: Some(SortOrder::UpdatedDesc),
+                ..Default::default()
+            })),
+        },
+        WorkflowQueryDef {
+            name: "enhancements".into(),
+            description: "Open issues labeled enhancement".into(),
+            query: QueryInput::Filter(Box::new(FilterSpec {
+                labels_all: vec!["enhancement".into()],
+                ..open.clone()
+            })),
+        },
+        WorkflowQueryDef {
+            name: "no_assignee".into(),
+            description: "Unassigned open issues".into(),
+            query: QueryInput::Filter(Box::new(FilterSpec {
+                assignee: Some(AssigneeFilter::Unassigned),
+                ..open
+            })),
+        },
+    ]
+}
+
 impl Backend for GitHubAdapter {
+    fn template_overrides(&self) -> Vec<WorkflowQueryDef> {
+        template_overrides()
+    }
+
     fn issue_policy(&self) -> IssuePolicy {
         const UNSUPPORTED: &str =
             "The GitHub adapter cannot write issue types or priorities. Use --label instead.";
